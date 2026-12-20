@@ -558,17 +558,20 @@ pub(super) fn compute_asset_year_depreciation_with_carryforward(
                 && macrs.is_bonus_eligible()
                 && !asset.is_real_property
             {
-                let bonus_date = asset.acquisition_date.unwrap_or(asset.in_service_date);
                 let regime = asset
                     .tax_regime
                     .or(run_tax_regime)
                     .unwrap_or_else(|| {
-                        DepreciationTaxRegime::default_for_year(bonus_date.year())
+                        DepreciationTaxRegime::default_for_year(asset.in_service_date.year())
                     });
                 asset
                     .bonus_depreciation_rate_override
                     .unwrap_or_else(|| {
-                        statutory_bonus_depreciation_rate_for_date(bonus_date, regime)
+                        statutory_bonus_depreciation_rate_for_dates(
+                            asset.in_service_date,
+                            asset.acquisition_date,
+                            regime,
+                        )
                     })
             } else {
                 Decimal::ZERO

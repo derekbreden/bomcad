@@ -562,6 +562,7 @@ impl TenantDb {
             ret.seq = Some(seq);
             appended.push(ret);
         }
+        crate::http_idempotency::bind_committed_events_in_tx(tx, &appended)?;
         Ok(appended)
     }
 

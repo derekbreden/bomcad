@@ -227,27 +227,38 @@ pub fn statutory_bonus_depreciation_rate_for_regime(
     }
 }
 
-/// Statutory IRC § 168(k) Bonus Depreciation rate for an asset placed in service on `in_service_date`.
-/// Under OBBBA (2025), 100% bonus depreciation applies to property acquired and placed in service
-/// after January 19, 2025 (`>= 2025-01-20`); property on or before `2025-01-19` uses the TCJA
-/// phase-down schedule.
-pub fn statutory_bonus_depreciation_rate_for_date(
+/// Statutory IRC § 168(k) Bonus Depreciation rate for an asset placed in service on
+/// `in_service_date`, optionally acquired under a separate binding contract date `acquisition_date`.
+/// Under OBBBA (2025), 100% bonus depreciation applies only when property is both acquired and
+/// placed in service after January 19, 2025 (`> 2025-01-19`). Property acquired on or before
+/// `2025-01-19` falls back to the TCJA phase-down schedule for its placed-in-service tax year.
+pub fn statutory_bonus_depreciation_rate_for_dates(
     in_service_date: NaiveDate,
+    acquisition_date: Option<NaiveDate>,
     regime: DepreciationTaxRegime,
 ) -> Decimal {
     let obbba_cutoff = NaiveDate::from_ymd_opt(2025, 1, 19).expect("valid OBBBA cutoff date");
+    let effective_acq = acquisition_date.unwrap_or(in_service_date);
     match regime {
         DepreciationTaxRegime::TcjaPhaseDown => {
             statutory_bonus_depreciation_rate(in_service_date.year())
         }
         DepreciationTaxRegime::Obbba2025 => {
-            if in_service_date > obbba_cutoff {
+            if in_service_date > obbba_cutoff && effective_acq > obbba_cutoff {
                 Decimal::new(100, 2)
             } else {
                 statutory_bonus_depreciation_rate(in_service_date.year())
             }
         }
     }
+}
+
+/// Statutory IRC § 168(k) Bonus Depreciation rate when acquisition and placed-in-service dates coincide.
+pub fn statutory_bonus_depreciation_rate_for_date(
+    in_service_date: NaiveDate,
+    regime: DepreciationTaxRegime,
+) -> Decimal {
+    statutory_bonus_depreciation_rate_for_dates(in_service_date, None, regime)
 }
 
 /// Statutory IRC § 179 `(max_deduction, phaseout_threshold)` limits by tax year (TCJA baseline).

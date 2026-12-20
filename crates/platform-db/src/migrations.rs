@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use bomcad_erp_core::{ErpError, ErpResult};
 
 /// Current built-in schema version applied by `bomcad-platform-db`.
-pub const LATEST_SCHEMA_VERSION: u32 = 5;
+pub const LATEST_SCHEMA_VERSION: u32 = 6;
 
 /// Static versioned SQL migration definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -644,6 +644,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "event_log_hash_chain",
         sql: "",
     },
+    Migration {
+        version: 6,
+        name: "http_idempotency_commit_binding",
+        sql: "",
+    },
 ];
 
 /// Returns the current SQLite `PRAGMA user_version`.
@@ -768,6 +773,12 @@ fn apply_migration_if_pending(
         ensure_column_exists(&tx, "events", "prev_hash", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column_exists(&tx, "events", "event_hash", "TEXT NOT NULL DEFAULT ''")?;
         crate::event_chain::backfill_event_hash_chain_in_tx(&tx)?;
+    }
+    if version == 6 {
+        ensure_column_exists(&tx, "http_idempotency", "attempt_id", "TEXT")?;
+        ensure_column_exists(&tx, "http_idempotency", "committed_event_ids", "TEXT")?;
+        ensure_column_exists(&tx, "http_idempotency", "committed_aggregate_type", "TEXT")?;
+        ensure_column_exists(&tx, "http_idempotency", "committed_aggregate_id", "TEXT")?;
     }
     tx.execute(
         "INSERT INTO _schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",

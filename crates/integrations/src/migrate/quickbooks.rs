@@ -5547,7 +5547,7 @@ fn resolve_pending_iif_payments(staged: &mut StagedMigration) {
         let has_party = !pay.counterparty_id.is_empty() || !pay.counterparty_name.is_empty();
 
         // 1. Explicit document reference in memo or doc_num. Never match another party's open
-        //    document when the payment identifies a customer or vendor.
+        //    document when the payment identifies a customer or vendor; reject conflicting memos.
         let ref_idxs: Vec<usize> = docs
             .iter()
             .enumerate()
@@ -5559,6 +5559,25 @@ fn resolve_pending_iif_payments(staged: &mut StagedMigration) {
             })
             .map(|(i, _)| i)
             .collect();
+        if has_party && ref_idxs.is_empty() {
+            if let Some(other) = docs.iter().find(|d| {
+                d.remaining > Decimal::ZERO
+                    && !same_party(d)
+                    && (text_contains_doc_token(&search_text, &d.display_id)
+                        || text_contains_doc_token(&search_text, &d.source_id))
+            }) {
+                staged.errors.push(format!(
+                    "Conflicting payer/document identity on IIF {label} '{}' ({} on {} for '{}'): memo references '{}' which belongs to '{}'",
+                    pay.settlement_id,
+                    amount,
+                    pay.date,
+                    pay.counterparty_name,
+                    other.display_id,
+                    other.counterparty_name
+                ));
+                continue;
+            }
+        }
 
         let selected: Option<Vec<usize>> = if !ref_idxs.is_empty() {
             let total_avail: Decimal = ref_idxs.iter().map(|&i| docs[i].remaining).sum();
@@ -5568,21 +5587,13 @@ fn resolve_pending_iif_payments(staged: &mut StagedMigration) {
                 None
             }
         } else {
-            // 2. Same counterparty open documents on or before payment date (or all open for party).
-            let mut party_idxs: Vec<usize> = docs
+            // 2. Same counterparty open documents on or before payment date (never auto-match future docs).
+            let party_idxs: Vec<usize> = docs
                 .iter()
                 .enumerate()
                 .filter(|(_, d)| d.remaining > Decimal::ZERO && same_party(d) && d.date <= pay.date)
                 .map(|(i, _)| i)
                 .collect();
-            if party_idxs.is_empty() {
-                party_idxs = docs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, d)| d.remaining > Decimal::ZERO && same_party(d))
-                    .map(|(i, _)| i)
-                    .collect();
-            }
             let exact_matches: Vec<usize> = party_idxs
                 .iter()
                 .copied()

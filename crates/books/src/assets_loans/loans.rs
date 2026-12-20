@@ -107,6 +107,8 @@ pub struct LoanRecord {
     pub total_principal_paid: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_interest_paid: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub accrued_unpaid_interest: Decimal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity_date: Option<NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -451,6 +453,7 @@ impl From<LoanRegisteredPayload> for LoanRecord {
             total_drawn: payload.original_principal,
             total_principal_paid: Decimal::ZERO,
             total_interest_paid: Decimal::ZERO,
+            accrued_unpaid_interest: Decimal::ZERO,
             last_activity_date: Some(payload.origination_date),
             origination_journal_id: payload.origination_journal_id,
             enterprise_tag: payload.enterprise_tag,
@@ -741,11 +744,9 @@ pub fn record_loan_payment(
                     )));
                 }
                 let days = (req.date - anchor).num_days();
-                round_ccy(
-                    loan.current_principal_balance * rate * Decimal::from(days)
-                        / Decimal::from(365),
-                    ccy,
-                )
+                let period_accrual = loan.current_principal_balance * rate * Decimal::from(days)
+                    / Decimal::from(365);
+                round_ccy(loan.accrued_unpaid_interest + period_accrual, ccy)
             } else {
                 let ppy = Decimal::from(loan.payment_frequency.periods_per_year());
                 round_ccy(loan.current_principal_balance * rate / ppy, ccy)

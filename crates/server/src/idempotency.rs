@@ -9,6 +9,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
@@ -18,9 +19,109 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bomcad_auth::sha256_hex;
-use bomcad_platform_db::{HttpIdempotencyClaim, HttpIdempotencyScope, TenantDb};
+use bomcad_erp_core::{EventStore, JournalEntry};
+use bomcad_platform_db::{
+    ActiveHttpIdempotency, DEFAULT_IN_FLIGHT_LEASE_SECS, HttpIdempotencyClaim,
+    HttpIdempotencyCommittedRecord, HttpIdempotencyScope, TenantDb, enter_http_idempotency_scope,
+};
+use serde_json::json;
+use uuid::Uuid;
 
-use crate::envelope::ApiError;
+use crate::envelope::{ApiCreated, ApiError, ApiOk};
+
+struct WithIdempotencyScope<F: ?Sized> {
+    inner: Pin<Box<F>>,
+    active: ActiveHttpIdempotency,
+}
+
+impl<F: Future + ?Sized> Future for WithIdempotencyScope<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let _guard = enter_http_idempotency_scope(self.active.clone());
+        self.inner.as_mut().poll(cx)
+    }
+}
+
+fn tenant_slug_from_path(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/api/tenants/")?;
+    let slug = rest.split('/').next()?;
+    if slug.is_empty() { None } else { Some(slug) }
+}
+
+async fn recover_committed_response(
+    db: &TenantDb,
+    scope: &HttpIdempotencyScope,
+    rec: HttpIdempotencyCommittedRecord,
+) -> Response {
+    let mut events = Vec::with_capacity(rec.event_ids.len());
+    for eid in &rec.event_ids {
+        if let Ok(Some(ev)) = db.get(*eid) {
+            events.push(ev);
+        }
+    }
+
+    let tenant = tenant_slug_from_path(&scope.path_query);
+    let response = if rec.aggregate_type.as_deref() == Some("journal")
+        && let Some(ev) = events.iter().find(|e| e.event_type == "journal.posted")
+        && let Ok(entry) = serde_json::from_value::<JournalEntry>(ev.payload.clone())
+    {
+        let payload = json!({
+            "entry": entry,
+            "event_id": ev.id,
+        });
+        let created = ApiCreated::new(payload);
+        let created = match tenant {
+            Some(slug) => created.with_tenant(slug),
+            None => created,
+        };
+        created.into_response()
+    } else {
+        let payload = json!({
+            "recovered": true,
+            "aggregate_type": rec.aggregate_type,
+            "aggregate_id": rec.aggregate_id,
+            "event_ids": rec.event_ids,
+            "events": events,
+        });
+        if scope.method == "POST" {
+            let created = ApiCreated::new(payload);
+            let created = match tenant {
+                Some(slug) => created.with_tenant(slug),
+                None => created,
+            };
+            created.into_response()
+        } else {
+            let ok = ApiOk::ok(payload);
+            let ok = match tenant {
+                Some(slug) => ok.with_tenant(slug),
+                None => ok,
+            };
+            ok.into_response()
+        }
+    };
+
+    let (mut parts, body) = response.into_parts();
+    let bytes = to_bytes(body, MAX_BUFFERED_BODY_BYTES)
+        .await
+        .unwrap_or_default();
+    let content_type = parts
+        .headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let _ = db.finish_http_idempotency(
+        scope,
+        parts.status.as_u16(),
+        content_type.as_deref(),
+        &bytes,
+    );
+    parts.headers.insert(
+        HEADER_IDEMPOTENCY_REPLAYED,
+        HeaderValue::from_static("true"),
+    );
+    Response::from_parts(parts, Body::from(bytes))
+}
 
 pub const HEADER_IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
 pub const HEADER_IDEMPOTENCY_REPLAYED: HeaderName = HeaderName::from_static("idempotency-replayed");
@@ -119,7 +220,13 @@ where
         key,
     };
 
-    match db.begin_http_idempotency(&scope, &request_sha256) {
+    let attempt_id = Uuid::now_v7().to_string();
+    match db.begin_http_idempotency_attempt(
+        &scope,
+        &request_sha256,
+        &attempt_id,
+        DEFAULT_IN_FLIGHT_LEASE_SECS,
+    ) {
         Ok(HttpIdempotencyClaim::Replay(cached)) => {
             let status = StatusCode::from_u16(cached.status).unwrap_or(StatusCode::OK);
             let mut resp = Response::builder().status(status);
@@ -132,6 +239,9 @@ where
             return resp
                 .body(Body::from(cached.body))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        Ok(HttpIdempotencyClaim::CommittedRecovery(rec)) => {
+            return recover_committed_response(&db, &scope, rec).await;
         }
         Ok(HttpIdempotencyClaim::PayloadMismatch) => {
             return ApiError::conflict(
@@ -158,7 +268,14 @@ where
     };
 
     let rebuilt_req = Request::from_parts(parts, Body::from(req_bytes));
-    let response = invoke(rebuilt_req).await;
+    let response = WithIdempotencyScope {
+        inner: invoke(rebuilt_req),
+        active: ActiveHttpIdempotency {
+            scope: scope.clone(),
+            attempt_id,
+        },
+    }
+    .await;
     let status = response.status();
     if status.is_server_error() {
         let _ = db.abort_http_idempotency(&scope);

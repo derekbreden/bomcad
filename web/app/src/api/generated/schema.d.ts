@@ -5716,6 +5716,24 @@ export type components = {
             /** Format: uint64 */
             total_story_points: number;
         };
+        /** @description Operation-specific JSON parameters for /books/op/{op}. Decimal amounts must be strings; mutating operations require confirmed human sign_off and accept Idempotency-Key. */
+        BooksOpRequestBody: {
+            company?: string;
+            /** Format: uint64 */
+            expected_version?: number;
+            sign_off?: {
+                actor_id?: string;
+                confirmed?: boolean;
+            } & {
+                [key: string]: unknown;
+            };
+        } & {
+            [key: string]: unknown;
+        };
+        /** @description Operation-specific Books result payload (accounts, balances, subledger rows, bills, invoices, checks, or period close report). */
+        BooksOpResponseBody: {
+            [key: string]: unknown;
+        };
         BudgetEntry: {
             action: string;
             actor_id: string;
@@ -5923,6 +5941,8 @@ export type components = {
             actual_setup_minutes?: unknown;
             company?: string;
             confirmed_at?: string;
+            /** Format: uint64 */
+            expected_version?: number;
             good_qty?: unknown;
             scrap_category?: string;
             scrap_qty?: unknown;
@@ -6994,9 +7014,19 @@ export type components = {
             stamp_issue_key?: boolean;
             webhook_url?: string;
         };
+        KitLineInput: {
+            item_id: string;
+            lot_id?: string;
+            /** @description Decimal quantity string */
+            qty: string;
+            /** @description Optional decimal unit cost string */
+            unit_cost?: string;
+        };
         KitWorkOrderBody: {
             company?: string;
-            lines?: unknown[];
+            /** Format: uint64 */
+            expected_version?: number;
+            lines?: components["schemas"]["KitLineInput"][];
             posting_date?: string;
             storage_location?: string;
         };
@@ -7051,6 +7081,17 @@ export type components = {
         };
         LoopbackExchangeRequest: {
             token: string;
+        };
+        ManualJournalLineInput: {
+            account: string;
+            /** @description Non-negative decimal string (exact 2dp) */
+            credit?: string;
+            /** @description Non-negative decimal string (exact 2dp) */
+            debit?: string;
+            dimensions?: {
+                [key: string]: unknown;
+            };
+            memo?: string;
         };
         MasterAccount: {
             account_type: components["schemas"]["AccountType"];
@@ -7405,6 +7446,33 @@ export type components = {
         PostEcoCommentRequest: {
             body: string;
             company?: string;
+        };
+        PostedJournalResponseBody: {
+            entry: {
+                company: string;
+                id: string;
+                lines: {
+                    [key: string]: unknown;
+                }[];
+                /** Format: date */
+                posting_date: string;
+                reference?: string;
+            } & {
+                [key: string]: unknown;
+            };
+            event_id: string;
+        };
+        PostJournalRequestBody: {
+            company?: string;
+            currency?: string;
+            date: string;
+            entry_id?: string;
+            lines: components["schemas"]["ManualJournalLineInput"][];
+            memo?: string;
+            period?: number | string;
+            sign_off?: {
+                [key: string]: unknown;
+            };
         };
         PostMovementBody: {
             bucket?: unknown;
@@ -8906,7 +8974,10 @@ export interface operations {
     analyze_invoice_match: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -8921,12 +8992,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -8943,7 +9025,10 @@ export interface operations {
     analyze_sap_audit: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -8958,12 +9043,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -8980,7 +9076,10 @@ export interface operations {
     analyze_shortage: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -8995,12 +9094,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9048,7 +9158,10 @@ export interface operations {
     restore_tenant_backup: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -9063,12 +9176,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9126,7 +9250,10 @@ export interface operations {
     execute_books_op: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 op: string;
                 tenant: string;
@@ -9135,19 +9262,30 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": unknown;
+                "application/json": components["schemas"]["BooksOpRequestBody"];
             };
         };
         responses: {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
-                        data?: unknown;
+                        data?: components["schemas"]["BooksOpResponseBody"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9164,7 +9302,10 @@ export interface operations {
     run_cad_clash_scan: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -9179,12 +9320,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9201,7 +9353,10 @@ export interface operations {
     analyze_cnc_geometry: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -9216,12 +9371,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9238,7 +9404,10 @@ export interface operations {
     compare_cad_eco: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -9253,12 +9422,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9312,7 +9492,10 @@ export interface operations {
     check_cad_fit: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -9327,12 +9510,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9385,7 +9579,10 @@ export interface operations {
     upsert_cad_fit_rule: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -9400,12 +9597,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9424,7 +9632,10 @@ export interface operations {
             query?: {
                 company?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 rule_id: string;
                 tenant: string;
@@ -9436,12 +9647,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9458,7 +9680,10 @@ export interface operations {
     run_cad_fit_rules: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -9473,12 +9698,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9602,7 +9838,10 @@ export interface operations {
     analyze_nc_program: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -9617,12 +9856,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9639,7 +9889,10 @@ export interface operations {
     estimate_cad_print: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -9654,12 +9907,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9676,7 +9940,10 @@ export interface operations {
     sync_cad_project: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -9691,12 +9958,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9713,7 +9991,10 @@ export interface operations {
     configure_variant: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -9728,12 +10009,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9785,7 +10077,10 @@ export interface operations {
     create_custom_family: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -9800,12 +10095,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9858,7 +10164,10 @@ export interface operations {
     update_custom_family: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 code: string;
                 tenant: string;
@@ -9874,12 +10183,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9898,7 +10218,10 @@ export interface operations {
             query?: {
                 company?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 code: string;
                 tenant: string;
@@ -9910,12 +10233,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -9932,7 +10266,10 @@ export interface operations {
     evaluate_configurator_domains: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -9947,12 +10284,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10005,7 +10353,10 @@ export interface operations {
     update_crm_activity: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -10021,12 +10372,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10078,7 +10440,10 @@ export interface operations {
     create_blanket_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -10093,12 +10458,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10151,7 +10527,10 @@ export interface operations {
     create_blanket_release: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -10167,12 +10546,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10225,7 +10615,10 @@ export interface operations {
     create_customer_activity: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -10241,12 +10634,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10299,7 +10703,10 @@ export interface operations {
     assign_customer_owner: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -10315,12 +10722,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10373,7 +10791,10 @@ export interface operations {
     create_customer_ship_to: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -10389,12 +10810,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10411,7 +10843,10 @@ export interface operations {
     update_customer_ship_to: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 loc_id: string;
@@ -10428,12 +10863,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10452,7 +10898,10 @@ export interface operations {
             query?: {
                 company?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 loc_id: string;
@@ -10465,12 +10914,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10600,7 +11060,10 @@ export interface operations {
     create_opportunity: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -10615,12 +11078,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10673,7 +11147,10 @@ export interface operations {
     update_opportunity: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -10689,12 +11166,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10746,7 +11234,10 @@ export interface operations {
     create_rma: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -10761,12 +11252,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10819,7 +11321,10 @@ export interface operations {
     credit_rma: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -10835,12 +11340,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10857,7 +11373,10 @@ export interface operations {
     receive_rma: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -10873,12 +11392,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10895,7 +11425,10 @@ export interface operations {
     render_bank_reconciliation_pdf: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -10910,10 +11443,21 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "*/*": string;
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10930,7 +11474,10 @@ export interface operations {
     render_check_alignment_test_pdf: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -10945,10 +11492,21 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "*/*": string;
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -10965,7 +11523,10 @@ export interface operations {
     render_checks_batch_pdf: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -10980,10 +11541,21 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "*/*": string;
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11000,7 +11572,10 @@ export interface operations {
     render_purchase_order_pdf: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -11015,10 +11590,21 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "*/*": string;
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11035,7 +11621,10 @@ export interface operations {
     render_traveler_pdf: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -11050,10 +11639,21 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "*/*": string;
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11107,7 +11707,10 @@ export interface operations {
     create_ecm_eco: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -11122,12 +11725,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11144,7 +11758,10 @@ export interface operations {
     patch_ecm_eco: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -11160,12 +11777,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11182,7 +11810,10 @@ export interface operations {
     approve_ecm_eco: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -11198,12 +11829,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11220,7 +11862,10 @@ export interface operations {
     patch_ecm_eco_checklist_item: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 item_id: string;
@@ -11237,12 +11882,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11295,7 +11951,10 @@ export interface operations {
     post_ecm_eco_comment: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -11311,12 +11970,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11369,7 +12039,10 @@ export interface operations {
     implement_ecm_eco: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -11385,12 +12058,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11407,7 +12091,10 @@ export interface operations {
     link_eco_quality_record: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -11423,12 +12110,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11447,7 +12145,10 @@ export interface operations {
             query?: {
                 company?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -11463,12 +12164,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11526,7 +12238,10 @@ export interface operations {
     push_ecm_eco_work_orders: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -11542,12 +12257,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11564,7 +12290,10 @@ export interface operations {
     reject_ecm_eco: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -11580,12 +12309,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11602,7 +12342,10 @@ export interface operations {
     request_changes_ecm_eco: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -11618,12 +12361,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11640,7 +12394,10 @@ export interface operations {
     signoff_ecm_eco: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -11656,12 +12413,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11714,7 +12482,10 @@ export interface operations {
     submit_ecm_eco: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -11730,12 +12501,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11752,7 +12534,10 @@ export interface operations {
     create_ecm_special_order_request: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -11767,12 +12552,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11825,7 +12621,10 @@ export interface operations {
     create_ecm_workflow: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -11840,12 +12639,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11862,7 +12672,10 @@ export interface operations {
     update_ecm_workflow: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
                 workflow_id: string;
@@ -11878,12 +12691,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -11902,7 +12726,10 @@ export interface operations {
             query?: {
                 company?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
                 workflow_id: string;
@@ -11914,12 +12741,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12017,7 +12855,10 @@ export interface operations {
     create_escalation: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -12032,12 +12873,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["EscalationView"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12090,7 +12942,10 @@ export interface operations {
     update_escalation: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -12106,12 +12961,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["EscalationView"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12128,7 +12994,10 @@ export interface operations {
     add_escalation_attachment: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -12144,12 +13013,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["EscalationAddAttachmentResponse"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12166,7 +13046,10 @@ export interface operations {
     add_escalation_comment: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -12182,12 +13065,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["EscalationAddCommentResponse"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12204,7 +13098,10 @@ export interface operations {
     resolve_escalation: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -12220,12 +13117,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["EscalationView"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12277,7 +13185,10 @@ export interface operations {
     create_eto_project: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -12292,12 +13203,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12314,7 +13236,10 @@ export interface operations {
     update_eto_project_phase: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -12330,12 +13255,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12383,7 +13319,10 @@ export interface operations {
     import_cpa_adjustments: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -12398,12 +13337,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12497,7 +13447,10 @@ export interface operations {
     upload_tenant_file: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -12512,12 +13465,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12604,7 +13568,10 @@ export interface operations {
     upsert_drawing_balloon: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 file_id: string;
                 tenant: string;
@@ -12620,12 +13587,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12644,7 +13622,10 @@ export interface operations {
             query?: {
                 company?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 balloon_id: string;
                 file_id: string;
@@ -12657,12 +13638,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12679,7 +13671,10 @@ export interface operations {
     checkin_tenant_file: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 file_id: string;
                 tenant: string;
@@ -12695,12 +13690,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12717,7 +13723,10 @@ export interface operations {
     checkout_tenant_file: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 file_id: string;
                 tenant: string;
@@ -12733,12 +13742,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12755,7 +13775,10 @@ export interface operations {
     force_unlock_tenant_file: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 file_id: string;
                 tenant: string;
@@ -12771,12 +13794,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12871,7 +13905,10 @@ export interface operations {
             query?: {
                 company?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 file_id: string;
                 tenant: string;
@@ -12887,12 +13924,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12911,7 +13959,10 @@ export interface operations {
             query?: {
                 company?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 file_id: string;
                 redline_id: string;
@@ -12924,12 +13975,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -12948,7 +14010,10 @@ export interface operations {
             query?: {
                 company?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 file_id: string;
                 redline_id: string;
@@ -12965,12 +14030,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -13023,7 +14099,10 @@ export interface operations {
     revise_tenant_file: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 file_id: string;
                 tenant: string;
@@ -13039,12 +14118,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -13061,7 +14151,10 @@ export interface operations {
     transition_tenant_file: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 file_id: string;
                 tenant: string;
@@ -13077,12 +14170,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -13099,7 +14203,10 @@ export interface operations {
     undo_checkout_tenant_file: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 file_id: string;
                 tenant: string;
@@ -13115,12 +14222,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -13140,7 +14258,10 @@ export interface operations {
                 download?: boolean;
                 format?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -13155,6 +14276,8 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
@@ -13162,6 +14285,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -13215,7 +14347,10 @@ export interface operations {
     consolidate_balance_sheets: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -13230,12 +14365,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -13337,7 +14483,10 @@ export interface operations {
     post_finance_journal: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -13345,19 +14494,30 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": unknown;
+                "application/json": components["schemas"]["PostJournalRequestBody"];
             };
         };
         responses: {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
-                        data?: unknown;
+                        data?: components["schemas"]["PostedJournalResponseBody"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -13374,7 +14534,10 @@ export interface operations {
     reverse_finance_journal: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -13390,12 +14553,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -13449,7 +14623,10 @@ export interface operations {
     close_finance_period: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 period: string;
                 tenant: string;
@@ -13465,12 +14642,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -13487,7 +14675,10 @@ export interface operations {
     reopen_finance_period: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 period: string;
                 tenant: string;
@@ -13503,12 +14694,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -13672,7 +14874,10 @@ export interface operations {
     post_hana_compare_source: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -13687,12 +14892,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -13812,7 +15028,10 @@ export interface operations {
     validate_hana_engineering_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -13827,12 +15046,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -14040,7 +15270,10 @@ export interface operations {
     import_hana_sandbox: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -14055,12 +15288,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -14253,7 +15497,10 @@ export interface operations {
     reset_hana_snapshot: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -14264,12 +15511,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -14319,7 +15577,10 @@ export interface operations {
     simulate_hana_sales_release: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -14335,12 +15596,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -14431,7 +15703,10 @@ export interface operations {
     put_integration_credential: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 provider: string;
                 tenant: string;
@@ -14447,12 +15722,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -14474,7 +15760,10 @@ export interface operations {
                 download?: boolean;
                 format?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 provider: string;
                 tenant: string;
@@ -14486,12 +15775,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -14508,7 +15808,10 @@ export interface operations {
     export_eco_to_jira: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -14523,12 +15826,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -14550,7 +15864,10 @@ export interface operations {
                 download?: boolean;
                 format?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -14565,6 +15882,8 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
@@ -14572,6 +15891,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -14588,7 +15916,10 @@ export interface operations {
     evaluate_nexus_sales: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -14603,12 +15934,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -14661,7 +16003,10 @@ export interface operations {
     create_payment_link: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -14676,12 +16021,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -14736,7 +16092,10 @@ export interface operations {
     sync_integration_provider: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 provider: string;
                 tenant: string;
@@ -14752,12 +16111,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -14829,7 +16199,10 @@ export interface operations {
     create_issue: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -14844,12 +16217,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["IssueDetail"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -14900,7 +16284,10 @@ export interface operations {
     update_issue: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 issue_key: string;
                 tenant: string;
@@ -14916,12 +16303,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["IssueDetail"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -14938,7 +16336,10 @@ export interface operations {
     add_issue_attachment: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 issue_key: string;
                 tenant: string;
@@ -14954,12 +16355,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["IssueAttachmentMeta"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15009,7 +16421,10 @@ export interface operations {
     delete_issue_attachment: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 attachment_id: string;
                 issue_key: string;
@@ -15022,12 +16437,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["DeletedReply"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15044,7 +16470,10 @@ export interface operations {
     add_issue_comment: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 issue_key: string;
                 tenant: string;
@@ -15060,12 +16489,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["IssueComment"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15082,7 +16522,10 @@ export interface operations {
     record_support_contact: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 issue_key: string;
                 tenant: string;
@@ -15098,12 +16541,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["IssueDetail"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15120,7 +16574,10 @@ export interface operations {
     add_issue_link: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 issue_key: string;
                 tenant: string;
@@ -15136,12 +16593,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["IssueLink"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15158,7 +16626,10 @@ export interface operations {
     remove_issue_link: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 issue_key: string;
                 link_id: string;
@@ -15171,12 +16642,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["DeletedReply"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15193,7 +16675,10 @@ export interface operations {
     transition_issue: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 issue_key: string;
                 tenant: string;
@@ -15209,12 +16694,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["IssueDetail"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15266,7 +16762,10 @@ export interface operations {
     create_issue_project: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -15281,12 +16780,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["IssueProject"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15337,7 +16847,10 @@ export interface operations {
     update_issue_project: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 project_key: string;
                 tenant: string;
@@ -15353,12 +16866,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["IssueProject"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15445,7 +16969,10 @@ export interface operations {
     adjust_purchase_budget: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 project_key: string;
                 tenant: string;
@@ -15461,12 +16988,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["PurchaseBudget"][];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15587,7 +17125,10 @@ export interface operations {
     create_sprint: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 project_key: string;
                 tenant: string;
@@ -15603,12 +17144,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["Sprint"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15625,7 +17177,10 @@ export interface operations {
     complete_sprint: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 project_key: string;
                 sprint_id: string;
@@ -15642,12 +17197,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["SprintCompletionReport"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15699,7 +17265,10 @@ export interface operations {
     decide_release: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 project_key: string;
                 sprint_id: string;
@@ -15716,12 +17285,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["ReleaseReview"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15738,7 +17318,10 @@ export interface operations {
     record_deployment: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 project_key: string;
                 sprint_id: string;
@@ -15755,12 +17338,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["ReleaseReview"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15777,7 +17371,10 @@ export interface operations {
     record_release_reply: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 project_key: string;
                 sprint_id: string;
@@ -15794,12 +17391,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["ReleaseReview"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15816,7 +17424,10 @@ export interface operations {
     start_sprint: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 project_key: string;
                 sprint_id: string;
@@ -15829,12 +17440,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["Sprint"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15890,7 +17512,10 @@ export interface operations {
     post_ledger_movement: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -15905,12 +17530,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -15927,7 +17563,10 @@ export interface operations {
     post_opening_stock: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -15942,12 +17581,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["OpeningStockResult"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16037,7 +17687,10 @@ export interface operations {
     cut_ledger_remnant: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -16052,12 +17705,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16074,7 +17738,10 @@ export interface operations {
     receive_ledger_remnant: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -16089,12 +17756,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16185,7 +17863,10 @@ export interface operations {
     report_maintenance_breakdown: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -16200,12 +17881,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16222,7 +17914,10 @@ export interface operations {
     resolve_maintenance_breakdown: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -16238,12 +17933,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16303,7 +18009,10 @@ export interface operations {
     create_master_entity: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 kind: string;
                 tenant: string;
@@ -16319,12 +18028,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16378,7 +18098,10 @@ export interface operations {
             query?: {
                 expected_version?: number;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 kind: string;
@@ -16395,12 +18118,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16419,7 +18153,10 @@ export interface operations {
             query?: {
                 expected_version?: number;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 kind: string;
@@ -16436,12 +18173,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16460,7 +18208,10 @@ export interface operations {
             query?: {
                 expected_version?: number;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 kind: string;
@@ -16477,12 +18228,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16535,7 +18297,10 @@ export interface operations {
     upsert_account: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -16550,12 +18315,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["MasterAccount"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16608,7 +18384,10 @@ export interface operations {
     put_account: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 code: string;
                 tenant: string;
@@ -16624,12 +18403,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["MasterAccount"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16648,7 +18438,10 @@ export interface operations {
             query?: {
                 company?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 code: string;
                 tenant: string;
@@ -16660,12 +18453,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["MasterAccount"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16682,7 +18486,10 @@ export interface operations {
     apply_coa_template: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -16697,12 +18504,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16755,7 +18573,10 @@ export interface operations {
     next_sequence_number: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -16770,12 +18591,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16825,7 +18657,10 @@ export interface operations {
     grant_member: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -16840,12 +18675,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["MemberCreatedReply"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16896,7 +18742,10 @@ export interface operations {
     update_member: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
                 user_id: string;
@@ -16912,12 +18761,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["MemberUpdatedReply"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16934,7 +18794,10 @@ export interface operations {
     revoke_member: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
                 user_id: string;
@@ -16946,12 +18809,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["DeletedReply"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -16968,7 +18842,10 @@ export interface operations {
     record_mes_clock: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -16983,12 +18860,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17041,7 +18929,10 @@ export interface operations {
     upsert_mes_external_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17056,12 +18947,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17116,7 +19018,10 @@ export interface operations {
     ack_mes_external_outbox: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 event_id: string;
                 tenant: string;
@@ -17132,12 +19037,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17228,7 +19144,10 @@ export interface operations {
     bind_mes_genealogy: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17243,12 +19162,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17265,7 +19195,10 @@ export interface operations {
     freeze_mes_genealogy: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17280,12 +19213,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17302,7 +19246,10 @@ export interface operations {
     record_mes_machine_event: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17317,12 +19264,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17377,7 +19335,10 @@ export interface operations {
     record_mes_qa_measure: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17392,12 +19353,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17414,7 +19386,10 @@ export interface operations {
     unlock_mes_qa_gate: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17429,12 +19404,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17523,7 +19509,10 @@ export interface operations {
     create_mes_station: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17538,12 +19527,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17560,7 +19560,10 @@ export interface operations {
     dispatch_mes_station_work: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 station_id: string;
                 tenant: string;
@@ -17576,12 +19579,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17598,7 +19612,10 @@ export interface operations {
     record_mes_station_session: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 station_id: string;
                 tenant: string;
@@ -17614,12 +19631,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17636,7 +19664,10 @@ export interface operations {
     record_mes_transfer: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17651,12 +19682,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17673,7 +19715,10 @@ export interface operations {
     migrate_pcmars: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17688,12 +19733,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17710,7 +19766,10 @@ export interface operations {
     migrate_quickbooks: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17725,12 +19784,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17747,7 +19817,10 @@ export interface operations {
     migrate_sap: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17762,12 +19835,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17821,7 +19905,10 @@ export interface operations {
     dispatch_mrp_cm25: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17836,12 +19923,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17858,7 +19956,10 @@ export interface operations {
     execute_mrp_exception: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17873,12 +19974,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -17931,7 +20043,10 @@ export interface operations {
     save_mrp_exception_triage: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -17946,12 +20061,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18128,7 +20254,10 @@ export interface operations {
     convert_planned_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -18144,12 +20273,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18166,7 +20306,10 @@ export interface operations {
     firm_planned_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -18182,12 +20325,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18204,7 +20358,10 @@ export interface operations {
     split_planned_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -18220,12 +20377,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18242,7 +20410,10 @@ export interface operations {
     unfirm_planned_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -18258,12 +20429,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18280,7 +20462,10 @@ export interface operations {
     batch_convert_planned_orders: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -18295,12 +20480,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18317,7 +20513,10 @@ export interface operations {
     run_mrp: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -18332,12 +20531,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18354,7 +20564,10 @@ export interface operations {
     run_mrp_what_if: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -18369,12 +20582,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18429,7 +20653,10 @@ export interface operations {
     release_mto_work_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 line_no: string;
@@ -18446,12 +20673,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18468,7 +20706,10 @@ export interface operations {
     post_scrap_remake: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -18483,12 +20724,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18505,7 +20757,10 @@ export interface operations {
     receive_inter_plant_transfer: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -18521,12 +20776,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18543,7 +20809,10 @@ export interface operations {
     ship_inter_plant_transfer: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -18559,12 +20828,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18581,7 +20861,10 @@ export interface operations {
     expedite_inter_plant_transfer: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -18596,12 +20879,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18655,7 +20949,10 @@ export interface operations {
     create_work_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -18670,12 +20967,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18728,7 +21036,10 @@ export interface operations {
     cancel_work_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -18744,12 +21055,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18848,7 +21170,10 @@ export interface operations {
     complete_work_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -18864,12 +21189,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18886,7 +21222,10 @@ export interface operations {
     update_work_order_components: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -18902,12 +21241,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -18924,7 +21274,10 @@ export interface operations {
     confirm_work_order_operation: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -18940,12 +21293,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19041,7 +21405,10 @@ export interface operations {
     kit_work_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19057,12 +21424,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19079,7 +21457,10 @@ export interface operations {
     receive_work_order_outside_process: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19095,12 +21476,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19117,7 +21509,10 @@ export interface operations {
     send_work_order_outside_process: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19133,12 +21528,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19196,7 +21602,10 @@ export interface operations {
     release_work_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19212,12 +21621,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19234,7 +21654,10 @@ export interface operations {
     return_work_order_remnant: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19250,12 +21673,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19272,7 +21706,10 @@ export interface operations {
     reschedule_work_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19288,12 +21725,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19310,7 +21758,10 @@ export interface operations {
     split_work_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19326,12 +21777,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19422,7 +21884,10 @@ export interface operations {
     capitalize_landed_cost: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -19437,12 +21902,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19531,7 +22007,10 @@ export interface operations {
     create_one_time_vendor_request: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -19546,12 +22025,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19568,7 +22058,10 @@ export interface operations {
     approve_one_time_vendor_request: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19584,12 +22077,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19606,7 +22110,10 @@ export interface operations {
     reject_one_time_vendor_request: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19622,12 +22129,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19644,7 +22162,10 @@ export interface operations {
     create_purchase_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -19659,12 +22180,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19681,7 +22213,10 @@ export interface operations {
     cancel_purchase_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19697,12 +22232,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19719,7 +22265,10 @@ export interface operations {
     expedite_purchase_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19735,12 +22284,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19757,7 +22317,10 @@ export interface operations {
     issue_purchase_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19773,12 +22336,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19795,7 +22369,10 @@ export interface operations {
     patch_purchase_order_line: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 line_no: string;
@@ -19812,12 +22389,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19834,7 +22422,10 @@ export interface operations {
     receive_purchase_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19850,12 +22441,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19872,7 +22474,10 @@ export interface operations {
     reschedule_purchase_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19888,12 +22493,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19910,7 +22526,10 @@ export interface operations {
     convert_single_requisition_to_po: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -19926,12 +22545,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19948,7 +22578,10 @@ export interface operations {
     convert_requisitions_to_po: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -19963,12 +22596,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -19985,7 +22629,10 @@ export interface operations {
     create_non_stock_requisition: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -20000,12 +22647,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20059,7 +22717,10 @@ export interface operations {
     stage_proposal: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -20074,12 +22735,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20096,7 +22768,10 @@ export interface operations {
     approve_proposal: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -20112,12 +22787,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20134,7 +22820,10 @@ export interface operations {
     execute_proposal: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -20146,12 +22835,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20168,7 +22868,10 @@ export interface operations {
     reject_proposal: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -20184,12 +22887,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20206,7 +22920,10 @@ export interface operations {
     batch_approve_proposals: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -20221,12 +22938,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20243,7 +22971,10 @@ export interface operations {
     batch_approve_and_execute_proposals: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -20258,12 +22989,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20316,7 +23058,10 @@ export interface operations {
     open_quality_capa: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -20331,12 +23076,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20353,7 +23109,10 @@ export interface operations {
     patch_quality_capa_8d: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -20369,12 +23128,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20432,7 +23202,10 @@ export interface operations {
     complete_quality_capa_action: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 action_id: string;
                 id: string;
@@ -20449,12 +23222,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20471,7 +23255,10 @@ export interface operations {
     spawn_eco_from_capa: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -20487,12 +23274,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20509,7 +23307,10 @@ export interface operations {
     verify_close_quality_capa: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -20525,12 +23326,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20582,7 +23394,10 @@ export interface operations {
     create_quality_gauge: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -20597,12 +23412,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20619,7 +23445,10 @@ export interface operations {
     update_quality_gauge: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -20635,12 +23464,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20693,7 +23533,10 @@ export interface operations {
     record_quality_inspection: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -20708,12 +23551,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20766,7 +23620,10 @@ export interface operations {
     open_quality_ncr: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -20781,12 +23638,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20803,7 +23671,10 @@ export interface operations {
     disposition_quality_ncr: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -20819,12 +23690,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20882,7 +23764,10 @@ export interface operations {
     spawn_eco_from_ncr: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -20898,12 +23783,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20956,7 +23852,10 @@ export interface operations {
     create_quality_plan: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -20971,12 +23870,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -20993,7 +23903,10 @@ export interface operations {
     evaluate_sales_atp: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -21008,12 +23921,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21030,7 +23954,10 @@ export interface operations {
     stage_rescue_sto: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -21045,12 +23972,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21183,7 +24121,10 @@ export interface operations {
     update_sales_order_blocks: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -21199,6 +24140,8 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
@@ -21210,12 +24153,23 @@ export interface operations {
             /** @description Accepted */
             202: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21232,7 +24186,10 @@ export interface operations {
     cancel_sales_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -21248,12 +24205,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21306,7 +24274,10 @@ export interface operations {
     hold_sales_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -21322,12 +24293,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21344,7 +24326,10 @@ export interface operations {
     post_sales_delivery_invoice: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -21360,12 +24345,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["OrderMargin"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21382,7 +24378,10 @@ export interface operations {
     override_sales_order_line_plant: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 line_no: string;
@@ -21399,12 +24398,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21421,7 +24431,10 @@ export interface operations {
     reconfigure_sales_order_line: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 line_no: string;
@@ -21438,12 +24451,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21460,7 +24484,10 @@ export interface operations {
     swap_sales_order_line_sku: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 line_no: string;
@@ -21477,12 +24504,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21535,7 +24573,10 @@ export interface operations {
     change_sales_order_margin: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -21551,12 +24592,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["OrderMargin"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21573,7 +24625,10 @@ export interface operations {
     add_sales_order_note: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -21589,12 +24644,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21611,7 +24677,10 @@ export interface operations {
     patch_sales_order_note: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 note_id: string;
@@ -21628,12 +24697,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21650,7 +24730,10 @@ export interface operations {
     resolve_sales_order_note: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 note_id: string;
@@ -21667,12 +24750,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21689,7 +24783,10 @@ export interface operations {
     pick_up_sales_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -21705,12 +24802,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21727,7 +24835,10 @@ export interface operations {
     request_pricing_approval: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -21743,12 +24854,23 @@ export interface operations {
             /** @description Accepted */
             202: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21765,7 +24887,10 @@ export interface operations {
     reschedule_sales_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -21781,12 +24906,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21803,7 +24939,10 @@ export interface operations {
     ship_sales_order: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -21819,12 +24958,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21841,7 +24991,10 @@ export interface operations {
     split_sales_order_line: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -21857,12 +25010,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21949,7 +25113,10 @@ export interface operations {
     upsert_sales_price_list: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -21964,12 +25131,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -21986,7 +25164,10 @@ export interface operations {
     lookup_sales_price: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -22001,12 +25182,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -22023,7 +25215,10 @@ export interface operations {
     evaluate_quote_matrix: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -22038,12 +25233,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -22097,7 +25303,10 @@ export interface operations {
     create_sales_quote: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -22112,12 +25321,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -22134,7 +25354,10 @@ export interface operations {
     accept_sales_quote: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -22150,12 +25373,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -22172,7 +25406,10 @@ export interface operations {
     award_sales_quote: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -22188,12 +25425,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -22210,7 +25458,10 @@ export interface operations {
     expire_sales_quote: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -22226,12 +25477,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -22248,7 +25510,10 @@ export interface operations {
     invoice_sales_quote: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -22264,12 +25529,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -22321,7 +25597,10 @@ export interface operations {
     revise_sales_quote: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -22337,12 +25616,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -22396,7 +25686,10 @@ export interface operations {
     send_sales_quote: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 tenant: string;
@@ -22412,12 +25705,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -22467,7 +25771,10 @@ export interface operations {
     mint_token: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -22482,12 +25789,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["MintedTokenReply"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -22504,7 +25822,10 @@ export interface operations {
     revoke_token: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
                 token_id: string;
@@ -22516,12 +25837,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["DeletedReply"];
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -22573,7 +25905,10 @@ export interface operations {
     receive_tenant_webhook: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 provider: string;
                 tenant: string;
@@ -22589,12 +25924,23 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -22647,7 +25993,10 @@ export interface operations {
     plan_wms_wave_pick: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 tenant: string;
             };
@@ -22662,12 +26011,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */
@@ -22684,7 +26044,10 @@ export interface operations {
     seed_sample_tenant: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting. */
+                "Idempotency-Key"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -22697,6 +26060,8 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
@@ -22708,12 +26073,23 @@ export interface operations {
             /** @description Created */
             201: {
                 headers: {
+                    /** @description Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution. */
+                    "Idempotency-Replayed"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: unknown;
                     };
+                };
+            };
+            /** @description Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
             /** @description Canonical error envelope */

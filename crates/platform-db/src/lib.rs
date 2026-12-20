@@ -13,7 +13,11 @@ pub use event_chain::{
     EventChainRow, EventChainVerification, GENESIS_EVENT_HASH, compute_event_chain_hash,
     require_valid_event_hash_chain, verify_event_hash_chain_on_conn,
 };
-pub use http_idempotency::{HttpIdempotencyClaim, HttpIdempotencyResponse, HttpIdempotencyScope};
+pub use http_idempotency::{
+    ActiveHttpIdempotency, DEFAULT_IN_FLIGHT_LEASE_SECS, HttpIdempotencyClaim,
+    HttpIdempotencyCommittedRecord, HttpIdempotencyResponse, HttpIdempotencyScope,
+    HttpIdempotencyScopeGuard, enter_http_idempotency_scope,
+};
 pub use migrations::{
     AppliedMigration, LATEST_SCHEMA_VERSION, MIGRATION_HTTP_IDEMPOTENCY_SQL, MIGRATION_V1_SQL,
     MIGRATION_V2_SQL, MIGRATION_V3_SQL, MIGRATIONS, Migration, applied_migrations,

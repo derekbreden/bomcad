@@ -107,6 +107,18 @@ impl LoanBook {
             let Some(loan) = book.loans.get_mut(id) else {
                 continue;
             };
+            let prev_date = loan.last_activity_date.unwrap_or(loan.origination_date);
+            if date > prev_date
+                && loan.current_principal_balance > Decimal::ZERO
+                && loan.apr_percent > Decimal::ZERO
+            {
+                let days = (date - prev_date).num_days();
+                let rate = loan.apr_percent / Decimal::from(100);
+                loan.accrued_unpaid_interest += loan.current_principal_balance
+                    * rate
+                    * Decimal::from(days)
+                    / Decimal::from(365);
+            }
             loan.last_activity_date =
                 Some(loan.last_activity_date.map_or(date, |last| last.max(date)));
             match item {
@@ -129,6 +141,9 @@ impl LoanBook {
                         round_ccy(loan.total_principal_paid + payment.principal_amount, ccy);
                     loan.total_interest_paid =
                         round_ccy(loan.total_interest_paid + payment.interest_amount, ccy);
+                    loan.accrued_unpaid_interest = (loan.accrued_unpaid_interest
+                        - payment.interest_amount)
+                        .max(Decimal::ZERO);
                     loan.current_principal_balance = round_ccy(
                         loan.current_principal_balance - payment.principal_amount,
                         ccy,

@@ -734,56 +734,81 @@ impl TenantRegistry {
             return Err(err);
         }
 
-        // Stage and verify all attachments/files BEFORE touching the live database so a read-only
-        // directory or write failure aborts cleanly without losing supporting documents.
-        let mut staged_attachments: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // Stage every supporting file into isolated per-root staging directories BEFORE touching
+        // the live database or existing attachments so replacement is a directory-level swap and
+        // rollback restores both SQLite and supporting directories with zero mixed versions.
+        let asset_roots = ["attachments", "files"];
+        let mut staged_trees: Vec<(&'static str, PathBuf)> = Vec::new();
+        let mut restored_attachments = 0usize;
         let stage_attachments_result: ErpResult<()> = (|| {
-            for (idx, (rel, data)) in extracted.iter().enumerate() {
-                if !(rel.starts_with("attachments/") || rel.starts_with("files/")) {
+            let mut created_roots: BTreeMap<&'static str, PathBuf> = BTreeMap::new();
+            for (rel, data) in &extracted {
+                let Some(root_name) = asset_roots
+                    .iter()
+                    .copied()
+                    .find(|root| rel.starts_with(&format!("{root}/")))
+                else {
                     continue;
-                }
+                };
                 validate_backup_entry_name(rel)?;
-                let target_path = canon_dir.join(rel);
+                let sub_rel = rel
+                    .strip_prefix(&format!("{root_name}/"))
+                    .ok_or_else(|| ErpError::Validation(format!("invalid asset path '{rel}'")))?;
+                let stage_root = match created_roots.get(root_name) {
+                    Some(p) => p.clone(),
+                    None => {
+                        let dir = canon_dir.join(format!(".restore-tree-{root_name}-{nonce}"));
+                        fs::create_dir_all(&dir)?;
+                        set_private_dir_perms(&dir)?;
+                        created_roots.insert(root_name, dir.clone());
+                        dir
+                    }
+                };
+                let target_path = stage_root.join(sub_rel);
                 let parent = target_path.parent().ok_or_else(|| {
                     ErpError::Validation(format!("restore asset '{rel}' has no parent directory"))
                 })?;
                 fs::create_dir_all(parent).map_err(|e| {
                     ErpError::Storage(format!(
-                        "cannot create restore asset directory for '{rel}': {e}"
+                        "cannot create restore staging directory for '{rel}': {e}"
                     ))
                 })?;
+                let canon_stage = fs::canonicalize(&stage_root)?;
                 let canon_parent = fs::canonicalize(parent)?;
-                if !canon_parent.starts_with(&canon_dir) {
+                if !canon_parent.starts_with(&canon_stage) {
                     return Err(ErpError::Validation(format!(
-                        "restore asset path escapes tenant directory: '{rel}'"
+                        "restore asset path escapes staging directory: '{rel}'"
                     )));
                 }
                 reject_symlink_path(&target_path, "restore asset file")?;
-                let tmp_path = canon_parent.join(format!(".restore-asset-{nonce}-{idx}.tmp"));
-                fs::write(&tmp_path, data).map_err(|e| {
+                fs::write(&target_path, data).map_err(|e| {
                     ErpError::Storage(format!(
                         "failed staging restore attachment '{rel}': {e}"
                     ))
                 })?;
-                set_private_file_perms(&tmp_path)?;
-                staged_attachments.push((tmp_path, target_path));
+                set_private_file_perms(&target_path)?;
+                restored_attachments += 1;
+            }
+            for (root_name, stage_root) in created_roots {
+                staged_trees.push((root_name, stage_root));
             }
             Ok(())
         })();
+        let cleanup_staged_trees = |trees: &[(&'static str, PathBuf)]| {
+            for (_, dir) in trees {
+                let _ = fs::remove_dir_all(dir);
+            }
+        };
         if let Err(err) = stage_attachments_result {
             let _ = fs::remove_file(&staging_path);
-            for (tmp_path, _) in &staged_attachments {
-                let _ = fs::remove_file(tmp_path);
-            }
+            cleanup_staged_trees(&staged_trees);
             return Err(err);
         }
 
         let pre_restore_dir = canon_dir.join(".pre-restore-backups");
         if let Err(err) = fs::create_dir_all(&pre_restore_dir) {
             let _ = fs::remove_file(&staging_path);
-            for (tmp_path, _) in &staged_attachments {
-                let _ = fs::remove_file(tmp_path);
-            }
+            cleanup_staged_trees(&staged_trees);
             return Err(err.into());
         }
         set_private_dir_perms(&pre_restore_dir)?;
@@ -797,18 +822,14 @@ impl TenantRegistry {
             Ok(report) => report,
             Err(err) => {
                 let _ = fs::remove_file(&staging_path);
-                for (tmp_path, _) in &staged_attachments {
-                    let _ = fs::remove_file(tmp_path);
-                }
+                cleanup_staged_trees(&staged_trees);
                 return Err(err);
             }
         };
 
         if let Err(err) = self.evict_cached(slug) {
             let _ = fs::remove_file(&staging_path);
-            for (tmp_path, _) in &staged_attachments {
-                let _ = fs::remove_file(tmp_path);
-            }
+            cleanup_staged_trees(&staged_trees);
             return Err(err);
         }
         for suffix in ["-wal", "-shm", "-journal"] {
@@ -817,37 +838,108 @@ impl TenantRegistry {
                 let _ = fs::remove_file(&sidecar);
             }
         }
-        if let Err(err) = fs::rename(&staging_path, &db_path) {
-            let _ = fs::remove_file(&staging_path);
-            for (tmp_path, _) in &staged_attachments {
-                let _ = fs::remove_file(tmp_path);
-            }
-            return Err(err.into());
-        }
-        set_private_file_perms(&db_path)?;
 
-        let mut restored_attachments = 0usize;
-        for (idx, (tmp_path, target_path)) in staged_attachments.iter().enumerate() {
-            if let Err(err) = fs::rename(tmp_path, target_path) {
-                for (leftover, _) in staged_attachments.iter().skip(idx) {
-                    let _ = fs::remove_file(leftover);
-                }
-                if let Ok(prev_archive) = fs::read(&snapshot_path)
-                    && let Ok(prev_sqlite) = extract_verified_backup_sqlite(&prev_archive)
-                {
-                    let rollback_tmp = canon_dir.join(format!(".restore-rollback-{nonce}.sqlite"));
-                    if fs::write(&rollback_tmp, &prev_sqlite).is_ok() {
-                        let _ = fs::rename(&rollback_tmp, &db_path);
-                        let _ = set_private_file_perms(&db_path);
+        // Atomically move live SQLite + supporting directories aside before swapping staged copies in,
+        // so any failure restores the exact pre-restore set and surfaces any rollback failure explicitly.
+        let prev_db_path = canon_dir.join(format!(".restore-prev-db-{nonce}.sqlite"));
+        let mut moved_prev_db = false;
+        let mut moved_prev_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut swapped_new_dirs: Vec<PathBuf> = Vec::new();
+
+        let swap_result: ErpResult<()> = (|| {
+            if db_path.exists() {
+                fs::rename(&db_path, &prev_db_path)?;
+                moved_prev_db = true;
+            }
+            for &root_name in &asset_roots {
+                let live_dir = canon_dir.join(root_name);
+                if live_dir.exists() {
+                    reject_symlink_path(&live_dir, "live restore asset directory")?;
+                    if fs::metadata(&live_dir)?.permissions().readonly() {
+                        return Err(ErpError::Storage(format!(
+                            "cannot replace read-only restore directory '{}'",
+                            live_dir.display()
+                        )));
                     }
                 }
-                return Err(ErpError::Storage(format!(
-                    "failed committing restore attachment '{}'; rolled back database: {err}",
-                    target_path.display()
-                )));
             }
-            set_private_file_perms(target_path)?;
-            restored_attachments += 1;
+            for &root_name in &asset_roots {
+                let live_dir = canon_dir.join(root_name);
+                if live_dir.exists() {
+                    let prev_dir = canon_dir.join(format!(".restore-prev-{root_name}-{nonce}"));
+                    fs::rename(&live_dir, &prev_dir)?;
+                    moved_prev_dirs.push((live_dir, prev_dir));
+                }
+            }
+
+            fs::rename(&staging_path, &db_path)?;
+            set_private_file_perms(&db_path)?;
+
+            for (root_name, stage_root) in &staged_trees {
+                let live_dir = canon_dir.join(root_name);
+                fs::rename(stage_root, &live_dir)?;
+                set_private_dir_perms(&live_dir)?;
+                swapped_new_dirs.push(live_dir);
+            }
+            Ok(())
+        })();
+
+        if let Err(swap_err) = swap_result {
+            let mut rollback_errors: Vec<String> = Vec::new();
+            for new_dir in swapped_new_dirs.iter().rev() {
+                if new_dir.exists()
+                    && let Err(e) = fs::remove_dir_all(new_dir)
+                {
+                    rollback_errors.push(format!("remove partial '{}': {e}", new_dir.display()));
+                }
+            }
+            for (live_dir, prev_dir) in moved_prev_dirs.iter().rev() {
+                if prev_dir.exists()
+                    && let Err(e) = fs::rename(prev_dir, live_dir)
+                {
+                    rollback_errors.push(format!(
+                        "restore '{}' from '{}': {e}",
+                        live_dir.display(),
+                        prev_dir.display()
+                    ));
+                }
+            }
+            if moved_prev_db && prev_db_path.exists() {
+                if db_path.exists()
+                    && let Err(e) = fs::remove_file(&db_path)
+                {
+                    rollback_errors.push(format!("remove partial db: {e}"));
+                }
+                if let Err(e) = fs::rename(&prev_db_path, &db_path) {
+                    rollback_errors.push(format!("restore previous db: {e}"));
+                } else if let Err(e) = set_private_file_perms(&db_path) {
+                    rollback_errors.push(format!("chmod restored db: {e}"));
+                }
+            }
+            if staging_path.exists() {
+                let _ = fs::remove_file(&staging_path);
+            }
+            cleanup_staged_trees(&staged_trees);
+
+            let detail = if rollback_errors.is_empty() {
+                format!("restore swap failed and rolled back cleanly: {swap_err}")
+            } else {
+                format!(
+                    "restore swap failed ({swap_err}); rollback errors (use pre-restore snapshot '{}'): {}",
+                    snapshot_path.display(),
+                    rollback_errors.join("; ")
+                )
+            };
+            return Err(ErpError::Storage(detail));
+        }
+
+        if moved_prev_db && prev_db_path.exists() {
+            let _ = fs::remove_file(&prev_db_path);
+        }
+        for (_, prev_dir) in &moved_prev_dirs {
+            if prev_dir.exists() {
+                let _ = fs::remove_dir_all(prev_dir);
+            }
         }
 
         let restored_db = self.open_tenant(slug)?;

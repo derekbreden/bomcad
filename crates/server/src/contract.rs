@@ -50,6 +50,18 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                 }));
             }
 
+            let is_idempotent_write = path.starts_with("/api/tenants/")
+                && crate::idempotency::is_mutating_method(&entry.method);
+            if is_idempotent_write {
+                params.push(json!({
+                    "name": "Idempotency-Key",
+                    "in": "header",
+                    "required": false,
+                    "description": "Unique client retry key (1..=256 printable ASCII). Committed atomically with ledger writes so retries after transient errors, restarts, or lease expiry replay the original committed result without double-posting.",
+                    "schema": { "type": "string", "minLength": 1, "maxLength": 256 }
+                }));
+            }
+
             let mut op = Map::new();
             op.insert("operationId".into(), json!(entry.doc.operation_id));
             op.insert("summary".into(), json!(entry.doc.summary));
@@ -185,11 +197,32 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                     202 => "Accepted",
                     _ => "Success",
                 };
+                let mut resp_obj = Map::new();
+                resp_obj.insert("description".into(), json!(desc));
+                if is_idempotent_write {
+                    resp_obj.insert(
+                        "headers".into(),
+                        json!({
+                            "Idempotency-Replayed": {
+                                "description": "Set to 'true' when the response was replayed or recovered from an earlier committed Idempotency-Key execution, and 'false' on initial execution.",
+                                "schema": { "type": "string", "enum": ["true", "false"] }
+                            }
+                        }),
+                    );
+                }
+                resp_obj.insert("content".into(), ok_content.clone());
+                responses.insert(status.to_string(), JsonValue::Object(resp_obj));
+            }
+            if is_idempotent_write {
                 responses.insert(
-                    status.to_string(),
+                    "409".into(),
                     json!({
-                        "description": desc,
-                        "content": ok_content.clone(),
+                        "description": "Conflict: Idempotency-Key reused with a different payload (IDEMPOTENCY_PAYLOAD_MISMATCH), key already executing concurrently (IDEMPOTENCY_KEY_IN_FLIGHT), or stale expected_version (CONCURRENCY_CONFLICT).",
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/ApiErrorEnvelope" }
+                            }
+                        }
                     }),
                 );
             }

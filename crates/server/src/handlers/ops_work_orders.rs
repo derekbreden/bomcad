@@ -1,9 +1,9 @@
 use bomcad_ops::service::execution::{
-    CancelWorkOrderBody, CompleteWorkOrderBody, ConfirmWorkOrderBody, OutsideProcessReceiveBody,
-    OutsideProcessSendBody, RescheduleWorkOrderBody, ScrapRemakeBody, WorkOrderRemnantReturnBody,
-    KitWorkOrderBody, cancel_work_order, complete_work_order, confirm_work_order, kit_work_order,
-    outside_process_receive, outside_process_send, remnant_return, reschedule_work_order,
-    scrap_remake,
+    CancelWorkOrderBody, CompleteWorkOrderBody, ConfirmWorkOrderBody, KitLineInput,
+    KitWorkOrderBody, OutsideProcessReceiveBody, OutsideProcessSendBody, RescheduleWorkOrderBody,
+    ScrapRemakeBody, WorkOrderRemnantReturnBody, cancel_work_order, complete_work_order,
+    confirm_work_order, kit_work_order, outside_process_receive, outside_process_send,
+    remnant_return, reschedule_work_order, scrap_remake,
 };
 use bomcad_ops::service::split_mto::{
     ReleaseMtoWoBody, SplitWorkOrderBody, release_mto_work_order, split_work_order,
@@ -116,6 +116,27 @@ impl ApiSchema for ReleaseWorkOrderBody {
     }
 }
 
+impl ApiSchema for KitLineInput {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("KitLineInput", |r| {
+            object_schema(vec![
+                ("item_id", String::schema(r), true),
+                (
+                    "qty",
+                    serde_json::json!({ "type": "string", "description": "Decimal quantity string" }),
+                    true,
+                ),
+                ("lot_id", String::schema(r), false),
+                (
+                    "unit_cost",
+                    serde_json::json!({ "type": "string", "description": "Optional decimal unit cost string" }),
+                    false,
+                ),
+            ])
+        })
+    }
+}
+
 impl ApiSchema for KitWorkOrderBody {
     fn schema(reg: &mut SchemaRegistry) -> JsonValue {
         reg.register("KitWorkOrderBody", |r| {
@@ -123,7 +144,8 @@ impl ApiSchema for KitWorkOrderBody {
                 ("company", String::schema(r), false),
                 ("posting_date", String::schema(r), false),
                 ("storage_location", String::schema(r), false),
-                ("lines", Vec::<JsonValue>::schema(r), false),
+                ("lines", Vec::<KitLineInput>::schema(r), false),
+                ("expected_version", u64::schema(r), false),
             ])
         })
     }
@@ -196,6 +218,7 @@ impl ApiSchema for ConfirmWorkOrderBody {
                 ("scrap_category", String::schema(r), false),
                 ("scrap_reason_code", String::schema(r), false),
                 ("confirmed_at", String::schema(r), false),
+                ("expected_version", u64::schema(r), false),
             ])
         })
     }

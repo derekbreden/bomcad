@@ -6,7 +6,7 @@ use bomcad_books::finance_service::{
     Summary1099Query, TrialBalanceQuery,
 };
 use bomcad_integrations::adapters::sha256_hex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 
 use crate::caller::TenantContext;
@@ -46,6 +46,118 @@ pub struct PeriodPath {
 #[derive(Debug, Deserialize)]
 pub struct BooksOpPath {
     pub op: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(transparent)]
+pub struct PostJournalRequestBody(pub JsonValue);
+
+impl ApiSchema for PostJournalRequestBody {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        let line_schema = reg.register("ManualJournalLineInput", |r| {
+            object_schema(vec![
+                ("account", String::schema(r), true),
+                (
+                    "debit",
+                    json!({ "type": "string", "description": "Non-negative decimal string (exact 2dp)" }),
+                    false,
+                ),
+                (
+                    "credit",
+                    json!({ "type": "string", "description": "Non-negative decimal string (exact 2dp)" }),
+                    false,
+                ),
+                ("memo", String::schema(r), false),
+                ("dimensions", json!({ "type": "object", "additionalProperties": true }), false),
+            ])
+        });
+        reg.register("PostJournalRequestBody", |r| {
+            object_schema(vec![
+                ("company", String::schema(r), false),
+                ("entry_id", String::schema(r), false),
+                ("date", String::schema(r), true),
+                ("memo", String::schema(r), false),
+                ("currency", String::schema(r), false),
+                ("period", json!({ "oneOf": [{ "type": "integer" }, { "type": "string" }] }), false),
+                ("lines", json!({ "type": "array", "minItems": 2, "items": line_schema }), true),
+                ("sign_off", json!({ "type": "object", "additionalProperties": true }), false),
+            ])
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct PostedJournalResponseBody(pub JsonValue);
+
+impl ApiSchema for PostedJournalResponseBody {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("PostedJournalResponseBody", |r| {
+            object_schema(vec![
+                (
+                    "entry",
+                    json!({
+                        "type": "object",
+                        "required": ["id", "company", "posting_date", "lines"],
+                        "properties": {
+                            "id": { "type": "string" },
+                            "company": { "type": "string" },
+                            "posting_date": { "type": "string", "format": "date" },
+                            "reference": { "type": "string" },
+                            "lines": { "type": "array", "items": { "type": "object", "additionalProperties": true } }
+                        },
+                        "additionalProperties": true
+                    }),
+                    true,
+                ),
+                ("event_id", String::schema(r), true),
+            ])
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(transparent)]
+pub struct BooksOpRequestBody(pub JsonValue);
+
+impl ApiSchema for BooksOpRequestBody {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("BooksOpRequestBody", |r| {
+            json!({
+                "type": "object",
+                "description": "Operation-specific JSON parameters for /books/op/{op}. Decimal amounts must be strings; mutating operations require confirmed human sign_off and accept Idempotency-Key.",
+                "properties": {
+                    "company": String::schema(r),
+                    "sign_off": {
+                        "type": "object",
+                        "properties": {
+                            "confirmed": { "type": "boolean" },
+                            "actor_id": { "type": "string" }
+                        },
+                        "additionalProperties": true
+                    },
+                    "expected_version": u64::schema(r)
+                },
+                "additionalProperties": true
+            })
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct BooksOpResponseBody(pub JsonValue);
+
+impl ApiSchema for BooksOpResponseBody {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("BooksOpResponseBody", |_r| {
+            json!({
+                "type": "object",
+                "description": "Operation-specific Books result payload (accounts, balances, subledger rows, bills, invoices, checks, or period close report).",
+                "additionalProperties": true
+            })
+        })
+    }
 }
 
 fn finance_caller(ctx: &TenantContext) -> FinanceCaller<'_> {
@@ -332,13 +444,13 @@ pub async fn get_finance_journal(
 
 pub async fn post_journal(
     ctx: TenantContext,
-    JsonBody(payload): JsonBody<JsonValue>,
-) -> ApiCreatedResult<JsonValue> {
+    JsonBody(payload): JsonBody<PostJournalRequestBody>,
+) -> ApiCreatedResult<PostedJournalResponseBody> {
     let tenant_dir = ctx.tenant_dir()?;
-    let outcome = finance_service::post_journal(&ctx.db, &tenant_dir, finance_caller(&ctx), payload)
+    let outcome = finance_service::post_journal(&ctx.db, &tenant_dir, finance_caller(&ctx), payload.0)
         .map_err(map_finance_err)?;
     let data = ctx.emit_events(outcome.data, outcome.notify_event);
-    Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(PostedJournalResponseBody(data)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_reverse_journal(
@@ -455,10 +567,10 @@ pub async fn post_1099_iris(
 pub async fn post_books_op(
     ctx: TenantContext,
     PathParams(path): PathParams<BooksOpPath>,
-    OptionalJsonBody(body): OptionalJsonBody<JsonValue>,
-) -> ApiResult<JsonValue> {
+    OptionalJsonBody(body): OptionalJsonBody<BooksOpRequestBody>,
+) -> ApiResult<BooksOpResponseBody> {
     let tenant_dir = ctx.tenant_dir()?;
-    let params = if body.is_null() { json!({}) } else { body };
+    let params = if body.0.is_null() { json!({}) } else { body.0 };
     let outcome = finance_service::execute_books_op(
         &ctx.db,
         &tenant_dir,
@@ -468,7 +580,7 @@ pub async fn post_books_op(
     )
     .map_err(map_finance_err)?;
     let data = ctx.emit_events(outcome.data, outcome.notify_event);
-    Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(BooksOpResponseBody(data)).with_tenant(ctx.tenant()))
 }
 
 pub async fn download_accountant_zip(

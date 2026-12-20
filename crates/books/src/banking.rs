@@ -986,6 +986,8 @@ pub fn import_statement_with_options(
     // so two genuine identical charges in one statement both import cleanly, while re-importing
     // the exact same file (or overlapping file with those same 2 charges) skips both cleanly.
     let mut per_file_occ: BTreeMap<(NaiveDate, String, String), usize> = BTreeMap::new();
+    let mut batch_ext_occ: BTreeMap<(String, NaiveDate, String, String), usize> = BTreeMap::new();
+    let mut batch_dedup_keys: BTreeSet<String> = BTreeSet::new();
     let mut imported_count = 0usize;
     let mut duplicate_skipped_count = 0usize;
     let mut updated_pending_count = 0usize;
@@ -1117,17 +1119,38 @@ pub fn import_statement_with_options(
                 && !raw_line.pending
                 && (prev.amount != amt
                     || prev.date != raw_line.date
-                    || !prev.description.eq_ignore_ascii_case(&norm_desc))
+                    || !prev.description.eq_ignore_ascii_case(&norm_desc)
+                    || batch_dedup_keys.contains(&dedup_key))
                 && let Some(ref ext) = ext_opt
             {
-                dedup_key = format!(
-                    "ext_dated|{}|{}|{}|{}|{}",
-                    acct.code.as_str(),
-                    ext,
+                let ext_occ_key = (
+                    ext.clone(),
                     raw_line.date,
                     norm_desc.to_ascii_lowercase(),
-                    fmt_money_2(amt)
+                    fmt_money_2(amt),
                 );
+                let occ = batch_ext_occ.entry(ext_occ_key).or_insert(0);
+                *occ += 1;
+                dedup_key = if *occ == 1 {
+                    format!(
+                        "ext_dated|{}|{}|{}|{}|{}",
+                        acct.code.as_str(),
+                        ext,
+                        raw_line.date,
+                        norm_desc.to_ascii_lowercase(),
+                        fmt_money_2(amt)
+                    )
+                } else {
+                    format!(
+                        "ext_dated|{}|{}|{}|{}|{}|{}",
+                        acct.code.as_str(),
+                        ext,
+                        raw_line.date,
+                        norm_desc.to_ascii_lowercase(),
+                        fmt_money_2(amt),
+                        *occ
+                    )
+                };
                 if let Some(prev_dated) = existing_by_dedup.get(&dedup_key) {
                     duplicate_skipped_count += 1;
                     line_ids.push(prev_dated.line_id.clone());
@@ -1139,6 +1162,7 @@ pub fn import_statement_with_options(
                 continue;
             }
         }
+        batch_dedup_keys.insert(dedup_key.clone());
 
         let line_id = format!(
             "STL-{}-{}",

@@ -354,3 +354,113 @@ proptest! {
         });
     }
 }
+
+#[tokio::test]
+async fn failed_response_save_never_double_posts_and_replays_original_journal_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (booted, router, auth) = setup_shop(dir.path()).await;
+    let base_count = tenant_event_count(&router, &auth).await;
+    let db_path = dir.path().join(".bomcad/tenants/shop/workspace.sqlite");
+    let db = bomcad_platform_db::TenantDb::open(&db_path).expect("shop db");
+
+    // Force only the final status='completed' HTTP response save to abort after the journal commits.
+    db.with_writer_tx(|tx| {
+        tx.execute_batch(
+            "CREATE TRIGGER fail_idem_complete BEFORE UPDATE ON http_idempotency
+             WHEN NEW.status = 'completed'
+             BEGIN SELECT RAISE(ABORT, 'simulated response-save failure'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install trigger");
+
+    let payload = journal_body("250.00", "cedar retry probe");
+    let (st1, _, body1) = send_json(
+        &router,
+        req_with_idem(
+            Method::POST,
+            "/api/tenants/shop/finance/journal",
+            Some(&auth),
+            Some("cedar-fault-key-1"),
+            Some(payload.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::INTERNAL_SERVER_ERROR, "{body1}");
+    assert_eq!(
+        tenant_event_count(&router, &auth).await,
+        base_count + 1,
+        "journal committed once even though completed-response save aborted"
+    );
+
+    // Backdate created_at beyond the 300s in-flight lease and reboot the server to prove
+    // committed rows are never reclaimed as stale in_flight claims on restart.
+    db.with_writer_tx(|tx| {
+        tx.execute_batch(
+            "DROP TRIGGER fail_idem_complete;
+             UPDATE http_idempotency SET created_at = '2020-01-01T00:00:00+00:00';",
+        )?;
+        Ok(())
+    })
+    .expect("drop trigger & backdate");
+    drop(db);
+    drop(router);
+    drop(booted);
+
+    let rebooted = boot_local_workspace(&ServerConfig::local(dir.path(), 3480)).expect("reboot");
+    let reboot_auth = format!("Bearer {}", rebooted.loopback_token);
+    let reboot_router = build_router(rebooted.app.clone());
+
+    let (st2, hdrs2, body2) = send_json(
+        &reboot_router,
+        req_with_idem(
+            Method::POST,
+            "/api/tenants/shop/finance/journal",
+            Some(&reboot_auth),
+            Some("cedar-fault-key-1"),
+            Some(payload.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CREATED, "{body2}");
+    assert_eq!(
+        hdrs2
+            .get(&HEADER_IDEMPOTENCY_REPLAYED)
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let recovered_id = body2["data"]["entry"]["id"]
+        .as_str()
+        .expect("recovered journal entry id");
+    assert_eq!(recovered_id, "JE-000001");
+    assert_eq!(
+        tenant_event_count(&reboot_router, &reboot_auth).await,
+        base_count + 1,
+        "retry after interrupted response save must never post a duplicate journal"
+    );
+
+    // Subsequent retry now replays from the completed cache with the exact same journal ID.
+    let (st3, hdrs3, body3) = send_json(
+        &reboot_router,
+        req_with_idem(
+            Method::POST,
+            "/api/tenants/shop/finance/journal",
+            Some(&reboot_auth),
+            Some("cedar-fault-key-1"),
+            Some(payload),
+        ),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::CREATED, "{body3}");
+    assert_eq!(
+        hdrs3
+            .get(&HEADER_IDEMPOTENCY_REPLAYED)
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(body3["data"]["entry"]["id"].as_str(), Some("JE-000001"));
+    assert_eq!(
+        tenant_event_count(&reboot_router, &reboot_auth).await,
+        base_count + 1
+    );
+}

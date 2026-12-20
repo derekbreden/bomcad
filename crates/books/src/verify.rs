@@ -15,10 +15,10 @@ use sha2::{Digest, Sha256};
 
 use bomcad_erp_core::{
     AccountCode, CompanyCode, ErpResult, EventEnvelope, EventFilter, EventId, EventStore,
-    FiscalPeriod, JournalEntry, PeriodStatus, apply_period_event, is_period_event_aggregate,
-    is_period_transition_event, period_closing_range,
+    FiscalPeriod, JournalEntry, PartId, PeriodStatus, accounts, apply_period_event,
+    is_period_event_aggregate, is_period_transition_event, period_closing_range,
 };
-use bomcad_ledger::StockLedger;
+use bomcad_ledger::{MovementType, StockEventPayload, StockLedger};
 use bomcad_platform_db::TenantDb;
 
 use crate::accounts::build_finance_engine;
@@ -150,13 +150,13 @@ pub fn verify_workspace(ws: &BooksWorkspace) -> ErpResult<WorkspaceVerificationR
         })
         .max()
         .unwrap_or_else(|| Utc::now().date_naive());
+    let accounts = crate::accounts::load_accounts_catalog(ws)?;
     let trial_balance_check = check_trial_balance(ws, &currency, tb_as_of);
-    let (periods_check, closed_periods) = check_closed_periods(&events, &checkpoints);
-    let inventory_check = check_inventory(company, &events, &currency);
+    let (periods_check, closed_periods) = check_closed_periods(&events, &checkpoints, &accounts);
+    let inventory_check = check_inventory(ws, company, &events, &currency);
     let deposits_check = check_deposits(ws, &events, &currency, tb_as_of);
     let subledgers_check = check_subledgers(ws, &currency);
 
-    let accounts = crate::accounts::load_accounts_catalog(ws)?;
     let checks = vec![
         chain_check,
         journal_check,
@@ -427,10 +427,13 @@ fn check_trial_balance(
 fn check_closed_periods(
     events: &[EventEnvelope],
     checkpoints: &[StoredCheckpointRow],
+    accounts: &BTreeMap<AccountCode, crate::accounts::BooksAccount>,
 ) -> (VerificationCheck, Vec<String>) {
     let mut issues = Vec::new();
     let mut states: BTreeMap<String, PeriodStatus> = BTreeMap::new();
     let mut event_ids: BTreeSet<EventId> = BTreeSet::new();
+    let mut closed_chart_by_period: BTreeMap<String, serde_json::Map<String, serde_json::Value>> =
+        BTreeMap::new();
 
     let mut event_seq_by_id: BTreeMap<EventId, u64> = BTreeMap::new();
 
@@ -445,6 +448,17 @@ fn check_closed_periods(
                 .entry(ev.aggregate_id.clone())
                 .or_insert(PeriodStatus::Open);
             *entry = apply_period_event(*entry, &ev.event_type, &ev.payload);
+            if *entry == PeriodStatus::Closed {
+                if let Some(snap) = ev
+                    .payload
+                    .get("closed_account_classifications")
+                    .and_then(|v| v.as_object())
+                {
+                    closed_chart_by_period.insert(ev.aggregate_id.clone(), snap.clone());
+                }
+            } else {
+                closed_chart_by_period.remove(&ev.aggregate_id);
+            }
             continue;
         }
         if matches!(ev.event_type.as_str(), "journal.posted" | "journal.reversed")
@@ -586,6 +600,37 @@ fn check_closed_periods(
         .filter_map(|(k, status)| (status == PeriodStatus::Closed).then_some(k))
         .collect();
 
+    for period_key in &closed_periods {
+        if let Some(snap_map) = closed_chart_by_period.get(period_key) {
+            for (code, snap_val) in snap_map {
+                let expected_type = snap_val
+                    .get("account_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let expected_hint = snap_val
+                    .get("tax_line_hint")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match accounts.get(&AccountCode::new(code)) {
+                    None => {
+                        issues.push(format!(
+                            "Closed period {period_key} account '{code}' ({expected_type}) is missing from the chart of accounts"
+                        ));
+                    }
+                    Some(cur) => {
+                        let actual_type = format!("{:?}", cur.account_type);
+                        let actual_hint = cur.tax_line_hint.as_deref().unwrap_or("");
+                        if actual_type != expected_type || actual_hint != expected_hint {
+                            issues.push(format!(
+                                "Closed period {period_key} chart classification drift on account '{code}': closed as {expected_type} (tax_line='{expected_hint}'), currently {actual_type} (tax_line='{actual_hint}')"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let passed = issues.is_empty();
     let count = closed_periods.len();
     let summary = if !passed {
@@ -613,7 +658,19 @@ fn check_closed_periods(
     )
 }
 
+pub(crate) fn check_inventory_for_close(ws: &BooksWorkspace) -> ErpResult<VerificationCheck> {
+    let company = ws.company();
+    let currency = ws.company_details().currency.as_str().to_string();
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(company.clone()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq.unwrap_or(0));
+    Ok(check_inventory(ws, company, &events, &currency))
+}
+
 fn check_inventory(
+    ws: &BooksWorkspace,
     company: &CompanyCode,
     events: &[EventEnvelope],
     currency: &str,
@@ -671,9 +728,144 @@ fn check_inventory(
         ));
     }
 
+    // Reconcile work-order job WIP (issued quantities, material cost, FG receipts) against
+    // stock movements and GL 1310 (Work in Process) whenever work orders exist.
+    let mut ops = bomcad_ops::OpsEngine::new("verify");
+    if let Err(err) = ops.replay_orders_from_store(ws.store(), Some(company)) {
+        issues.push(format!("Work-order replay failed: {err}"));
+    } else if !ops.work_orders().is_empty() {
+        let reversed_ids: BTreeSet<EventId> = events.iter().filter_map(|e| e.reverses).collect();
+        let mut stock_issue_qty: BTreeMap<(String, PartId), Decimal> = BTreeMap::new();
+        let mut stock_issue_unit_match: BTreeMap<(String, PartId), bool> = BTreeMap::new();
+        let mut stock_issue_reserved_val: BTreeMap<String, Decimal> = BTreeMap::new();
+        let mut stock_issue_adhoc_val = Decimal::ZERO;
+        let mut stock_fg_val: BTreeMap<String, Decimal> = BTreeMap::new();
+        let mut has_wo_stock_movements = false;
+
+        for ev in events {
+            if !ev.event_type.starts_with("stock.")
+                || ev.reverses.is_some()
+                || reversed_ids.contains(&ev.id)
+            {
+                continue;
+            }
+            let Ok(payload) = serde_json::from_value::<StockEventPayload>(ev.payload.clone())
+            else {
+                continue;
+            };
+            let Some(ref oid) = payload.order_id else {
+                continue;
+            };
+            match payload.movement_type {
+                MovementType::GoodsIssueToOrder => {
+                    has_wo_stock_movements = true;
+                    let wo_opt = ops.work_order(&bomcad_ops::WorkOrderId::new(oid));
+                    if let Some(wo) = wo_opt {
+                        if let Some(res) =
+                            wo.reservations.iter().find(|r| r.part_id == payload.part_id)
+                        {
+                            *stock_issue_qty
+                                .entry((oid.clone(), payload.part_id.clone()))
+                                .or_insert(Decimal::ZERO) += payload.tx_qty.value;
+                            let u_match = stock_issue_unit_match
+                                .entry((oid.clone(), payload.part_id.clone()))
+                                .or_insert(true);
+                            if payload.tx_qty.unit != res.required_qty.unit {
+                                *u_match = false;
+                            }
+                            *stock_issue_reserved_val
+                                .entry(oid.clone())
+                                .or_insert(Decimal::ZERO) += payload.wip_delta;
+                        } else {
+                            stock_issue_adhoc_val += payload.wip_delta;
+                        }
+                    } else {
+                        stock_issue_adhoc_val += payload.wip_delta;
+                    }
+                }
+                MovementType::GoodsReceiptFromOrder => {
+                    has_wo_stock_movements = true;
+                    *stock_fg_val.entry(oid.clone()).or_insert(Decimal::ZERO) +=
+                        payload.total_value;
+                }
+                _ => {}
+            }
+        }
+
+        let mut gl_wip_1310 = Decimal::ZERO;
+        let mut has_gl_wip_postings = false;
+        for ev in events {
+            if ev.event_type != "journal.posted" {
+                continue;
+            }
+            if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload.clone()) {
+                for line in &je.lines {
+                    if line.account.as_str() == accounts::INVENTORY_WIP {
+                        has_gl_wip_postings = true;
+                        gl_wip_1310 += line.functional_debit - line.functional_credit;
+                    }
+                }
+            }
+        }
+
+        let cent = Decimal::new(1, 2);
+        let mut total_wo_wip = Decimal::ZERO;
+        for (wo_id, order) in ops.work_orders() {
+            let oid = wo_id.as_str().to_string();
+            total_wo_wip += order.wip_functional_balance + ops.non_stock_wip_cost(wo_id);
+
+            if let Some(&stock_val) = stock_issue_reserved_val.get(&oid) {
+                for res in &order.reservations {
+                    let key = (oid.clone(), res.part_id.clone());
+                    if let Some(&issued_stock_qty) = stock_issue_qty.get(&key)
+                        && stock_issue_unit_match.get(&key).copied().unwrap_or(false)
+                        && issued_stock_qty != res.issued_qty
+                    {
+                        issues.push(format!(
+                            "Work order '{oid}' part '{}' stock issues ({issued_stock_qty}) differ from recorded job kitted qty ({})",
+                            res.part_id, res.issued_qty
+                        ));
+                    }
+                }
+                let expected_mat_wip = (order.wip_material_cost * order.fx_rate).round_dp(2);
+                if (stock_val.round_dp(2) - expected_mat_wip).abs() > cent {
+                    issues.push(format!(
+                        "Work order '{oid}' stock material WIP ({}) differs from recorded job material WIP ({})",
+                        fmt_money_grouped(stock_val),
+                        fmt_money_grouped(expected_mat_wip)
+                    ));
+                }
+            }
+
+            if let Some(&fg_val) = stock_fg_val.get(&oid) {
+                let expected_fg = (order.wip_completed_fg_cost * order.fx_rate).round_dp(2);
+                if (fg_val.round_dp(2) - expected_fg).abs() > cent {
+                    issues.push(format!(
+                        "Work order '{oid}' finished-goods stock receipts ({}) differ from recorded job completed cost ({})",
+                        fmt_money_grouped(fg_val),
+                        fmt_money_grouped(expected_fg)
+                    ));
+                }
+            }
+        }
+
+        if has_wo_stock_movements || has_gl_wip_postings {
+            let expected_gl_wip = (total_wo_wip + stock_issue_adhoc_val).round_dp(2);
+            let actual_gl_wip = gl_wip_1310.round_dp(2);
+            if (actual_gl_wip - expected_gl_wip).abs() > cent {
+                issues.push(format!(
+                    "GL WIP (1310) balance ({}) differs from replayed work-order WIP total ({}) by {}",
+                    fmt_money_grouped(actual_gl_wip),
+                    fmt_money_grouped(expected_gl_wip),
+                    fmt_money_grouped(actual_gl_wip - expected_gl_wip)
+                ));
+            }
+        }
+    }
+
     let passed = issues.is_empty();
     let summary = if !passed {
-        format!("{} inventory valuation or reservation issue(s) found", issues.len())
+        format!("{} inventory valuation, WIP, or reservation issue(s) found", issues.len())
     } else if count == 0 && recon.subledger_total_value.is_zero() {
         "No inventory positions recorded".to_string()
     } else {
@@ -1267,5 +1459,74 @@ mod tests {
         let chain = report.checks.iter().find(|c| c.id == "event_chain").unwrap();
         assert!(!chain.passed);
         assert!(chain.issues.iter().any(|m| m.contains("hash mismatch")));
+    }
+
+    #[test]
+    fn detects_post_close_chart_reclassification_and_blocks_cpa_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = testing::books(dir.path(), testing::company("SHOP", "Maple Bike Shop")).unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-1".into(),
+                date: d(2026, 1, 2),
+                memo: "Seed cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: Decimal::new(500000, 2),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: Decimal::new(500000, 2),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        crate::reports::close_month(
+            &ws,
+            crate::reports::CloseMonthRequest {
+                year: 2026,
+                month: 1,
+                require_bank_reconciliation: false,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let before = verify_workspace(&ws).unwrap();
+        assert!(before.passed, "{before:?}");
+
+        // Silently mutate account 6320 from Expense to Asset directly in SQLite after period close.
+        ws.store()
+            .with_writer_tx(|tx| {
+                tx.execute(
+                    "UPDATE master_accounts SET account_type = 'Asset' WHERE company = 'SHOP' AND code = '6320'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let after = verify_workspace(&ws).unwrap();
+        assert!(!after.passed, "post-close chart mutation must fail verify");
+        assert_ne!(before.audit_digest_sha256, after.audit_digest_sha256);
+        let periods = after.checks.iter().find(|c| c.id == "closed_periods").unwrap();
+        assert!(!periods.passed);
+        assert!(periods.issues.iter().any(|m| m.contains("chart classification drift")));
+
+        let cpa_err = crate::export_zip::build_accountant_zip_bytes(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 1, 31),
+            "smb_general",
+        );
+        assert!(cpa_err.is_err(), "CPA export must refuse mutated closed chart");
     }
 }

@@ -924,9 +924,40 @@ pub(super) fn prepare_month_close(
             ap.gl_ap_balance
         )));
     }
+    let inv = crate::verify::check_inventory_for_close(ws)?;
+    if !inv.passed
+        && (inv.count > 0
+            || inv
+                .issues
+                .iter()
+                .any(|i| i.contains("Work order") || i.contains("GL WIP")))
+    {
+        return Err(ErpError::Validation(format!(
+            "cannot close period {}: inventory or work-order WIP reconciliation failed ({})",
+            period.key(),
+            inv.issues.join("; ")
+        )));
+    }
 
     let engine = build_finance_engine(ws)?;
-    let (event, checkpoint) = engine.prepare_close(ws.store(), &actor, ws.company(), period)?;
+    let (mut event, checkpoint) = engine.prepare_close(ws.store(), &actor, ws.company(), period)?;
+    let catalog = load_accounts_catalog(ws)?;
+    let mut closed_chart = serde_json::Map::new();
+    for (code, acct) in &catalog {
+        closed_chart.insert(
+            code.as_str().to_string(),
+            serde_json::json!({
+                "account_type": format!("{:?}", acct.account_type),
+                "tax_line_hint": acct.tax_line_hint.as_deref().unwrap_or(""),
+            }),
+        );
+    }
+    if let Some(obj) = event.payload.as_object_mut() {
+        obj.insert(
+            "closed_account_classifications".to_string(),
+            serde_json::Value::Object(closed_chart),
+        );
+    }
     let stmts = financial_statements(ws, from, to, AccountingBasis::Accrual)?;
 
     let report = MonthCloseReport {

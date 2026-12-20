@@ -610,6 +610,7 @@ fn payroll_closed_remittance_is_atomic_loan_month_end_keeps_5_payments_and_resto
         total_drawn: Decimal::ZERO,
         total_principal_paid: Decimal::ZERO,
         total_interest_paid: Decimal::ZERO,
+        accrued_unpaid_interest: Decimal::ZERO,
         last_activity_date: None,
         origination_journal_id: None,
         enterprise_tag: None,
@@ -669,8 +670,9 @@ fn payroll_closed_remittance_is_atomic_loan_month_end_keeps_5_payments_and_resto
         },
     )
     .expect("preview");
-    // Acquired in Dec 2024 -> 60% TCJA rate ($24,000 bonus), not 100% OBBBA ($40,000)!
-    assert_eq!(sched.lines[0].bonus_depreciation_amount, dec("24000.00"));
+    // Acquired in Dec 2024 (before Jan 19, 2025 OBBBA cutoff) and placed in service in 2026 ->
+    // falls back to 2026 placed-in-service TCJA phase-down rate (20% = $8,000), neither 2024's 60% nor 100% OBBBA.
+    assert_eq!(sched.lines[0].bonus_depreciation_amount, dec("8000.00"));
 
     // 4. Read-only attachments directory causes in-place restore to fail closed without touching DB.
     let reg_dir = tempfile::tempdir().expect("reg dir");
@@ -1137,4 +1139,200 @@ fn advisor_hardening_cpa_gate_dates_qbo_eur_readonly_idem_banking_and_tax() {
     .unwrap();
     assert!(rep_rt2.committed, "round-trip identical $10 Walk-in IIF failed: {rep_rt2:#?}");
     assert!(verify_tenant_db(&db_rt2, Some(&company)).unwrap().passed);
+
+    // 7. Conflicting stale memo referencing another customer's invoice is rejected.
+    let stale_memo_iif = concat!(
+        "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n",
+        "ACCNT\tChecking\tBANK\t1100\n",
+        "ACCNT\tAccounts Receivable\tAR\t1200\n",
+        "ACCNT\tOrchard Fruit Sales\tINC\t4000\n",
+        "ACCNT\tCustom Spraying\tINC\t4100\n",
+        "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!ENDTRNS\n",
+        "TRNS\t1\tINVOICE\t02/01/2026\tAccounts Receivable\tRiverside Market\t640.00\tINV-201\tFruit\n",
+        "SPL\t2\tINVOICE\t02/01/2026\tOrchard Fruit Sales\tRiverside Market\t-640.00\tINV-201\tFruit\n",
+        "ENDTRNS\n",
+        "TRNS\t3\tINVOICE\t02/02/2026\tAccounts Receivable\tNeighbor Orchard\t640.00\tINV-202\tSpraying\n",
+        "SPL\t4\tINVOICE\t02/02/2026\tCustom Spraying\tNeighbor Orchard\t-640.00\tINV-202\tSpraying\n",
+        "ENDTRNS\n",
+        "TRNS\t5\tPAYMENT\t02/10/2026\tChecking\tNeighbor Orchard\t640.00\tPMT-202\tPaid INV-201\n",
+        "SPL\t6\tPAYMENT\t02/10/2026\tAccounts Receivable\tNeighbor Orchard\t-640.00\tPMT-202\tPaid INV-201\n",
+        "ENDTRNS\n",
+    );
+    let db_stale = Arc::new(TenantDb::open(dir.path().join("stale_memo.sqlite")).unwrap());
+    let rep_stale = QuickBooksImporter::import_payload(
+        stale_memo_iif,
+        &db_stale,
+        &QuickBooksImportOptions {
+            company: company.clone(),
+            currency: Currency::USD,
+            format: QuickBooksFormat::Iif,
+            commit: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !rep_stale.committed
+            && rep_stale
+                .errors
+                .iter()
+                .any(|e| e.contains("Conflicting payer/document identity")),
+        "stale memo citing another customer's invoice must be rejected: {rep_stale:#?}"
+    );
+
+    // 8. Re-importing an IIF that reclassifies an existing account's type after posting fails closed.
+    let reclass_iif = class_iif.replace("March Orchard Sales\tINC\t4000", "March Orchard Sales\tOCASSET\t4000");
+    let reclass_res = QuickBooksImporter::import_payload(
+        &reclass_iif,
+        &db_rt1,
+        &QuickBooksImportOptions {
+            company: company.clone(),
+            currency: Currency::USD,
+            format: QuickBooksFormat::Iif,
+            commit: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        reclass_res.is_err(),
+        "reclassifying an existing posted account type via import must fail closed: {reclass_res:?}"
+    );
+
+    // 9. CPA adjustment revision under the same EntryRef must error instead of silently skipping.
+    let ws_adj = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_rt1),
+        company.clone(),
+        dir.path().join("adj-att"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+    let adj1 = "Date,EntryRef,AccountCode,Debit,Credit,Enterprise,Memo,Period\n2026-03-15,CPA1,1100,10.50,0.00,,Adj 1,3\n2026-03-15,CPA1,4000,0.00,10.50,,Adj 1,3\n";
+    let adj1_res =
+        bomcad_books::import_cpa_adjusting_entries_csv(&ws_adj, adj1, owner()).unwrap();
+    assert_eq!(adj1_res.posted_count, 1);
+    let adj1_retry =
+        bomcad_books::import_cpa_adjusting_entries_csv(&ws_adj, adj1, owner()).unwrap();
+    assert_eq!(adj1_retry.posted_count, 0);
+    assert_eq!(adj1_retry.skipped_existing_count, 1);
+    let adj1_modified = "Date,EntryRef,AccountCode,Debit,Credit,Enterprise,Memo,Period\n2026-03-15,CPA1,1100,11.50,0.00,,Adj 1 revised,3\n2026-03-15,CPA1,4000,0.00,11.50,,Adj 1 revised,3\n";
+    assert!(
+        bomcad_books::import_cpa_adjusting_entries_csv(&ws_adj, adj1_modified, owner()).is_err(),
+        "modified CPA adjustment with reused EntryRef must fail closed"
+    );
+
+    // 10. Two same-day $68 charges with shared generic Reference=POS to different merchants both import.
+    let pos_csv = "Date,Description,Amount,Reference\n2026-02-05,Valley Farm Supply,-68.00,POS\n2026-02-05,Orchard Packing Shed,-68.00,POS\n2026-03-05,Valley Farm Supply,-68.00,POS\n";
+    let pos1 = import_statement(
+        &ws_adj,
+        ImportStatementRequest {
+            account_code: "1100".into(),
+            format: StatementFormat::Csv,
+            source_label: "pos.csv".into(),
+            sign_convention: None,
+            statement_id: None,
+            period_start: None,
+            period_end: None,
+            opening_balance: None,
+            closing_balance: None,
+            raw_content: Some(pos_csv.into()),
+            lines: Vec::new(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(pos1.imported_count, 3, "all three POS charges must import");
+    let pos2 = import_statement(
+        &ws_adj,
+        ImportStatementRequest {
+            account_code: "1100".into(),
+            format: StatementFormat::Csv,
+            source_label: "pos.csv".into(),
+            sign_convention: None,
+            statement_id: None,
+            period_start: None,
+            period_end: None,
+            opening_balance: None,
+            closing_balance: None,
+            raw_content: Some(pos_csv.into()),
+            lines: Vec::new(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(pos2.imported_count, 0);
+    assert_eq!(pos2.duplicate_skipped_count, 3);
+
+    // 11. GL-only migrated wages/loan/fixed assets surface CPA review exceptions & blank unknown dates.
+    let gl_only_iif = concat!(
+        "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n",
+        "ACCNT\tChecking\tBANK\t1100\n",
+        "ACCNT\tTractor Equipment\tFIXASSET\t1500\n",
+        "ACCNT\tAccumulated Depreciation\tFIXASSET\t1590\n",
+        "ACCNT\tEquipment Loan Payable\tLTLIAB\t2500\n",
+        "ACCNT\tOwner Equity\tEQUITY\t3000\n",
+        "ACCNT\tOrchard Wages\tEXP\t6100\n",
+        "ACCNT\tDepreciation Expense\tEXP\t6520\n",
+        "ACCNT\tLoan Interest Expense\tEXP\t6550\n",
+        "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!ENDTRNS\n",
+        "TRNS\t1\tGENERAL JOURNAL\t03/01/2026\tTractor Equipment\t59000.00\tGJ-1\tTractor purchase\n",
+        "SPL\t2\tGENERAL JOURNAL\t03/01/2026\tEquipment Loan Payable\t-59000.00\tGJ-1\tTractor note\n",
+        "ENDTRNS\n",
+        "TRNS\t3\tGENERAL JOURNAL\t03/15/2026\tOrchard Wages\t2000.00\tGJ-2\tPayroll\n",
+        "SPL\t4\tGENERAL JOURNAL\t03/15/2026\tLoan Interest Expense\t300.00\tGJ-2\tInterest\n",
+        "SPL\t5\tGENERAL JOURNAL\t03/15/2026\tChecking\t-2300.00\tGJ-2\tCash out\n",
+        "ENDTRNS\n",
+        "TRNS\t6\tGENERAL JOURNAL\t12/31/2026\tDepreciation Expense\t12000.00\tGJ-3\tDepr\n",
+        "SPL\t7\tGENERAL JOURNAL\t12/31/2026\tAccumulated Depreciation\t-12000.00\tGJ-3\tAccum\n",
+        "ENDTRNS\n",
+    );
+    let db_gl = Arc::new(TenantDb::open(dir.path().join("gl_only.sqlite")).unwrap());
+    let rep_gl = QuickBooksImporter::import_payload(
+        gl_only_iif,
+        &db_gl,
+        &QuickBooksImportOptions {
+            company: company.clone(),
+            currency: Currency::USD,
+            format: QuickBooksFormat::Iif,
+            commit: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_gl.committed, "{rep_gl:#?}");
+    let ws_gl = BooksWorkspace::open_read_only(Arc::clone(&db_gl), company.clone()).unwrap();
+    let gl_zip = build_accountant_zip_bytes_extended(
+        &ws_gl,
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+        "ag_farm",
+        true,
+    )
+    .unwrap();
+    let gl_files = assert_cpa_zip_manifest_valid(&gl_zip.zip_bytes);
+    let fa_csv = String::from_utf8(gl_files["08_fixed_assets_depreciation.csv"].clone()).unwrap();
+    assert!(
+        !fa_csv.contains("2026-01-01"),
+        "GL-only asset summary must not fabricate period start as in_service_date:\n{fa_csv}"
+    );
+    let pr_csv = String::from_utf8(gl_files["13_form_943_payroll_summary.csv"].clone()).unwrap();
+    assert!(
+        pr_csv.contains("unreconciled_gl_balance") && pr_csv.contains("2000.00"),
+        "payroll schedule must flag unreconciled GL wages:\n{pr_csv}"
+    );
+    let ln_csv = String::from_utf8(gl_files["14_loan_loc_interest_schedule.csv"].clone()).unwrap();
+    assert!(
+        ln_csv.contains("unreconciled_gl_balance") && ln_csv.contains("59000.00"),
+        "loan schedule must flag unreconciled GL debt:\n{ln_csv}"
+    );
+    let manifest_json: serde_json::Value =
+        serde_json::from_slice(&gl_files["manifest.json"]).unwrap();
+    let excs = manifest_json["review_exceptions"].as_array().unwrap();
+    assert!(
+        excs.len() >= 3,
+        "manifest review_exceptions must call out missing registers: {excs:?}"
+    );
 }

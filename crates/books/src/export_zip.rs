@@ -103,6 +103,8 @@ pub struct AccountantZipManifest {
     pub audit_digest_sha256: Option<String>,
     #[serde(default)]
     pub verified_latest_seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_exceptions: Vec<String>,
     pub files_sha256: BTreeMap<String, String>,
 }
 
@@ -280,14 +282,22 @@ pub fn build_accountant_zip_bytes_extended(
         ));
 
         // 13. IRS Form 941 / Form 943 & H-2A Payroll Summary.
-        let payroll_csv = build_form_943_payroll_csv(ws, from, to)?;
+        let payroll_csv =
+            build_form_943_payroll_csv(ws, &catalog, &stmts.income_statement, from, to)?;
         ordered_files.push((
             "13_form_943_payroll_summary.csv".into(),
             payroll_csv.into_bytes(),
         ));
 
         // 14. Term Loan & Operating LOC Interest & Principal Schedule.
-        let loan_csv = build_loan_loc_interest_csv(ws, from, to)?;
+        let loan_csv = build_loan_loc_interest_csv(
+            ws,
+            &catalog,
+            &stmts.balance_sheet,
+            &stmts.income_statement,
+            from,
+            to,
+        )?;
         ordered_files.push((
             "14_loan_loc_interest_schedule.csv".into(),
             loan_csv.into_bytes(),
@@ -324,6 +334,18 @@ pub fn build_accountant_zip_bytes_extended(
         }
     }
 
+    // Collect CPA review exceptions (GL balances lacking supporting subledger registers
+    // and farm accounts classified onto Schedule F by heuristic rather than explicit tax_line_hint).
+    let review_exceptions = collect_cpa_review_exceptions(
+        ws,
+        &catalog,
+        &stmts.balance_sheet,
+        &stmts.income_statement,
+        from,
+        to,
+        is_ag_farm,
+    )?;
+
     // Final file: manifest.json — SHA-256 of every file inside the `.zip`.
     let mut files_sha256 = BTreeMap::new();
     for (name, bytes) in &ordered_files {
@@ -339,6 +361,7 @@ pub fn build_accountant_zip_bytes_extended(
         generated_at: Utc::now(),
         audit_digest_sha256: Some(verification.audit_digest_sha256),
         verified_latest_seq: verification.latest_seq,
+        review_exceptions,
         files_sha256,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;

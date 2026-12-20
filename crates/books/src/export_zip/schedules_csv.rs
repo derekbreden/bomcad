@@ -162,10 +162,10 @@ pub(super) fn build_fixed_assets_csv(
             let nbv = cost - accum;
             wtr.write_record([
                 "GL-1500",
-                "Fixed Assets Control (GL Fixed Assets / Accum Depr)",
-                &from.to_string(),
+                "Fixed Assets Control (GL Fixed Assets / Accum Depr — no asset register)",
+                "",
                 &fmt_money_2(cost),
-                "GL Summary",
+                "GL Summary (unreconciled — no asset register)",
                 "0.00",
                 &fmt_money_2(prior),
                 &fmt_money_2(period_depr),
@@ -382,8 +382,166 @@ pub(super) fn build_form_4136_fuel_csv(
     csv_into_string(wtr)
 }
 
+pub(super) fn gl_payroll_expense_total(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    is: &bomcad_finance::IncomeStatement,
+) -> Decimal {
+    is.account_balances
+        .iter()
+        .filter(|(code, amt)| {
+            !amt.is_zero()
+                && catalog.get(*code).is_some_and(|a| {
+                    a.account_type == AccountType::Expense
+                        && (a.role == AccountRole::Payroll
+                            || a.name.to_ascii_lowercase().contains("wage")
+                            || a.name.to_ascii_lowercase().contains("payroll")
+                            || a.name.to_ascii_lowercase().contains("salar"))
+                })
+        })
+        .map(|(_, amt)| *amt)
+        .sum()
+}
+
+pub(super) fn gl_debt_and_interest_totals(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    bs: &bomcad_finance::BalanceSheet,
+    is: &bomcad_finance::IncomeStatement,
+) -> (Decimal, Decimal) {
+    let loan_bal: Decimal = bs
+        .liabilities
+        .iter()
+        .filter(|(code, amt)| {
+            !amt.is_zero()
+                && catalog.get(*code).is_some_and(|a| {
+                    matches!(a.role, AccountRole::LoanPayable | AccountRole::OperatingLoc)
+                        || a.name.to_ascii_lowercase().contains("loan")
+                        || a.name.to_ascii_lowercase().contains("note payable")
+                })
+        })
+        .map(|(_, amt)| *amt)
+        .sum();
+    let interest_exp: Decimal = is
+        .account_balances
+        .iter()
+        .filter(|(code, amt)| {
+            !amt.is_zero()
+                && catalog.get(*code).is_some_and(|a| {
+                    a.account_type == AccountType::Expense
+                        && (matches!(a.role, AccountRole::LoanInterest | AccountRole::MortgageInterest)
+                            || a.name.to_ascii_lowercase().contains("interest"))
+                })
+        })
+        .map(|(_, amt)| *amt)
+        .sum();
+    (loan_bal, interest_exp)
+}
+
+pub(super) fn collect_cpa_review_exceptions(
+    ws: &BooksWorkspace,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    bs: &bomcad_finance::BalanceSheet,
+    is: &bomcad_finance::IncomeStatement,
+    from: NaiveDate,
+    to: NaiveDate,
+    is_ag_farm: bool,
+) -> ErpResult<Vec<String>> {
+    let mut exceptions = Vec::new();
+
+    // 1. Fixed assets & depreciation without an asset register.
+    let assets = list_fixed_assets(ws)?;
+    let has_assets_in_period = assets.iter().any(|a| a.in_service_date <= to);
+    if !has_assets_in_period {
+        let fa_cost: Decimal = bs
+            .assets
+            .iter()
+            .filter(|(c, _)| {
+                c.as_str() == accounts::FIXED_ASSETS
+                    || catalog.get(*c).is_some_and(|a| a.role == AccountRole::FixedAsset)
+            })
+            .map(|(_, v)| *v)
+            .sum();
+        let depr_exp: Decimal = is
+            .account_balances
+            .iter()
+            .filter(|(c, _)| {
+                catalog
+                    .get(*c)
+                    .is_some_and(|a| a.role == AccountRole::Depreciation)
+                    || c.as_str() == accounts::DEPRECIATION_EXPENSE
+            })
+            .map(|(_, v)| *v)
+            .sum();
+        if !fa_cost.is_zero() || !depr_exp.is_zero() {
+            exceptions.push(format!(
+                "GL fixed assets ({}) / depreciation ({}) lack supporting fixed-asset register records; 08_fixed_assets_depreciation.csv leaves in_service_date blank for CPA review",
+                fmt_money_2(fa_cost),
+                fmt_money_2(depr_exp)
+            ));
+        }
+    }
+
+    // 2. Payroll / wages in GL without payroll register batches.
+    let gl_wages = gl_payroll_expense_total(catalog, is);
+    if !gl_wages.is_zero() {
+        let pr_events = ws.store().query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("books_payroll".to_string()),
+            event_type: Some("books.payroll_imported".to_string()),
+            ..Default::default()
+        })?;
+        let has_batch_in_period = pr_events.iter().any(|ev| {
+            let d = ev.occurred_at.date_naive();
+            d >= from && d <= to
+        });
+        if !has_batch_in_period {
+            exceptions.push(format!(
+                "GL payroll/wages expense ({}) has no supporting payroll register batches for {from}..{to}; reconcile 13_form_943_payroll_summary.csv against Form 941/943 filings",
+                fmt_money_2(gl_wages)
+            ));
+        }
+    }
+
+    // 3. Debt / loan payable or interest in GL without registered loans.
+    let (gl_loan_bal, gl_interest) = gl_debt_and_interest_totals(catalog, bs, is);
+    if (!gl_loan_bal.is_zero() || !gl_interest.is_zero())
+        && loan_summaries(ws)?
+            .into_iter()
+            .all(|l| l.loan.origination_date > to)
+    {
+        exceptions.push(format!(
+            "GL debt balance ({}) / interest expense ({}) have no supporting loan register records; attach lender statements to 14_loan_loc_interest_schedule.csv",
+            fmt_money_2(gl_loan_bal),
+            fmt_money_2(gl_interest)
+        ));
+    }
+
+    // 4. Farm accounts mapped onto Schedule F without an explicit tax_line_hint.
+    if is_ag_farm {
+        for (code, amt) in &is.account_balances {
+            if amt.is_zero() {
+                continue;
+            }
+            if let Some(acct) = catalog.get(code)
+                && acct.tax_line_hint.as_deref().map(str::trim).unwrap_or("").is_empty()
+                && farm_template_hint(code.as_str()).is_none()
+            {
+                exceptions.push(format!(
+                    "Account {} ({}) has balance {} and no explicit tax_line_hint; Schedule F placement was inferred by account name/role and requires CPA confirmation",
+                    code.as_str(),
+                    acct.name,
+                    fmt_money_2(*amt)
+                ));
+            }
+        }
+    }
+
+    Ok(exceptions)
+}
+
 pub(super) fn build_form_943_payroll_csv(
     ws: &BooksWorkspace,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    is: &bomcad_finance::IncomeStatement,
     from: NaiveDate,
     to: NaiveDate,
 ) -> ErpResult<String> {
@@ -494,11 +652,31 @@ pub(super) fn build_form_943_payroll_csv(
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
+    let gl_wages = gl_payroll_expense_total(catalog, is);
+    if form_941_count == 0 && form_943_count == 0 && !gl_wages.is_zero() {
+        wtr.write_record([
+            "unreconciled_gl_balance",
+            "GL-PAYROLL",
+            "UNRECONCILED",
+            "GL wages posted without payroll register — reconcile against 941/943 filings",
+            &fmt_money_2(gl_wages),
+            "",
+            "",
+            "",
+            "",
+            "",
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
     csv_into_string(wtr)
 }
 
 pub(super) fn build_loan_loc_interest_csv(
     ws: &BooksWorkspace,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    bs: &bomcad_finance::BalanceSheet,
+    is: &bomcad_finance::IncomeStatement,
     from: NaiveDate,
     to: NaiveDate,
 ) -> ErpResult<String> {
@@ -524,7 +702,9 @@ pub(super) fn build_loan_loc_interest_csv(
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
+    let mut has_registered_loans = false;
     for summary in loans.into_iter().filter(|l| l.loan.origination_date <= to) {
+        has_registered_loans = true;
         let loan = summary.loan;
         let pending = summary
             .available_payments
@@ -594,6 +774,25 @@ pub(super) fn build_loan_loc_interest_csv(
             &fmt_money_2(ending_principal),
             status_as_of,
             &pending,
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    let (gl_loan_bal, gl_interest) = gl_debt_and_interest_totals(catalog, bs, is);
+    if !has_registered_loans && (!gl_loan_bal.is_zero() || !gl_interest.is_zero()) {
+        wtr.write_record([
+            "GL-UNRECONCILED",
+            "unreconciled_gl_balance",
+            "GL debt/interest posted without loan register — attach lender statements",
+            "",
+            "",
+            "",
+            "",
+            "",
+            &fmt_money_2(gl_interest),
+            &fmt_money_2(gl_loan_bal),
+            "unreconciled_no_register",
+            "",
         ])
         .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }

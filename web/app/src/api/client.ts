@@ -463,6 +463,13 @@ function buildHeaders(url: URL, extra?: Record<string, string>, includeJsonConte
   return headers;
 }
 
+function generateIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 export async function apiRequest<T>(
   path: string,
   options: {
@@ -470,6 +477,7 @@ export async function apiRequest<T>(
     body?: unknown;
     query?: Record<string, string | number | boolean | undefined | null>;
     headers?: Record<string, string>;
+    idempotencyKey?: string;
     signal?: AbortSignal;
     rawBody?: BodyInit;
   } = {},
@@ -496,6 +504,10 @@ export async function apiRequest<T>(
   const method = options.method ?? "GET";
   const hasJsonBody = options.body !== undefined && options.rawBody === undefined;
   const headers = buildHeaders(url, options.headers, hasJsonBody);
+  const isMutating = method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
+  if (isMutating && normalizedPath.startsWith("/tenants/") && !headers.has("Idempotency-Key")) {
+    headers.set("Idempotency-Key", options.idempotencyKey ?? generateIdempotencyKey());
+  }
 
   const response = await fetch(url.toString(), {
     method,
@@ -1361,10 +1373,11 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/finance/journal`,
       { query: params },
     ),
-  postManualJournal: (tenant: string, payload: Record<string, unknown>) =>
+  postManualJournal: (tenant: string, payload: Record<string, unknown>, idempotencyKey?: string) =>
     apiRequest<Record<string, unknown>>(`/tenants/${encodeURIComponent(tenant)}/finance/journal`, {
       method: "POST",
       body: payload,
+      idempotencyKey,
     }),
   reverseJournal: (tenant: string, id: string, payload: Record<string, unknown> = {}) =>
     apiRequest<Record<string, unknown>>(
@@ -1595,10 +1608,11 @@ export const bomcadApi = {
     tenant: string,
     id: string,
     payload: KitWorkOrderRequest | Record<string, unknown> = {},
+    idempotencyKey?: string,
   ) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/ops/work-orders/${encodeURIComponent(id)}/kit`,
-      { method: "POST", body: payload },
+      { method: "POST", body: payload, idempotencyKey },
     ),
   returnWorkOrderRemnant: (
     tenant: string,

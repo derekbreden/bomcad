@@ -63,6 +63,8 @@ pub struct KitWorkOrderBody {
     pub storage_location: String,
     #[serde(default)]
     pub lines: Vec<KitLineInput>,
+    #[serde(default)]
+    pub expected_version: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,6 +150,8 @@ pub struct ConfirmWorkOrderBody {
     pub scrap_reason_code: Option<String>,
     #[serde(default)]
     pub confirmed_at: Option<String>,
+    #[serde(default)]
+    pub expected_version: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -809,6 +813,17 @@ pub fn kit_work_order(
             ..Default::default()
         })?
         .len() as u64;
+    if let Some(exp) = req.expected_version
+        && exp != wo_version
+    {
+        return Err(OpsServiceError::Erp(
+            bomcad_erp_core::ErpError::ConcurrencyConflict {
+                aggregate: format!("wo:{wo_id_str}"),
+                expected: exp,
+                actual: wo_version,
+            },
+        ));
+    }
     let staging = bomcad_erp_core::StagingEventStore::new(db);
     let batch = post_wo_issue_movements(
         &staging,
@@ -1286,6 +1301,17 @@ pub fn confirm_work_order(
             ..Default::default()
         })?
         .len() as u64;
+    if let Some(exp) = req.expected_version
+        && exp != wo_version
+    {
+        return Err(OpsServiceError::Erp(
+            bomcad_erp_core::ErpError::ConcurrencyConflict {
+                aggregate: format!("wo:{wo_id_str}"),
+                expected: exp,
+                actual: wo_version,
+            },
+        ));
+    }
     let staging = bomcad_erp_core::StagingEventStore::new(db);
     let out = ops.confirm_operation(
         &staging,
@@ -1718,6 +1744,7 @@ mod tests {
                 posting_date: Some("2026-12-14".into()),
                 storage_location: "MAIN".into(),
                 lines: Vec::new(),
+                expected_version: None,
             },
         )
         .expect("kit should auto-resolve WH-MKE");
@@ -1799,6 +1826,7 @@ mod tests {
                 posting_date: Some("2026-12-14".into()),
                 storage_location: "MAIN".into(),
                 lines: Vec::new(),
+                expected_version: None,
             },
         )
         .expect_err("short component must fail closed");
@@ -1826,5 +1854,129 @@ mod tests {
             .expect("wo in ops");
         assert_eq!(wo.wip_material_cost, Decimal::ZERO);
         assert!(wo.reservations.iter().all(|r| r.issued_qty == Decimal::ZERO));
+    }
+
+    #[test]
+    fn kit_work_order_rolls_back_stock_and_wip_when_wo_kitted_write_fails() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let p100 = PlantId::new("P100");
+        let actor = Actor::system_admin("tester");
+        let caller = OpsCaller {
+            actor: &actor,
+            is_agent: false,
+        };
+
+        seed_company_and_wo(
+            &db,
+            &co,
+            &p100,
+            "WO-KIT-FAULT",
+            vec![WorkOrderComponentRecord {
+                qty_fixed: Decimal::ZERO,
+                part_id: PartId::new("COMP-BOLT"),
+                description: "M8 Hex Bolt".into(),
+                qty_required: Decimal::from(10),
+                qty_issued: Decimal::ZERO,
+                unit: Unit::Ea,
+            }],
+        );
+        let policy = build_tenant_ledger_policy(&db, &co, "test").expect("policy");
+        LedgerService::post_movement(
+            &db,
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                co.clone(),
+                p100.clone(),
+                StorageLocation::new("WH-MKE"),
+                PartId::new("COMP-BOLT"),
+                Qty::new(Decimal::from(25), Unit::Ea),
+                Decimal::from(5),
+                d(2026, 12, 14),
+                "PO-SEED-FAULT",
+            ),
+        )
+        .expect("seed stock");
+
+        db.with_writer_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_wo_kitted BEFORE INSERT ON events
+                 WHEN NEW.event_type = 'wo.kitted'
+                 BEGIN SELECT RAISE(ABORT, 'injected wo.kitted failure'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("install fault trigger");
+
+        let err = kit_work_order(
+            &db,
+            caller,
+            "WO-KIT-FAULT",
+            KitWorkOrderBody {
+                company: Some("US01".into()),
+                posting_date: Some("2026-12-14".into()),
+                storage_location: "MAIN".into(),
+                lines: Vec::new(),
+                expected_version: None,
+            },
+        )
+        .expect_err("injected wo.kitted abort must fail the entire kit");
+        assert!(format!("{err:?}").contains("injected wo.kitted failure"));
+
+        let wh_key = StockKey::new(
+            co.clone(),
+            p100.clone(),
+            StorageLocation::new("WH-MKE"),
+            PartId::new("COMP-BOLT"),
+            StockBucket::Unrestricted,
+            None,
+            None,
+        );
+        let ledger_after_fault = StockLedger::project(&db, &co).expect("project after fault");
+        assert_eq!(
+            ledger_after_fault.position(&wh_key).unwrap().on_hand,
+            Decimal::from(25),
+            "stock must remain untouched when wo.kitted fails"
+        );
+        let ops_after_fault = hydrate_ops_engine(&db, &co, "verify").expect("hydrate");
+        let wo_fault = ops_after_fault
+            .work_order(&WorkOrderId::new("WO-KIT-FAULT"))
+            .expect("wo");
+        assert_eq!(wo_fault.wip_material_cost, Decimal::ZERO);
+        assert_eq!(wo_fault.reservations[0].issued_qty, Decimal::ZERO);
+
+        db.with_writer_tx(|tx| {
+            tx.execute_batch("DROP TRIGGER fail_wo_kitted;")?;
+            Ok(())
+        })
+        .expect("drop fault trigger");
+
+        kit_work_order(
+            &db,
+            caller,
+            "WO-KIT-FAULT",
+            KitWorkOrderBody {
+                company: Some("US01".into()),
+                posting_date: Some("2026-12-14".into()),
+                storage_location: "MAIN".into(),
+                lines: Vec::new(),
+                expected_version: None,
+            },
+        )
+        .expect("retry after fault succeeds cleanly");
+
+        let ledger_after_retry = StockLedger::project(&db, &co).expect("project after retry");
+        assert_eq!(
+            ledger_after_retry.position(&wh_key).unwrap().on_hand,
+            Decimal::from(15),
+            "retry must issue 10 bolts exactly once (25 -> 15)"
+        );
+        let ops_after_retry = hydrate_ops_engine(&db, &co, "verify").expect("hydrate");
+        let wo_retry = ops_after_retry
+            .work_order(&WorkOrderId::new("WO-KIT-FAULT"))
+            .expect("wo");
+        assert_eq!(wo_retry.wip_material_cost, Decimal::from(50));
+        assert_eq!(wo_retry.reservations[0].issued_qty, Decimal::from(10));
     }
 }

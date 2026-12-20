@@ -302,6 +302,16 @@ fn obbba_2025_defaults_for_2025_plus_and_enforces_jan_19_bonus_cutoff() {
         statutory_bonus_depreciation_rate_for_date(d(2026, 2, 1), DepreciationTaxRegime::TcjaPhaseDown),
         dec("0.20")
     );
+    // Cross-year binding contract (acquired Dec 2024, placed in service Mar 2025) falls back
+    // to the 2025 placed-in-service TCJA rate (40%), never the 2024 rate (60%) or 100% OBBBA.
+    assert_eq!(
+        statutory_bonus_depreciation_rate_for_dates(
+            d(2025, 3, 1),
+            Some(d(2024, 12, 15)),
+            DepreciationTaxRegime::Obbba2025
+        ),
+        dec("0.40")
+    );
 
     let (_tmp, ws) = farm_books();
     for (id, dt, regime) in [
@@ -1681,4 +1691,69 @@ fn farm_mortgage_flag_and_2530_routing_separates_line_21a_and_21b() {
     .unwrap();
     assert_eq!(parsed.is_mortgage, None);
     assert!(parsed.notes.is_empty());
+}
+
+#[test]
+fn multi_draw_actual_365_loan_accrues_interest_across_every_balance_interval() {
+    let (_tmp, ws) = farm_books();
+    register_loan(
+        &ws,
+        RegisterLoanRequest {
+            loan_id: "LOC-MULTI".into(),
+            loan_kind: LoanKind::OperatingLoc,
+            lender_name: "Prairie Ag Credit".into(),
+            liability_account: Some("2310".into()),
+            original_principal: dec("10000.00"),
+            credit_limit: Some(dec("50000.00")),
+            apr_percent: dec("10.00"),
+            origination_date: d(2026, 1, 1),
+            maturity_date: d(2026, 12, 31),
+            payment_frequency: PaymentFrequency::Monthly,
+            term_periods: None,
+            proceeds_account: Some("1100".into()),
+            enterprise_tag: None,
+            is_mortgage: Some(false),
+            notes: "Operating LOC".into(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+
+    // Draw another $5,000 on Jan 16 without settling the first 15 days of accrued interest ($41.10).
+    record_loan_draw(
+        &ws,
+        RecordLoanDrawRequest {
+            draw_id: "DRAW-JAN16".into(),
+            loan_id: "LOC-MULTI".into(),
+            date: d(2026, 1, 16),
+            amount: dec("5000.00"),
+            deposit_account: "1100".into(),
+            memo: "Mid-month draw".into(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+
+    // Payment on Jan 31 must accrue both intervals:
+    // $10,000 * 10% * 15/365 ($41.09589...) + $15,000 * 10% * 15/365 ($61.64383...) = $102.74.
+    let pmt = record_loan_payment(
+        &ws,
+        RecordLoanPaymentRequest {
+            payment_id: "PMT-JAN31".into(),
+            loan_id: "LOC-MULTI".into(),
+            date: d(2026, 1, 31),
+            principal_amount: None,
+            interest_amount: None,
+            total_payment: Some(dec("1000.00")),
+            use_actual_365_interest: true,
+            pay_from_account: "1100".into(),
+            memo: "Jan 31 payment".into(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(pmt.interest_amount, dec("102.74"));
+    assert_eq!(pmt.principal_amount, dec("897.26"));
+    assert_eq!(pmt.remaining_principal_balance, dec("14102.74"));
 }
