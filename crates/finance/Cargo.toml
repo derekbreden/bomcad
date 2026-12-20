@@ -13,12 +13,10 @@ serde.workspace = true
 serde_json.workspace = true
 rust_decimal.workspace = true
 chrono.workspace = true
+bomcad-erp-kernel.workspace = true
 bomcad-erp-core.workspace = true
 
 [dev-dependencies]
 bomcad-platform-db.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }

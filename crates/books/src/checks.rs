@@ -49,10 +49,26 @@ pub fn check_number_from_reference(reference: &str) -> Option<String> {
     None
 }
 
-mod lifecycle;
 mod void;
 
-pub use lifecycle::CheckStatus;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Issued,
+    Cleared,
+    Voided,
+}
+
+impl CheckStatus {
+    pub(crate) fn to_kernel(self) -> bomcad_erp_kernel::checks::CheckStatus {
+        match self {
+            Self::Issued => bomcad_erp_kernel::checks::CheckStatus::Issued,
+            Self::Cleared => bomcad_erp_kernel::checks::CheckStatus::Cleared,
+            Self::Voided => bomcad_erp_kernel::checks::CheckStatus::Voided,
+        }
+    }
+}
+
 pub use void::void_check;
 pub(crate) use void::prepare_void;
 

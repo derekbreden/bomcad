@@ -4,7 +4,7 @@ members = [
     "crates/print", "crates/project", "crates/link", "crates/service", "crates/fit", "crates/mcp", "crates/ffi",
     "crates/stage-print", "crates/stage-fit", "crates/tools", "crates/compare", "crates/stage-compare",
     "crates/remote",
-    "crates/erp-core", "crates/ledger", "crates/finance", "crates/procure", "crates/ops", "crates/mrp", "crates/quality", "crates/compliance",
+    "crates/erp-kernel", "crates/erp-core", "crates/ledger", "crates/finance", "crates/procure", "crates/ops", "crates/mrp", "crates/quality", "crates/compliance",
     "crates/ecm", "crates/configurator", "crates/eto", "crates/sales", "crates/field", "crates/sap-bridge",
     "crates/volttrack-sim", "crates/server",
     "crates/compliance-global", "crates/docs-pdf",
@@ -77,6 +77,7 @@ bomcad-tools = { path = "crates/tools" }
 bomcad-compare = { path = "crates/compare" }
 bomcad-stage-compare = { path = "crates/stage-compare" }
 bomcad-remote = { path = "crates/remote" }
+bomcad-erp-kernel = { path = "crates/erp-kernel" }
 bomcad-erp-core = { path = "crates/erp-core" }
 bomcad-ledger = { path = "crates/ledger" }
 bomcad-finance = { path = "crates/finance" }

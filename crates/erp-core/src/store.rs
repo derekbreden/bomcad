@@ -208,6 +208,30 @@ fn check_sqlite_versions(conn: &Connection, expected: &[(&str, &str, u64)]) -> E
     Ok(())
 }
 
+/// Validates that every journal event in `events` deserializes as a [`JournalEntry`]
+/// and passes balance verification through [`bomcad_erp_kernel::journal::verify_balanced`].
+pub fn validate_journal_events(events: &[EventEnvelope]) -> ErpResult<()> {
+    for ev in events {
+        if matches!(ev.event_type.as_str(), "journal.posted" | "journal.reversed") {
+            let entry: crate::JournalEntry = serde_json::from_value(ev.payload.clone())
+                .map_err(|err| {
+                    ErpError::Validation(format!(
+                        "invalid journal payload on {} ({}): {err}",
+                        ev.event_type, ev.aggregate_id
+                    ))
+                })?;
+            let (tx, func) = entry.verify_balanced_posting()?;
+            if tx.line_count() == 0 || tx.currency_count() == 0 || func.currency_count() == 0 {
+                return Err(ErpError::Validation(format!(
+                    "journal entry '{}' has no balanced lines",
+                    entry.id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl EventStore for InMemoryEventStore {
     fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
         self.append_expected_all(&[], events)
@@ -228,6 +252,7 @@ impl EventStore for InMemoryEventStore {
         expected: &[(&str, &str, u64)],
         events: &[EventEnvelope],
     ) -> ErpResult<Vec<EventEnvelope>> {
+        validate_journal_events(events)?;
         let mut g = self
             .inner
             .write()
@@ -1053,6 +1078,7 @@ impl JsonlSqliteStore {
         expected: &[(&str, &str, u64)],
         events: &[EventEnvelope],
     ) -> ErpResult<Vec<EventEnvelope>> {
+        validate_journal_events(events)?;
         let mut conn = self
             .conn
             .lock()
@@ -1821,11 +1847,49 @@ mod close_atomicity_tests {
         (ev, cp)
     }
 
+    fn balanced_seed_event() -> EventEnvelope {
+        let entry = crate::JournalEntry {
+            id: "JE-1".into(),
+            company: CompanyCode::from("US01"),
+            posting_date: chrono::NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
+            document_date: chrono::NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
+            period: FiscalPeriod::new(2026, 3).unwrap(),
+            reference: "SEED-1".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            lines: vec![
+                crate::JournalLine::debit(
+                    crate::accounts::CASH,
+                    rust_decimal::Decimal::from(100),
+                    crate::Currency::USD,
+                    "seed debit",
+                ),
+                crate::JournalLine::credit(
+                    crate::accounts::PRODUCT_REVENUE,
+                    rust_decimal::Decimal::from(100),
+                    crate::Currency::USD,
+                    "seed credit",
+                ),
+            ],
+            posted_by: "clerk".into(),
+        };
+        EventEnvelope::new(
+            "US01",
+            None,
+            "clerk",
+            "local",
+            "journal",
+            "JE-1",
+            "journal.posted",
+            serde_json::to_value(&entry).unwrap(),
+        )
+    }
+
     #[test]
     fn interrupted_close_after_event_append_leaves_neither_half() {
         let dir = tempfile::tempdir().unwrap();
         let store = JsonlSqliteStore::open(dir.path()).unwrap();
-        let seed = EventEnvelope::new("US01", None, "clerk", "local", "journal", "JE-1", "journal.posted", json!({}));
+        let seed = balanced_seed_event();
         store.append(&[seed]).unwrap();
 
         let (ev, cp) = close_pair("US01", FiscalPeriod::new(2026, 3).unwrap(), 2);
@@ -1855,7 +1919,7 @@ mod close_atomicity_tests {
         for include_checkpoint in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let store = JsonlSqliteStore::open(dir.path()).unwrap();
-            let seed = EventEnvelope::new("US01", None, "clerk", "local", "journal", "JE-1", "journal.posted", json!({}));
+            let seed = balanced_seed_event();
             store.append(&[seed]).unwrap();
             let seg_rel = format!("{}/local.jsonl", Utc::now().format("%Y-%m"));
             let seg_path = store.events_dir.join(&seg_rel);

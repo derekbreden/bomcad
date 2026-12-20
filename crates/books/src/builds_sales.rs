@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 mod counter;
-pub mod deposit;
 pub use counter::{
     CounterCheckout, CounterCredit, CounterItem, CounterLine, CounterPayment, CounterPickup,
     CounterSale, CounterSaleRequest,
@@ -1056,7 +1055,7 @@ pub fn prepare_customer_invoice(
         deposit_decimal_to_u128(d, scale)
             .ok_or_else(|| ErpError::Validation("Check the amount left on this deposit.".into()))
     };
-    let decision = deposit::allocate_deposit(
+    let alloc = match bomcad_erp_kernel::settlement::allocate_deposit(
         to_u(dep.original_amount)?,
         to_u(dep.recognized_amount)?,
         to_u(available)?,
@@ -1064,10 +1063,15 @@ pub fn prepare_customer_invoice(
         to_u(invoice.deposit_credit_applied)?,
         false,
         false,
+    ) {
+        bomcad_erp_kernel::settlement::DepositDecision::Apply(alloc) => alloc,
+        _ => return Err(ErpError::Validation("Check the amount left on this deposit.".into())),
+    };
+    debug_assert_eq!(
+        alloc.recognized_total() + alloc.deposit_remaining(),
+        to_u(dep.original_amount)?
     );
-    if !matches!(decision, deposit::DepositDecision::Apply(_)) {
-        return Err(ErpError::Validation("Check the amount left on this deposit.".into()));
-    }
+    let _verified_invoice_remaining = deposit_u128_to_decimal(alloc.invoice_remaining(), scale)?;
     prepared.deposit_claims = vec![
         (stream, dep.deposit_id.clone(), version),
         ("journal", format!("REV-{}", dep.journal_entry_id), 0),
@@ -2246,7 +2250,7 @@ fn prepare_recognition(
         deposit_decimal_to_u128(d, scale)
             .ok_or_else(|| ErpError::Validation("deposit amount overflow".into()))
     };
-    let alloc = match deposit::allocate_deposit(
+    let alloc = match bomcad_erp_kernel::settlement::allocate_deposit(
         to_u(dep.original_amount)?,
         to_u(dep.recognized_amount)?,
         to_u(available)?,
@@ -2255,24 +2259,24 @@ fn prepare_recognition(
         already_recorded,
         same_request,
     ) {
-        deposit::DepositDecision::Apply(alloc) => alloc,
-        deposit::DepositDecision::Repeat => return Ok((dep, Vec::new())),
-        deposit::DepositDecision::DuplicateId => {
+        bomcad_erp_kernel::settlement::DepositDecision::Apply(alloc) => alloc,
+        bomcad_erp_kernel::settlement::DepositDecision::Repeat => return Ok((dep, Vec::new())),
+        bomcad_erp_kernel::settlement::DepositDecision::DuplicateId => {
             return Err(ErpError::Validation(format!(
                 "recognition_id '{rec_id}' already exists on deposit '{dep_id}' with different amount/date"
             )));
         }
-        deposit::DepositDecision::NonPositive => {
+        bomcad_erp_kernel::settlement::DepositDecision::NonPositive => {
             return Err(ErpError::Validation(
                 "recognition amount must be positive".into(),
             ));
         }
-        deposit::DepositDecision::ExceedsDeposit => {
+        bomcad_erp_kernel::settlement::DepositDecision::ExceedsDeposit => {
             return Err(ErpError::Validation(format!(
                 "cannot recognize {amt} from deposit '{dep_id}': only {available} remains unearned"
             )));
         }
-        deposit::DepositDecision::ExceedsInvoice => {
+        bomcad_erp_kernel::settlement::DepositDecision::ExceedsInvoice => {
             return Err(ErpError::Validation(format!(
                 "cannot apply {amt} from deposit '{dep_id}': exceeds open balance ({}) on invoice '{}'",
                 target_invoice_due.unwrap_or(Decimal::ZERO),
@@ -2370,9 +2374,9 @@ fn prepare_recognition(
     };
     events.push(recognition_event(ws, &actor, &rec)?);
 
-    dep.recognized_amount = deposit_u128_to_decimal(alloc.recognized_total, scale)?;
-    dep.remaining_amount = deposit_u128_to_decimal(alloc.deposit_remaining, scale)?;
-    dep.status = alloc.status.as_str().to_string();
+    dep.recognized_amount = deposit_u128_to_decimal(alloc.recognized_total(), scale)?;
+    dep.remaining_amount = deposit_u128_to_decimal(alloc.deposit_remaining(), scale)?;
+    dep.status = alloc.status().as_str().to_string();
     dep.recognitions.push(rec);
     Ok((dep, events))
 }
@@ -2428,7 +2432,10 @@ fn available_deposit(ws: &BooksWorkspace, dep: &CustomerDepositRecord, day: Naiv
     let scale = as_of_dep.remaining_amount.scale().max(dep.remaining_amount.scale());
     let as_of_u = deposit_decimal_to_u128(as_of_dep.remaining_amount, scale).unwrap_or(0);
     let latest_u = deposit_decimal_to_u128(dep.remaining_amount, scale).unwrap_or(0);
-    deposit_u128_to_decimal(deposit::available_balance(as_of_u, latest_u), scale)
+    deposit_u128_to_decimal(
+        bomcad_erp_kernel::settlement::available_balance(as_of_u, latest_u),
+        scale,
+    )
 }
 
 pub(crate) fn require_deposit_reversible(ws: &BooksWorkspace, id: &str, day: NaiveDate) -> ErpResult<()> {
@@ -2496,28 +2503,28 @@ fn deposits_after_reversals(ws: &BooksWorkspace, through: NaiveDate) -> ErpResul
                         .iter()
                         .map(|r| deposit_decimal_to_u128(r.amount, scale))
                         .collect();
-                    if let (Some(orig_u), Some(amts)) =
-                        (deposit_decimal_to_u128(dep.original_amount, scale), amounts)
-                        && let Some((rec_u, rem_u, status)) =
-                            deposit::replay_recognitions(orig_u, &amts)
-                        && let (Ok(rec_d), Ok(rem_d)) = (
-                            deposit_u128_to_decimal(rec_u, scale),
-                            deposit_u128_to_decimal(rem_u, scale),
-                        )
-                    {
-                        dep.recognized_amount = rec_d;
-                        dep.remaining_amount = rem_d;
-                        dep.status = status.as_str().to_string();
-                    } else {
-                        let sum: Decimal = dep.recognitions.iter().map(|r| r.amount).sum();
-                        dep.recognized_amount = sum;
-                        dep.remaining_amount = (dep.original_amount - sum).max(Decimal::ZERO);
-                        dep.status = if dep.remaining_amount.is_zero() {
-                            deposit::DepositStatus::Recognized.as_str().to_string()
-                        } else {
-                            deposit::DepositStatus::PartiallyRecognized.as_str().to_string()
-                        };
-                    }
+                    let orig_u = deposit_decimal_to_u128(dep.original_amount, scale).ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "deposit '{}' original amount cannot be scaled cleanly",
+                            dep.deposit_id
+                        ))
+                    })?;
+                    let amts = amounts.ok_or_else(|| {
+                        ErpError::Validation(format!(
+                            "deposit '{}' contains a negative or overflowing recognition amount",
+                            dep.deposit_id
+                        ))
+                    })?;
+                    let replay = bomcad_erp_kernel::settlement::replay_recognitions(orig_u, &amts)
+                        .map_err(|_| {
+                            ErpError::Validation(format!(
+                                "deposit '{}' recognitions exceed original deposit amount {}",
+                                dep.deposit_id, dep.original_amount
+                            ))
+                        })?;
+                    dep.recognized_amount = deposit_u128_to_decimal(replay.recognized(), scale)?;
+                    dep.remaining_amount = deposit_u128_to_decimal(replay.remaining(), scale)?;
+                    dep.status = replay.status().as_str().to_string();
                 }
             }
             _ => {}

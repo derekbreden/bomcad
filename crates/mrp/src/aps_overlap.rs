@@ -37,13 +37,52 @@ pub(crate) struct SegmentLoadResult {
 }
 
 /// Computes the size of the final transfer batch `(0, batch]` when splitting `job_qty` into
-/// send-ahead batches of size `batch`.
+/// send-ahead batches of size `batch`, delegated to the verified kernel.
 pub(crate) fn last_batch_qty(job_qty: Decimal, batch: Decimal) -> Decimal {
     if batch <= Decimal::ZERO || job_qty <= Decimal::ZERO {
         return Decimal::ZERO;
     }
+    let j = job_qty.normalize();
+    let b = batch.normalize();
+    let scale = j.scale().max(b.scale());
+    let to_u128 = |d: Decimal| -> Option<u128> {
+        let factor = 10u128.checked_pow(scale - d.scale())?;
+        d.mantissa().unsigned_abs().checked_mul(factor)
+    };
+    if let (Some(ju), Some(bu)) = (to_u128(j), to_u128(b)) {
+        let last = bomcad_erp_kernel::op_flow::last_batch_qty(ju, bu);
+        if let Ok(m) = i128::try_from(last)
+            && let Ok(dec) = Decimal::try_from_i128_with_scale(m, scale)
+        {
+            return dec.normalize();
+        }
+    }
     let rem = job_qty % batch;
     if rem.is_zero() { batch } else { rem }
+}
+
+fn split_active_minutes(active_min: Decimal, raw_tail_min: Decimal) -> (Decimal, Decimal) {
+    let a = active_min.max(Decimal::ZERO).normalize();
+    let t = raw_tail_min.max(Decimal::ZERO).normalize();
+    let scale = a.scale().max(t.scale());
+    let to_u128 = |d: Decimal| -> Option<u128> {
+        let factor = 10u128.checked_pow(scale - d.scale())?;
+        d.mantissa().unsigned_abs().checked_mul(factor)
+    };
+    if let (Some(au), Some(tu)) = (to_u128(a), to_u128(t)) {
+        let split = bomcad_erp_kernel::op_flow::split_overlap_minutes(au, tu);
+        if let (Ok(hm), Ok(tm)) = (
+            i128::try_from(split.head_minutes()),
+            i128::try_from(split.tail_minutes()),
+        ) && let (Ok(hd), Ok(td)) = (
+            Decimal::try_from_i128_with_scale(hm, scale),
+            Decimal::try_from_i128_with_scale(tm, scale),
+        ) {
+            return (hd.normalize(), td.normalize());
+        }
+    }
+    let tail = t.min(a);
+    (a.saturating_sub(tail), tail)
 }
 
 /// Returns the later of two `(date, intra_day_elapsed_minutes)` schedule timestamps.
@@ -288,10 +327,8 @@ where
     }
 
     if let Some(ov) = pending_overlap {
-        let tail_min = (ov.last_batch_qty.saturating_mul(run_minutes_per_unit))
-            .min(active_min)
-            .max(Decimal::ZERO);
-        let head_min = active_min.saturating_sub(tail_min);
+        let raw_tail = ov.last_batch_qty.saturating_mul(run_minutes_per_unit);
+        let (head_min, tail_min) = split_active_minutes(active_min, raw_tail);
         let mut op_start: Option<NaiveDate> = None;
 
         let (after_head_d, after_head_e) = if head_min > Decimal::ZERO {

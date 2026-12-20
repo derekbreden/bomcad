@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+bomcad-erp-kernel.workspace = true
 num-bigint = "0.4"
 num-integer = "0.1"
 thiserror.workspace = true
@@ -24,6 +25,3 @@ rusqlite.workspace = true
 bomcad-platform-db.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }

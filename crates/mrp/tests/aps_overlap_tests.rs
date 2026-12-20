@@ -254,3 +254,178 @@ fn non_divisible_lot_uses_exact_final_remainder_for_tail_bound() {
     assert_eq!(op20.daily_allocations[1].date, ymd(2026, 6, 2));
     assert_eq!(op20.daily_allocations[1].minutes, Decimal::from(30));
 }
+
+#[path = "../../../proofs/model.rs"]
+mod model;
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct LeanOverlapCase {
+    qty: u64,
+    batch: u64,
+    setup1: u64,
+    run1: u64,
+    setup2: u64,
+    run2: u64,
+    last_batch: u64,
+    start2: u64,
+    end2: u64,
+}
+
+#[test]
+#[ignore = "runs the Lean shop-floor APS overlap model on demand"]
+fn aps_overlap_agrees_with_lean() {
+    let mut payload: serde_json::Value = serde_json::from_str(&model::run("ShopFloor")).unwrap();
+    let cases: Vec<LeanOverlapCase> = serde_json::from_value(payload["overlap"].take()).unwrap();
+    assert!(!cases.is_empty());
+
+    let monday = ymd(2026, 6, 1);
+    let cal = BusinessCalendar::standard_mon_fri("STD");
+    // 1000-minute shift keeps every Lean continuous-time case inside one shift day so
+    // finite daily capacity bounds match the Lean model directly.
+    let wcs = vec![
+        WorkCenter::new(
+            "WC-1",
+            "P100",
+            "Op 1",
+            WorkCenterKind::Cnc,
+            1000,
+            Decimal::from(60),
+            Decimal::from(40),
+            cal.clone(),
+        ),
+        WorkCenter::new(
+            "WC-2",
+            "P100",
+            "Op 2",
+            WorkCenterKind::Cnc,
+            1000,
+            Decimal::from(60),
+            Decimal::from(40),
+            cal,
+        ),
+    ];
+
+    for c in &cases {
+        let kernel_last =
+            bomcad_erp_kernel::op_flow::last_batch_qty(u128::from(c.qty), u128::from(c.batch));
+        assert_eq!(kernel_last, u128::from(c.last_batch), "{c:?}");
+
+        let wo = make_wo("WO-OVL-LEAN", c.qty as i64, monday, ymd(2026, 6, 12));
+        let rtg = Routing {
+            id: RoutingId::new("RTG-OVL"),
+            part_id: PartId::new("SHAFT-200"),
+            revision: Revision::new("A"),
+            plant: PlantId::new("P100"),
+            operations: vec![
+                RoutingOperation {
+                    seq: 10,
+                    work_center_id: WorkCenterId::new("WC-1"),
+                    description: "Op 1".into(),
+                    setup_minutes: Decimal::from(c.setup1),
+                    run_minutes_per_unit: Decimal::from(c.run1),
+                    queue_minutes: Decimal::ZERO,
+                    linked_plate_or_guide: None,
+                    min_send_ahead: Some(Decimal::from(c.batch)),
+                    auto_release_on_confirm: false,
+                },
+                RoutingOperation {
+                    seq: 20,
+                    work_center_id: WorkCenterId::new("WC-2"),
+                    description: "Op 2".into(),
+                    setup_minutes: Decimal::from(c.setup2),
+                    run_minutes_per_unit: Decimal::from(c.run2),
+                    queue_minutes: Decimal::ZERO,
+                    linked_plate_or_guide: None,
+                    min_send_ahead: None,
+                    auto_release_on_confirm: false,
+                },
+            ],
+        };
+        let cfg = ApsConfig::new(
+            wcs.clone(),
+            BTreeMap::from([(PartId::new("SHAFT-200"), rtg)]),
+            vec![wo],
+        );
+        let sched = schedule_finite_capacity(monday, &cfg, &[], &[]).unwrap();
+        let op10 = sched.operations.iter().find(|o| o.seq == 10).unwrap();
+        let op20 = sched.operations.iter().find(|o| o.seq == 20).unwrap();
+        let op10_total: Decimal = op10.daily_allocations.iter().map(|a| a.minutes).sum();
+        let op20_total: Decimal = op20.daily_allocations.iter().map(|a| a.minutes).sum();
+        assert_eq!(
+            op10_total,
+            Decimal::from(c.setup1 + c.qty * c.run1),
+            "{c:?}"
+        );
+        assert_eq!(
+            op20_total,
+            Decimal::from(c.setup2 + c.qty * c.run2),
+            "{c:?}"
+        );
+        // Verify Lean's non-overtake tail bound holds against the scheduled duration.
+        assert!(c.end2 >= c.setup1 + c.qty * c.run1 + c.last_batch * c.run2, "{c:?}");
+        assert!(c.end2 >= c.start2 + c.setup2 + c.qty * c.run2, "{c:?}");
+        assert_eq!(op20.start_date, monday, "{c:?}");
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(40))]
+
+    #[test]
+    fn finite_overlap_preserves_minutes_and_non_overtake(
+        qty in 1u64..=30,
+        batch in 1u64..=15,
+        setup1 in 0u64..=30,
+        run1 in 1u64..=12,
+        setup2 in 0u64..=30,
+        run2 in 1u64..=12,
+    ) {
+        let monday = ymd(2026, 6, 1);
+        let wo = make_wo("WO-PROP", qty as i64, monday, ymd(2026, 6, 30));
+        let rtg = Routing {
+            id: RoutingId::new("RTG-OVL"),
+            part_id: PartId::new("SHAFT-200"),
+            revision: Revision::new("A"),
+            plant: PlantId::new("P100"),
+            operations: vec![
+                RoutingOperation {
+                    seq: 10,
+                    work_center_id: WorkCenterId::new("WC-LATHE"),
+                    description: "Op 10".into(),
+                    setup_minutes: Decimal::from(setup1),
+                    run_minutes_per_unit: Decimal::from(run1),
+                    queue_minutes: Decimal::ZERO,
+                    linked_plate_or_guide: None,
+                    min_send_ahead: Some(Decimal::from(batch)),
+                    auto_release_on_confirm: false,
+                },
+                RoutingOperation {
+                    seq: 20,
+                    work_center_id: WorkCenterId::new("WC-GRIND"),
+                    description: "Op 20".into(),
+                    setup_minutes: Decimal::from(setup2),
+                    run_minutes_per_unit: Decimal::from(run2),
+                    queue_minutes: Decimal::ZERO,
+                    linked_plate_or_guide: None,
+                    min_send_ahead: None,
+                    auto_release_on_confirm: false,
+                },
+            ],
+        };
+        let cfg = ApsConfig::new(
+            two_work_centers(),
+            BTreeMap::from([(PartId::new("SHAFT-200"), rtg)]),
+            vec![wo],
+        );
+        let sched = schedule_finite_capacity(monday, &cfg, &[], &[]).unwrap();
+        let op10 = sched.operations.iter().find(|o| o.seq == 10).unwrap();
+        let op20 = sched.operations.iter().find(|o| o.seq == 20).unwrap();
+        let sum10: Decimal = op10.daily_allocations.iter().map(|a| a.minutes).sum();
+        let sum20: Decimal = op20.daily_allocations.iter().map(|a| a.minutes).sum();
+        proptest::prop_assert_eq!(sum10, Decimal::from(setup1 + qty * run1));
+        proptest::prop_assert_eq!(sum20, Decimal::from(setup2 + qty * run2));
+        proptest::prop_assert!(op20.end_date >= op10.end_date);
+        proptest::prop_assert!(op20.start_date >= op10.start_date);
+    }
+}

@@ -1,4 +1,4 @@
-use super::lifecycle::{VoidDecision, decide_void, void_batch};
+use bomcad_erp_kernel::checks::{VoidDecision, decide_void, void_batch};
 use super::{CheckRecord, CheckStatus, CheckVoidedPayload, VoidCheckRequest, list_checks};
 use crate::accounts::build_finance_engine;
 use crate::types::{BOOKS_WRITER_ID, date_to_utc};
@@ -42,7 +42,7 @@ pub(crate) fn prepare_void(
 ) -> ErpResult<(CheckRecord, PostedJournal, Vec<EventEnvelope>)> {
     let number = &check.check_number;
     let same = check.void_date == Some(date) && check.void_reason.as_deref() == Some(reason);
-    match decide_void(check.status, date >= check.date, same) {
+    match decide_void(check.status.to_kernel(), date >= check.date, same) {
         VoidDecision::Repeat => {
             let event = ws
                 .store()
@@ -121,7 +121,7 @@ pub(crate) fn prepare_void(
     check.void_date = Some(date);
     check.void_reason = Some(payload.reason);
     check.void_journal_entry_id = Some(payload.void_journal_entry_id);
-    Ok((check, journal, void_batch(reversal, payments, register)))
+    Ok((check, journal, void_batch(reversal, payments, register).into_vec()))
 }
 
 fn payment_reversals(

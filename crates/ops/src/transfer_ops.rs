@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{OpsEngine, WorkOrderOutcome};
 use crate::op_flow::{
-    OpFlowError, OpFlowSlot, apply_confirm, apply_transfer, input_available, scale_qty,
+    ConfirmedOpSlot, OpFlowError, OpFlowSlot, apply_confirm, apply_transfer, input_available,
+    op_flow_error, scale_qty, unscale_qty,
 };
 use crate::work_order::{OperationTransfer, OperationTransferInput, WorkOrder, WorkOrderId};
 
@@ -50,11 +51,12 @@ impl OpsEngine {
             .ok_or_else(|| {
                 ErpError::Validation(format!("work order '{}' lot supply overflow", order.id))
             })?;
-        let lot_supply = scale_qty(gross_supply)?;
+        let lot_supply = scale_qty(gross_supply).map_err(op_flow_error)?;
 
         let mut slots = Vec::with_capacity(routing.operations.len());
         for op in &routing.operations {
-            let confirmed_good = scale_qty(order.confirmed_good_qty_for_op(op.seq))?;
+            let confirmed_good =
+                scale_qty(order.confirmed_good_qty_for_op(op.seq)).map_err(op_flow_error)?;
             let direct_scrap = order.confirmed_scrap_qty_for_op(op.seq);
             let remake_scrap = self.scrap_remake_qty_for_op(&order.id, op.seq);
             let total_scrap = direct_scrap.checked_add(remake_scrap).ok_or_else(|| {
@@ -63,34 +65,35 @@ impl OpsEngine {
                     order.id, op.seq
                 ))
             })?;
-            let confirmed_scrap = scale_qty(total_scrap)?;
-            let released_to_next = scale_qty(order.released_to_next_qty_for_op(op.seq))?;
+            let confirmed_scrap = scale_qty(total_scrap).map_err(op_flow_error)?;
+            let released_to_next =
+                scale_qty(order.released_to_next_qty_for_op(op.seq)).map_err(op_flow_error)?;
             let min_send_ahead = match op.min_send_ahead {
-                Some(b) => scale_qty(b)?,
+                Some(b) => scale_qty(b).map_err(op_flow_error)?,
                 None => 0,
             };
-            let gate_open = gate_overrides.get(&op.seq).copied().unwrap_or(true);
+            let inspection_open = gate_overrides.get(&op.seq).copied().unwrap_or(true);
             slots.push(OpFlowSlot {
                 seq: op.seq,
                 min_send_ahead,
                 confirmed_good,
                 confirmed_scrap,
                 released_to_next,
-                gate_open,
+                inspection_open,
             });
         }
         Ok((lot_supply, slots))
     }
 
     /// Validates an operation confirmation against [`crate::op_flow::apply_confirm`] and returns
-    /// `(auto_release_on_confirm, next_seq)` for the operation.
+    /// the verified [`ConfirmedOpSlot`] alongside `next_seq`.
     pub(crate) fn validate_confirm_op_flow(
         &self,
         order: &WorkOrder,
         seq: u32,
         good_qty: Decimal,
         scrap_qty: Decimal,
-    ) -> ErpResult<(bool, Option<u32>)> {
+    ) -> ErpResult<(ConfirmedOpSlot, Option<u32>)> {
         let routing = self.routings.get(&order.routing_id).ok_or_else(|| {
             ErpError::NotFound(format!("routing '{}' not found", order.routing_id))
         })?;
@@ -98,23 +101,24 @@ impl OpsEngine {
             .operations
             .iter()
             .position(|o| o.seq == seq)
-            .ok_or(OpFlowError::UnknownOperation { seq })?;
+            .ok_or_else(|| op_flow_error(OpFlowError::UnknownOperation { seq }))?;
         let op = &routing.operations[idx];
         let next_seq = routing.operations.get(idx + 1).map(|o| o.seq);
 
         let (lot_supply, slots) = self.build_op_flow_slots(order, &BTreeMap::new())?;
-        let input_avail =
-            input_available(lot_supply, &slots, idx).ok_or(OpFlowError::UnknownOperation { seq })?;
-        let good_u64 = scale_qty(good_qty)?;
-        let scrap_u64 = scale_qty(scrap_qty)?;
-        let _next_slot = apply_confirm(
+        let input_avail = input_available(lot_supply, &slots, idx)
+            .ok_or_else(|| op_flow_error(OpFlowError::UnknownOperation { seq }))?;
+        let good_u64 = scale_qty(good_qty).map_err(op_flow_error)?;
+        let scrap_u64 = scale_qty(scrap_qty).map_err(op_flow_error)?;
+        let confirmed = apply_confirm(
             slots[idx],
             input_avail,
             good_u64,
             scrap_u64,
             op.auto_release_on_confirm,
-        )?;
-        Ok((op.auto_release_on_confirm, next_seq))
+        )
+        .map_err(op_flow_error)?;
+        Ok((confirmed, next_seq))
     }
 
     /// Releases confirmed good units from `input.from_seq` to the next routing step,
@@ -155,9 +159,7 @@ impl OpsEngine {
             .operations
             .iter()
             .position(|o| o.seq == input.from_seq)
-            .ok_or(OpFlowError::UnknownOperation {
-                seq: input.from_seq,
-            })?;
+            .ok_or_else(|| op_flow_error(OpFlowError::UnknownOperation { seq: input.from_seq }))?;
         let next_seq = routing.operations.get(idx + 1).map(|o| o.seq);
         if let Some(requested_to) = input.to_seq
             && next_seq != Some(requested_to)
@@ -171,18 +173,21 @@ impl OpsEngine {
         let mut gate_overrides = BTreeMap::new();
         gate_overrides.insert(input.from_seq, input.gate_open);
         let (lot_supply, slots) = self.build_op_flow_slots(order, &gate_overrides)?;
-        let input_avail = input_available(lot_supply, &slots, idx).ok_or(
-            OpFlowError::UnknownOperation {
+        let input_avail = input_available(lot_supply, &slots, idx).ok_or_else(|| {
+            op_flow_error(OpFlowError::UnknownOperation {
                 seq: input.from_seq,
-            },
-        )?;
-        let transfer_u64 = scale_qty(input.qty)?;
-        let _next_slot = apply_transfer(slots[idx], input_avail, transfer_u64)?;
+            })
+        })?;
+        let transfer_u64 = scale_qty(input.qty).map_err(op_flow_error)?;
+        let transferred =
+            apply_transfer(slots[idx], input_avail, transfer_u64).map_err(op_flow_error)?;
+        let verified_qty = unscale_qty(transferred.transferred_qty());
+        debug_assert_eq!(transferred.slot().seq, input.from_seq);
 
         let transfer = OperationTransfer {
             from_seq: input.from_seq,
             to_seq: next_seq,
-            qty: input.qty,
+            qty: verified_qty,
             transferred_at: input.transferred_at,
             operator_id: actor.id.clone(),
             auto_released: false,

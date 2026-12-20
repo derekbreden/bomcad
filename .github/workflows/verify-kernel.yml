@@ -1,0 +1,81 @@
+name: Verify ERP Kernel
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/erp-kernel/**"
+      - "crates/erp-core/**"
+      - "crates/ledger/**"
+      - "crates/finance/**"
+      - "crates/books/**"
+      - "crates/ops/**"
+      - "crates/mrp/**"
+      - "crates/procure/**"
+      - "crates/sales/**"
+      - "crates/platform-db/**"
+      - "proofs/**"
+      - "scripts/verify_kernel.py"
+      - ".github/workflows/verify-kernel.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/erp-kernel/**"
+      - "crates/erp-core/**"
+      - "crates/ledger/**"
+      - "crates/finance/**"
+      - "crates/books/**"
+      - "crates/ops/**"
+      - "crates/mrp/**"
+      - "crates/procure/**"
+      - "crates/sales/**"
+      - "crates/platform-db/**"
+      - "proofs/**"
+      - "scripts/verify_kernel.py"
+      - ".github/workflows/verify-kernel.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: verify-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VERUS_VERSION: "0.2026.12.13.c2ee748"
+  VERUS_RUST_TOOLCHAIN: "1.100.1"
+  LEAN_VERSION: "4.37.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchains
+        run: |
+          rustup toolchain install "${VERUS_RUST_TOOLCHAIN}" --profile minimal --component rustc-dev,llvm-tools-preview
+          rustup default "${VERUS_RUST_TOOLCHAIN}"
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+
+      - name: Install Verus
+        run: |
+          mkdir -p "$HOME/.local/share/verus" "$HOME/.local/bin"
+          curl -fsSL "https://github.com/verus-lang/verus/releases/download/release%2F${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip" -o /tmp/verus.zip
+          unzip -q /tmp/verus.zip -d "$HOME/.local/share/verus"
+          VERUS_BIN="$(find "$HOME/.local/share/verus" -maxdepth 3 -name verus -type f | head -n 1)"
+          ln -sf "$VERUS_BIN" "$HOME/.local/bin/verus"
+          "$HOME/.local/bin/verus" --version
+
+      - name: Install Lean 4
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "leanprover/lean4:v${LEAN_VERSION}"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
+
+      - name: Verify kernel proofs, wiring, Lean harnesses, and differential suites
+        run: python3 scripts/verify_kernel.py --with-rust

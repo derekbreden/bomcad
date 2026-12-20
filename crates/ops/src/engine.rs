@@ -1230,7 +1230,7 @@ impl OpsEngine {
                 actual: wc.currency,
             });
         }
-        let (auto_release_on_confirm, next_seq_opt) =
+        let (confirmed_slot, next_seq_opt) =
             self.validate_confirm_op_flow(order, input.seq, input.good_qty, input.scrap_qty)?;
 
         let labor_cost = if let Some(setup_rate) = self
@@ -1341,11 +1341,13 @@ impl OpsEngine {
             operator_id: actor.id.clone(),
         };
         updated.confirmations.push(confirmation.clone());
-        let auto_transfer = if auto_release_on_confirm && input.good_qty > Decimal::ZERO {
+        let auto_release_qty = crate::op_flow::unscale_qty(confirmed_slot.auto_released_qty());
+        debug_assert_eq!(confirmed_slot.slot().seq, input.seq);
+        let auto_transfer = if auto_release_qty > Decimal::ZERO {
             let tr = OperationTransfer {
                 from_seq: input.seq,
                 to_seq: next_seq_opt,
-                qty: input.good_qty,
+                qty: auto_release_qty,
                 transferred_at: input.confirmed_at,
                 operator_id: actor.id.clone(),
                 auto_released: true,
@@ -2597,6 +2599,9 @@ impl OpsEngine {
                 input.seq, routing.id
             )));
         }
+        let (confirmed_scrap_slot, _) =
+            self.validate_confirm_op_flow(order, input.seq, Decimal::ZERO, input.scrap_qty)?;
+        debug_assert_eq!(confirmed_scrap_slot.slot().seq, input.seq);
 
         let prior_remake = self.qty_remake(work_order_id);
         let gross_prior_units = order
@@ -2608,6 +2613,13 @@ impl OpsEngine {
                     "work order '{work_order_id}' gross_prior_units overflow"
                 ))
             })?;
+        let expanded_supply = crate::op_flow::apply_remake(
+            crate::op_flow::scale_qty(gross_prior_units).map_err(crate::op_flow::op_flow_error)?,
+            crate::op_flow::scale_qty(input.scrap_qty).map_err(crate::op_flow::op_flow_error)?,
+        )
+        .map_err(crate::op_flow::op_flow_error)?;
+        let verified_gross_after = crate::op_flow::unscale_qty(expanded_supply.lot_supply());
+        debug_assert!(verified_gross_after >= gross_prior_units);
         let active_lot_units = gross_prior_units
             .saturating_sub(order.scrapped_qty)
             .max(Decimal::ONE);

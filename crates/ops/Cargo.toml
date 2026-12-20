@@ -15,6 +15,7 @@ rust_decimal.workspace = true
 chrono.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
+bomcad-erp-kernel.workspace = true
 bomcad-erp-core.workspace = true
 bomcad-platform-db.workspace = true
 bomcad-master.workspace = true
@@ -22,6 +23,3 @@ bomcad-ledger.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }

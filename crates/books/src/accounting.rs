@@ -283,7 +283,8 @@ fn check_deposit(ws: &BooksWorkspace) {
 #[test]
 #[ignore = "runs Lean on demand"]
 fn accounting_agrees_with_lean() {
-    let expected: Vec<Value> = serde_json::from_str(&crate::model::run("Accounting")).unwrap();
+    let mut payload: Value = serde_json::from_str(&crate::model::run("Accounting")).unwrap();
+    let expected: Vec<Value> = serde_json::from_value(payload["reports"].take()).unwrap();
     assert_eq!(expected.len(), 37);
     let (dir, ws) = shop();
     bill(&ws);
@@ -730,4 +731,123 @@ fn an_invoice_uses_the_selected_deposit_and_releases_exactly_that_share() {
             Decimal::from(used)
         );
     }
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct LeanBatchStep {
+    line: usize,
+    statement: i64,
+    part_ids: Vec<usize>,
+    accepted: bool,
+    total_statements: i64,
+    total_matched_parts: i64,
+}
+
+#[test]
+#[ignore = "runs Lean on demand"]
+fn batch_matching_agrees_with_lean() {
+    let mut payload: Value = serde_json::from_str(&crate::model::run("Accounting")).unwrap();
+    let steps: Vec<LeanBatchStep> = serde_json::from_value(payload["batches"].take()).unwrap();
+    assert_eq!(steps.len(), 5);
+
+    let (dir, ws) = shop();
+    post(
+        &ws,
+        "books.invoices.create",
+        json!({"invoice_id":"BATCH-INV","customer_id":"C","customer_name":"Client","date":"2026-04-01",
+               "lines":[{"description":"Work","quantity":"1","unit_price":"150","revenue_account":"4000"}]}),
+    )
+    .unwrap();
+    let receipt_amounts = ["30", "45", "25", "50"];
+    for (idx, amt) in receipt_amounts.iter().enumerate() {
+        post(
+            &ws,
+            "books.payments.collect",
+            json!({"invoice_id":"BATCH-INV","payment_id":format!("r{idx}"),
+                   "deposit_account":"1120","date":"2026-04-02","amount":amt}),
+        )
+        .unwrap();
+    }
+    post(
+        &ws,
+        "books.statements.import",
+        json!({"account_code":"1100","format":"json_lines","lines":[
+            {"date":"2026-04-03","description":"Line 0","external_id":"L0","amount":"70"},
+            {"date":"2026-04-03","description":"Line 1","external_id":"L1","amount":"75"},
+            {"date":"2026-04-03","description":"Line 2","external_id":"L2","amount":"55"},
+            {"date":"2026-04-03","description":"Line 3","external_id":"L3","amount":"75"}
+        ]}),
+    )
+    .unwrap();
+    let lines = list_statement_lines(&ws, "1100").unwrap();
+    let line_id_for = |idx: usize| -> String {
+        let ext = format!("L{idx}");
+        lines
+            .iter()
+            .find(|l| l.external_id.as_deref() == Some(ext.as_str()))
+            .unwrap()
+            .line_id
+            .clone()
+    };
+
+    for (step_idx, step) in steps.iter().enumerate() {
+        let before = ws.store().latest_seq().unwrap();
+        let receipt_ids: Vec<String> = step.part_ids.iter().map(|i| format!("AR-REC-r{i}")).collect();
+        let res = post(
+            &ws,
+            "books.statements.undeposited_batch",
+            json!({
+                "line_id": line_id_for(step.line),
+                "undeposited_funds_account": "1120",
+                "receipt_journal_ids": receipt_ids,
+            }),
+        );
+        let after = ws.store().latest_seq().unwrap();
+        if step.accepted {
+            let val = res.unwrap_or_else(|e| panic!("step {step_idx} failed: {e}"));
+            assert_eq!(val["duplicate_posting_prevented"], json!(false));
+            assert!(after > before, "step {step_idx} expected commit");
+        } else {
+            // An already-matched line may return an idempotent no-op without writing events,
+            // or reject with an error; either way no new event may be committed.
+            if let Ok(val) = res {
+                assert_eq!(
+                    val["duplicate_posting_prevented"],
+                    json!(true),
+                    "step {step_idx} accepted unexpected batch (statement {})",
+                    step.statement
+                );
+            }
+            assert_eq!(after, before, "step {step_idx} wrote events on rejection");
+        }
+
+        let expected_bank = Decimal::new(step.total_statements, 2);
+        let expected_matched = Decimal::new(step.total_matched_parts, 2);
+        assert_eq!(expected_bank, expected_matched);
+        let tb = build_finance_engine(&ws)
+            .unwrap()
+            .trial_balance(ws.store(), ws.company(), date("2026-04-30"))
+            .unwrap();
+        assert_eq!(
+            tb.account_debit_minus_credit("1100"),
+            expected_bank,
+            "step {step_idx} bank balance"
+        );
+        assert_eq!(
+            tb.account_debit_minus_credit("1120"),
+            Decimal::from(150) - expected_matched,
+            "step {step_idx} undeposited funds"
+        );
+    }
+
+    drop(ws);
+    let ws = reopen(&dir);
+    ws.store().rebuild_projections().unwrap();
+    let tb = build_finance_engine(&ws)
+        .unwrap()
+        .trial_balance(ws.store(), ws.company(), date("2026-04-30"))
+        .unwrap();
+    assert_eq!(tb.account_debit_minus_credit("1100"), Decimal::from(150));
+    assert_eq!(tb.account_debit_minus_credit("1120"), Decimal::ZERO);
 }

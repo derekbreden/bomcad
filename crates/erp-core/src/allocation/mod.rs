@@ -1,16 +1,14 @@
 //! Proportional allocations with exact decimal weights. The rounding policy
-//! belongs to the caller. The integer contracts live in proofs/allocation.rs.
-
-mod reconcile;
+//! belongs to the caller. The integer contracts live in `bomcad-erp-kernel`.
 
 use std::cmp::Ordering;
 
+use bomcad_erp_kernel::allocation::{cumulative, nearest_even, reconcile};
 use num_bigint::BigUint;
 use num_integer::Integer;
 use rust_decimal::Decimal;
 
 use crate::{ErpError, ErpResult, Money};
-use reconcile::{cumulative, nearest_even, reconcile};
 
 const QUANTITY_PLACES: u32 = 6;
 
@@ -74,7 +72,9 @@ impl Weights {
             let rounded = rounded_ratio(weight * units, &divisor)?;
             lines.push(rounded.checked_mul(tick).ok_or_else(overflow)?);
         }
-        let amounts = reconcile(units, &lines, false).ok_or_else(overflow)?;
+        let amounts = reconcile(units, &lines, false)
+            .ok_or_else(overflow)?
+            .into_vec();
         let mut shares = vec![Decimal::ZERO; self.parts.len()];
         let eligible = self
             .parts
@@ -121,7 +121,9 @@ impl Weights {
         }
         ranked.sort_by(|(i, _, a), (j, _, b)| b.cmp(a).then_with(|| tie(*i, *j)));
         let lines: Vec<_> = ranked.iter().map(|&(_, base, _)| base).collect();
-        let amounts = reconcile(units, &lines, true).ok_or_else(overflow)?;
+        let amounts = reconcile(units, &lines, true)
+            .ok_or_else(overflow)?
+            .into_vec();
         let mut shares = vec![Decimal::ZERO; self.parts.len()];
         for ((index, _, _), amount) in ranked.into_iter().zip(amounts) {
             shares[index] = decimal(amount, scale)?;
@@ -140,6 +142,7 @@ impl Weights {
         }
         cumulative(units, &lines)
             .ok_or_else(overflow)?
+            .into_vec()
             .into_iter()
             .map(|amount| decimal(amount, scale))
             .collect()

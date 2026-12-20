@@ -5353,36 +5353,92 @@ fn deplete_stock(
     let dp = func_ccy.minor_units();
     let mut layer_deltas = Vec::new();
     let mut consumed_slices = Vec::new();
-    let mut total_value = Decimal::ZERO;
+    let total_value;
 
     match pos.valuation_method {
         ValuationMethod::Fifo => {
-            let mut remaining = qty_base;
-            for layer in &pos.layers {
-                if remaining.is_zero() {
-                    break;
+            use bomcad_erp_kernel::fifo::{FifoError, FifoLayer, deplete};
+
+            let active_layers: Vec<_> = pos
+                .layers
+                .iter()
+                .filter(|l| l.remaining_qty > Decimal::ZERO)
+                .collect();
+            let qty_scale = active_layers
+                .iter()
+                .map(|l| l.remaining_qty.normalize().scale())
+                .fold(qty_base.normalize().scale(), u32::max);
+            let val_scale = active_layers
+                .iter()
+                .map(|l| l.remaining_value.normalize().scale())
+                .fold(dp, u32::max);
+            let dec_to_u128 = |d: Decimal, scale: u32, label: &str| -> ErpResult<u128> {
+                let norm = d.normalize();
+                if norm.is_sign_negative() {
+                    return Err(ErpError::Validation(format!(
+                        "negative {label} ({d}) on FIFO layer for part '{}'",
+                        source_key.part_id
+                    )));
                 }
-                if layer.remaining_qty <= Decimal::ZERO {
+                let factor = 10u128.checked_pow(scale - norm.scale()).ok_or_else(|| {
+                    ErpError::Validation(format!("{label} scale overflow for '{}'", source_key.part_id))
+                })?;
+                norm.mantissa()
+                    .unsigned_abs()
+                    .checked_mul(factor)
+                    .ok_or_else(|| {
+                        ErpError::Validation(format!("{label} numeric overflow for '{}'", source_key.part_id))
+                    })
+            };
+            let u128_to_dec = |units: u128, scale: u32, label: &str| -> ErpResult<Decimal> {
+                let m = i128::try_from(units).map_err(|_| {
+                    ErpError::Validation(format!("{label} numeric overflow for '{}'", source_key.part_id))
+                })?;
+                Decimal::try_from_i128_with_scale(m, scale)
+                    .map(|d| d.normalize())
+                    .map_err(|e| ErpError::Validation(format!("{label} decimal overflow: {e}")))
+            };
+
+            let req_u = dec_to_u128(qty_base, qty_scale, "FIFO request quantity")?;
+            let mut kernel_layers = Vec::with_capacity(active_layers.len());
+            for layer in &active_layers {
+                kernel_layers.push(FifoLayer {
+                    qty: dec_to_u128(layer.remaining_qty, qty_scale, "FIFO layer quantity")?,
+                    value: dec_to_u128(layer.remaining_value, val_scale, "FIFO layer value")?,
+                });
+            }
+
+            let depletion = deplete(&kernel_layers, req_u).map_err(|err| match err {
+                FifoError::ZeroQuantity => ErpError::Validation(format!(
+                    "FIFO issue quantity must be positive for part '{}'",
+                    source_key.part_id
+                )),
+                FifoError::InvalidLayer { index } => ErpError::Validation(format!(
+                    "FIFO layer {index} has zero quantity with residual value for part '{}'",
+                    source_key.part_id
+                )),
+                FifoError::InsufficientStock { shortfall } => ErpError::Validation(format!(
+                    "FIFO layer quantity mismatch for part '{}': shortfall={}",
+                    source_key.part_id,
+                    u128_to_dec(shortfall, qty_scale, "FIFO shortfall")
+                        .map(|d| d.to_string())
+                        .unwrap_or_else(|_| shortfall.to_string())
+                )),
+                FifoError::ArithmeticOverflow => ErpError::Validation(format!(
+                    "FIFO depletion numeric overflow for part '{}'",
+                    source_key.part_id
+                )),
+            })?;
+
+            debug_assert_eq!(depletion.total_qty(), req_u);
+            total_value = u128_to_dec(depletion.total_value(), val_scale, "FIFO total value")?;
+            for slice in depletion.into_slices() {
+                if slice.taken_qty == 0 {
                     continue;
                 }
-                let take = remaining.min(layer.remaining_qty);
-                let taken_val = if take == layer.remaining_qty {
-                    layer.remaining_value
-                } else {
-                    let numer = checked_mul_dec(
-                        layer.remaining_value,
-                        take,
-                        "FIFO proportional depletion numerator",
-                    )?;
-                    let ratio = checked_div_dec(
-                        numer,
-                        layer.remaining_qty,
-                        "FIFO proportional depletion ratio",
-                    )?;
-                    round_money(ratio, dp).min(layer.remaining_value)
-                };
-                total_value =
-                    checked_add_dec(total_value, taken_val, "FIFO depletion total value")?;
+                let layer = active_layers[slice.layer_index];
+                let take = u128_to_dec(slice.taken_qty, qty_scale, "FIFO taken qty")?;
+                let taken_val = u128_to_dec(slice.taken_value, val_scale, "FIFO taken value")?;
                 layer_deltas.push(LayerDelta {
                     stock_key: source_key.clone(),
                     layer_id: layer.layer_id.clone(),
@@ -5397,13 +5453,6 @@ fn deplete_stock(
                     valuation_method: pos.valuation_method,
                 });
                 consumed_slices.push((layer.clone(), take, taken_val));
-                remaining = checked_sub_dec(remaining, take, "FIFO remaining qty")?;
-            }
-            if !remaining.is_zero() {
-                return Err(ErpError::Validation(format!(
-                    "FIFO layer quantity mismatch for part '{}': shortfall={remaining}",
-                    source_key.part_id
-                )));
             }
         }
         ValuationMethod::MovingAverage | ValuationMethod::StandardCost { .. } => {

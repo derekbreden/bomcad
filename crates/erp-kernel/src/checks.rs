@@ -1,9 +1,9 @@
+//! Check void lifecycle decision and atomic posting batch ordering.
+
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(verus_only), derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(not(verus_only), serde(rename_all = "snake_case"))]
 #[cfg_attr(verus_only, verus_verify)]
 pub enum CheckStatus {
     Issued,
@@ -11,13 +11,41 @@ pub enum CheckStatus {
     Voided,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(verus_only, verus_verify)]
+#[must_use]
 pub enum VoidDecision {
     Post,
     Repeat,
     AlreadyVoided,
     Cleared,
     BeforeIssue,
+}
+
+/// Proof-carrying ordered event batch for an atomic check void.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(verus_only, verus_verify)]
+#[must_use]
+pub struct VoidPostingBatch<T> {
+    events: Vec<T>,
+}
+
+impl<T> VoidPostingBatch<T> {
+    #[cfg_attr(verus_only, verus_spec(result =>
+        ensures result@ == self.spec_events()
+    ))]
+    pub fn into_vec(self) -> Vec<T> {
+        self.events
+    }
+}
+
+#[cfg(verus_only)]
+verus! {
+    impl<T> VoidPostingBatch<T> {
+        pub closed spec fn spec_events(&self) -> Seq<T> {
+            self.events@
+        }
+    }
 }
 
 #[cfg_attr(verus_only, verus_spec(result =>
@@ -40,13 +68,14 @@ pub fn decide_void(status: CheckStatus, on_or_after_issue: bool, same_void: bool
 
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures
-        result@.len() == payments@.len() + 2,
-        result@[0] == reversal,
-        result@.last() == check,
-        forall|i: int| 0 <= i < payments@.len() ==> #[trigger] result@[i + 1] == payments@[i],
+        result.spec_events().len() == payments@.len() + 2,
+        result.spec_events()[0] == reversal,
+        result.spec_events().last() == check,
+        forall|i: int| 0 <= i < payments@.len()
+            ==> #[trigger] result.spec_events()[i + 1] == payments@[i],
 ))]
-pub fn void_batch<T>(reversal: T, mut payments: Vec<T>, check: T) -> Vec<T> {
+pub fn void_batch<T>(reversal: T, mut payments: Vec<T>, check: T) -> VoidPostingBatch<T> {
     payments.insert(0, reversal);
     payments.push(check);
-    payments
+    VoidPostingBatch { events: payments }
 }

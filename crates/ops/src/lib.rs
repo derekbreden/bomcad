@@ -19,8 +19,9 @@ pub use engine::{
     CompleteOrderInput, CreateWorkOrderInput, OpsEngine, ScrapRemakeOutcome, WorkOrderOutcome,
 };
 pub use op_flow::{
-    OP_FLOW_SCALE, OpFlowError, OpFlowSlot, apply_confirm, apply_remake, apply_transfer,
-    flow_invariants_hold, input_available, scale_qty, slot_invariants_hold, unscale_qty,
+    ConfirmedOpSlot, ExpandedLotSupply, OP_FLOW_SCALE, OpFlowError, OpFlowSlot, TransferredOpSlot,
+    apply_confirm, apply_remake, apply_transfer, input_available, op_flow_error, scale_qty,
+    unscale_qty,
 };
 pub use routing::{
     Routing, RoutingId, RoutingOperation, SubcontractOperation, SubcontractRoutingOperation,

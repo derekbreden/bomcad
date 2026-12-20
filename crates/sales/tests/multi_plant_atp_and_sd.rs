@@ -377,6 +377,8 @@ fn global_stockout_computes_finite_capacity_ctp_make_to_order_with_outage_and_bo
                 run_minutes_per_unit: dec("180"), // 4 units -> 120 + 720 = 840 min -> 2 working days!
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: true,
             }],
         },
     );
@@ -946,6 +948,8 @@ fn sales_validation_guards_expired_quote_serial_mismatch_and_split_stock_plus_ct
                 run_minutes_per_unit: dec("240"), // 2 units/day
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: true,
             }],
         },
     );

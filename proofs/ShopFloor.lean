@@ -565,8 +565,36 @@ def scenarios : List Scenario := [
   ]
 ]
 
+structure OverlapCase where
+  qty : Nat
+  batch : Nat
+  setup1 : Nat
+  run1 : Nat
+  setup2 : Nat
+  run2 : Nat
+  lastBatch : Nat
+  start2 : Nat
+  end2 : Nat
+  deriving Lean.ToJson
+
+def overlapCases : List OverlapCase :=
+  let inputs : List (Nat × Nat × Nat × Nat × Nat × Nat) := [
+    (20, 5, 10, 8, 10, 2),
+    (20, 5, 10, 2, 10, 8),
+    (7, 3, 5, 6, 5, 4),
+    (3, 5, 10, 10, 10, 10),
+    (12, 4, 0, 5, 0, 5),
+    (10, 10, 15, 6, 15, 4)
+  ]
+  inputs.map fun (q, b, s1, r1, s2, r2) =>
+    let res := scheduleOverlap 0 0 q b ⟨s1, r1⟩ ⟨s2, r2⟩
+    { qty := q, batch := b, setup1 := s1, run1 := r1, setup2 := s2, run2 := r2,
+      lastBatch := lastBatch q b, start2 := res.1, end2 := res.2 }
+
 end ShopFloor
 
-def main : IO Unit := do
-  for sc in ShopFloor.scenarios do
-    IO.println (Lean.toJson sc).compress
+def main : IO Unit :=
+  IO.println (Lean.Json.mkObj [
+    ("scenarios", Lean.toJson ShopFloor.scenarios),
+    ("overlap", Lean.toJson ShopFloor.overlapCases)
+  ]).compress

@@ -60,8 +60,39 @@ impl fmt::Display for FiscalPeriod {
     }
 }
 
-mod period;
-pub use period::PeriodStatus;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeriodStatus {
+    Open,
+    SoftClosed,
+    Closed,
+}
+
+impl PeriodStatus {
+    fn to_kernel(self) -> bomcad_erp_kernel::period::PeriodState {
+        match self {
+            Self::Open => bomcad_erp_kernel::period::PeriodState::Open,
+            Self::SoftClosed => bomcad_erp_kernel::period::PeriodState::SoftClosed,
+            Self::Closed => bomcad_erp_kernel::period::PeriodState::Closed,
+        }
+    }
+
+    fn from_kernel(state: bomcad_erp_kernel::period::PeriodState) -> Self {
+        match state {
+            bomcad_erp_kernel::period::PeriodState::Open => Self::Open,
+            bomcad_erp_kernel::period::PeriodState::SoftClosed => Self::SoftClosed,
+            bomcad_erp_kernel::period::PeriodState::Closed => Self::Closed,
+        }
+    }
+
+    pub fn transition(self, requested: Self, reopening: bool) -> Self {
+        Self::from_kernel(self.to_kernel().transition(requested.to_kernel(), reopening))
+    }
+
+    pub fn writable(self, can_close: bool) -> bool {
+        self.to_kernel().writable(can_close)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BusinessCalendar {

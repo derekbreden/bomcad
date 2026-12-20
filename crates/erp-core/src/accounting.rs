@@ -580,6 +580,18 @@ impl JournalEntry {
     }
 
     pub fn validate_balanced(&self) -> ErpResult<()> {
+        let _posting = self.verify_balanced_posting()?;
+        Ok(())
+    }
+
+    /// Verify both transaction-currency and functional-currency balance through the
+    /// Verus-checked kernel, returning its proof-carrying [`bomcad_erp_kernel::journal::BalancedPosting`].
+    pub fn verify_balanced_posting(
+        &self,
+    ) -> ErpResult<(
+        bomcad_erp_kernel::journal::BalancedPosting,
+        bomcad_erp_kernel::journal::BalancedPosting,
+    )> {
         if self.lines.is_empty() {
             return Err(ErpError::Validation(format!(
                 "journal entry '{}' has no lines",
@@ -598,60 +610,19 @@ impl JournalEntry {
                 )));
             }
         }
-        // Check balance per transaction currency and in functional currency.
-        let mut by_tx_ccy: std::collections::BTreeMap<Currency, (Decimal, Decimal)> =
-            std::collections::BTreeMap::new();
-        let mut by_fn_ccy: std::collections::BTreeMap<Currency, (Decimal, Decimal)> =
-            std::collections::BTreeMap::new();
-        for l in &self.lines {
-            let e = by_tx_ccy.entry(l.currency).or_default();
-            e.0 = e.0.checked_add(l.debit).ok_or_else(|| {
-                ErpError::Validation(format!(
-                    "journal entry '{}' debit total numeric overflow in {}",
-                    self.id, l.currency
-                ))
-            })?;
-            e.1 = e.1.checked_add(l.credit).ok_or_else(|| {
-                ErpError::Validation(format!(
-                    "journal entry '{}' credit total numeric overflow in {}",
-                    self.id, l.currency
-                ))
-            })?;
-            let f = by_fn_ccy.entry(l.functional_currency).or_default();
-            f.0 = f.0.checked_add(l.functional_debit).ok_or_else(|| {
-                ErpError::Validation(format!(
-                    "journal entry '{}' functional debit total numeric overflow in {}",
-                    self.id, l.functional_currency
-                ))
-            })?;
-            f.1 = f.1.checked_add(l.functional_credit).ok_or_else(|| {
-                ErpError::Validation(format!(
-                    "journal entry '{}' functional credit total numeric overflow in {}",
-                    self.id, l.functional_currency
-                ))
-            })?;
-        }
-        for (ccy, (d, c)) in by_tx_ccy {
-            if d != c {
-                return Err(ErpError::UnbalancedJournal {
-                    entry_id: self.id.clone(),
-                    debits: d.to_string(),
-                    credits: c.to_string(),
-                    currency: ccy.to_string(),
-                });
-            }
-        }
-        for (ccy, (d, c)) in by_fn_ccy {
-            if d != c {
-                return Err(ErpError::UnbalancedJournal {
-                    entry_id: self.id.clone(),
-                    debits: d.to_string(),
-                    credits: c.to_string(),
-                    currency: format!("{ccy} (functional)"),
-                });
-            }
-        }
-        Ok(())
+        let tx = verify_decimal_sides(
+            &self.id,
+            self.lines.iter().map(|l| (l.currency, l.debit, l.credit)),
+            false,
+        )?;
+        let func = verify_decimal_sides(
+            &self.id,
+            self.lines
+                .iter()
+                .map(|l| (l.functional_currency, l.functional_debit, l.functional_credit)),
+            true,
+        )?;
+        Ok((tx, func))
     }
 
     pub fn reversal(&self, reversal_id: impl Into<String>, posting_date: NaiveDate, actor: impl Into<String>) -> Self {
@@ -689,6 +660,125 @@ impl JournalEntry {
             reverses_entry_id: Some(self.id.clone()),
             lines: reversed_lines,
             posted_by: actor.into(),
+        }
+    }
+}
+
+fn format_scaled_u128(units: u128, scale: u32) -> String {
+    if let Ok(m) = i128::try_from(units)
+        && let Ok(d) = Decimal::try_from_i128_with_scale(m, scale)
+    {
+        return d.normalize().to_string();
+    }
+    if scale == 0 {
+        return units.to_string();
+    }
+    let s = units.to_string();
+    let sc = scale as usize;
+    if s.len() <= sc {
+        format!("0.{}{}", "0".repeat(sc - s.len()), s)
+    } else {
+        let split = s.len() - sc;
+        format!("{}.{}", &s[..split], &s[split..])
+    }
+}
+
+fn verify_decimal_sides(
+    entry_id: &str,
+    rows: impl Iterator<Item = (Currency, Decimal, Decimal)>,
+    functional: bool,
+) -> ErpResult<bomcad_erp_kernel::journal::BalancedPosting> {
+    use bomcad_erp_kernel::journal::{JournalAmount, JournalError, verify_balanced};
+
+    let collected: Vec<(Currency, Decimal, Decimal)> = rows
+        .map(|(c, d, cr)| (c, d.normalize(), cr.normalize()))
+        .collect();
+    let mut currencies: Vec<Currency> = Vec::new();
+    let mut scales: Vec<u32> = Vec::new();
+    for &(ccy, d, cr) in &collected {
+        let line_scale = d.scale().max(cr.scale());
+        if let Some(pos) = currencies.iter().position(|c| *c == ccy) {
+            scales[pos] = scales[pos].max(line_scale);
+        } else {
+            currencies.push(ccy);
+            scales.push(line_scale);
+        }
+    }
+
+    let kind_label = if functional { "functional " } else { "" };
+    let mut dec_totals: Vec<(Decimal, Decimal)> = vec![(Decimal::ZERO, Decimal::ZERO); currencies.len()];
+    let mut kernel_lines = Vec::with_capacity(collected.len());
+    for &(ccy, d, cr) in &collected {
+        let idx = currencies
+            .iter()
+            .position(|c| *c == ccy)
+            .expect("currency registered");
+        dec_totals[idx].0 = dec_totals[idx].0.checked_add(d).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "journal entry '{entry_id}' {kind_label}debit total numeric overflow in {ccy}"
+            ))
+        })?;
+        dec_totals[idx].1 = dec_totals[idx].1.checked_add(cr).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "journal entry '{entry_id}' {kind_label}credit total numeric overflow in {ccy}"
+            ))
+        })?;
+        let scale = scales[idx];
+        let to_u128 = |val: Decimal, side: &str| -> ErpResult<u128> {
+            let factor = 10u128.checked_pow(scale - val.scale()).ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "journal entry '{entry_id}' {kind_label}{side} total numeric overflow in {ccy}"
+                ))
+            })?;
+            val.mantissa()
+                .unsigned_abs()
+                .checked_mul(factor)
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "journal entry '{entry_id}' {kind_label}{side} total numeric overflow in {ccy}"
+                    ))
+                })
+        };
+        kernel_lines.push(JournalAmount {
+            currency_id: idx as u32,
+            debit: to_u128(d, "debit")?,
+            credit: to_u128(cr, "credit")?,
+        });
+    }
+
+    match verify_balanced(&kernel_lines) {
+        Ok(posting) => {
+            debug_assert_eq!(posting.line_count(), kernel_lines.len());
+            debug_assert_eq!(posting.currency_count(), currencies.len());
+            Ok(posting)
+        }
+        Err(JournalError::Empty) => Err(ErpError::Validation(format!(
+            "journal entry '{entry_id}' has no lines"
+        ))),
+        Err(JournalError::Overflow { currency_id }) => {
+            let ccy = currencies[currency_id as usize];
+            Err(ErpError::Validation(format!(
+                "journal entry '{entry_id}' {kind_label}total numeric overflow in {ccy}"
+            )))
+        }
+        Err(JournalError::Unbalanced {
+            currency_id,
+            debits,
+            credits,
+        }) => {
+            let idx = currency_id as usize;
+            let ccy = currencies[idx];
+            let scale = scales[idx];
+            Err(ErpError::UnbalancedJournal {
+                entry_id: entry_id.to_string(),
+                debits: format_scaled_u128(debits, scale),
+                credits: format_scaled_u128(credits, scale),
+                currency: if functional {
+                    format!("{ccy} (functional)")
+                } else {
+                    ccy.to_string()
+                },
+            })
         }
     }
 }

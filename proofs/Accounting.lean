@@ -294,8 +294,46 @@ def exampleJournal : List Posting :=
    reversal receipt 32, reversal payment 33, ⟨34, .pay, 10000⟩,
    ⟨35, .check, 7500⟩, ⟨36, .deposit, 7500⟩]
 
+structure BatchObservation where
+  line : Nat
+  statement : Int
+  partIds : List Nat
+  partAmounts : List Int
+  accepted : Bool
+  totalStatements : Int
+  totalMatchedParts : Int
+  deriving Lean.ToJson
+
+def batchScenario : List BatchObservation := Id.run do
+  let attempts : List BatchMatch := [
+    ⟨0, 7000, [⟨0, 3000⟩, ⟨1, 4500⟩]⟩,
+    ⟨1, 7500, [⟨0, 3000⟩, ⟨1, 4500⟩]⟩,
+    ⟨2, 5500, [⟨0, 3000⟩, ⟨2, 2500⟩]⟩,
+    ⟨1, 7500, [⟨2, 2500⟩, ⟨3, 5000⟩]⟩,
+    ⟨3, 7500, [⟨2, 2500⟩, ⟨3, 5000⟩]⟩
+  ]
+  let mut bs : List BatchMatch := []
+  let mut rows := []
+  for x in attempts do
+    let next := matchBatch bs x
+    let accepted := next.length != bs.length
+    bs := next
+    rows := {
+      line := x.line,
+      statement := x.statement,
+      partIds := x.parts.map (·.id),
+      partAmounts := x.parts.map (·.amount),
+      accepted,
+      totalStatements := totalStatements bs,
+      totalMatchedParts := totalMatchedParts bs
+    } :: rows
+  return rows.reverse
+
 end Accounting
 
 def main : IO Unit :=
-  IO.println (Lean.toJson ((List.range 37).map fun day =>
-    Accounting.report day Accounting.exampleJournal)).compress
+  IO.println (Lean.Json.mkObj [
+    ("reports", Lean.toJson ((List.range 37).map fun day =>
+      Accounting.report day Accounting.exampleJournal)),
+    ("batches", Lean.toJson Accounting.batchScenario)
+  ]).compress

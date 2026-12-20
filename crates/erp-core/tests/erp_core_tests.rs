@@ -1030,7 +1030,31 @@ fn file_store_period_close_and_checkpoint_commit_atomically() {
     let tmp = TempDir::new().unwrap();
     let store = JsonlSqliteStore::open(tmp.path()).unwrap();
     let co = CompanyCode::from("US01");
-    let seed = EventEnvelope::new("US01", None, "clerk", "local", "journal", "JE-1", "journal.posted", json!({}));
+    let seed_entry = JournalEntry {
+        id: "JE-1".into(),
+        company: co.clone(),
+        posting_date: chrono::NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
+        document_date: chrono::NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
+        period: FiscalPeriod::new(2026, 3).unwrap(),
+        reference: "SEED-1".into(),
+        source_event_id: None,
+        reverses_entry_id: None,
+        lines: vec![
+            JournalLine::debit(accounts::CASH, Decimal::from(100), Currency::USD, "seed"),
+            JournalLine::credit(accounts::PRODUCT_REVENUE, Decimal::from(100), Currency::USD, "seed"),
+        ],
+        posted_by: "clerk".into(),
+    };
+    let seed = EventEnvelope::new(
+        "US01",
+        None,
+        "clerk",
+        "local",
+        "journal",
+        "JE-1",
+        "journal.posted",
+        serde_json::to_value(&seed_entry).unwrap(),
+    );
     store.append(&[seed]).unwrap();
 
     let period = FiscalPeriod::new(2026, 3).unwrap();

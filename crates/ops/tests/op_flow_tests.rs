@@ -699,13 +699,22 @@ fn verify_shop_observation(
     obs: &LeanShopObservation,
     label: &str,
 ) {
-    use bomcad_ops::op_flow::{OP_FLOW_SCALE, flow_invariants_hold};
+    use bomcad_ops::op_flow::OP_FLOW_SCALE;
 
     let order = engine.work_order(wo_id).unwrap();
     let (lot_supply, slots) = engine.build_op_flow_slots(order, gate_overrides).unwrap();
     assert_eq!(lot_supply, pure_supply, "{label}: engine vs pure supply");
     assert_eq!(slots, pure_slots, "{label}: engine vs pure slots");
-    assert!(flow_invariants_hold(lot_supply, &slots), "{label}: invariants");
+    let mut check_avail = lot_supply;
+    for s in &slots {
+        assert!(
+            s.confirmed_good + s.confirmed_scrap <= check_avail
+                && s.released_to_next <= s.confirmed_good,
+            "{label}: slot invariant violated on op {}",
+            s.seq
+        );
+        check_avail = s.released_to_next;
+    }
     assert_eq!(lot_supply, obs.lot_supply * OP_FLOW_SCALE, "{label}: lot_supply");
     assert_eq!(slots.len(), obs.ops.len(), "{label}: op count");
 
@@ -739,7 +748,11 @@ fn verify_shop_observation(
             "{label}: released op {}",
             slot.seq
         );
-        assert_eq!(slot.gate_open, expected.gate_open, "{label}: gate op {}", slot.seq);
+        assert_eq!(
+            slot.inspection_open, expected.gate_open,
+            "{label}: gate op {}",
+            slot.seq
+        );
         total_scrap += slot.confirmed_scrap;
         in_process += avail - (slot.confirmed_good + slot.confirmed_scrap);
         awaiting += slot.confirmed_good - slot.released_to_next;
@@ -765,8 +778,10 @@ fn shop_floor_agrees_with_lean() {
     };
 
     let mut total_steps = 0usize;
-    for line in model::run("ShopFloor").lines() {
-        let scenario: LeanShopScenario = serde_json::from_str(line).unwrap();
+    let mut payload: serde_json::Value = serde_json::from_str(&model::run("ShopFloor")).unwrap();
+    let scenarios: Vec<LeanShopScenario> =
+        serde_json::from_value(payload["scenarios"].take()).unwrap();
+    for scenario in scenarios {
         let mut engine = setup_chain_engine(&scenario.specs);
         let store = InMemoryEventStore::new();
         let admin = Actor::system_admin("lead");
@@ -790,7 +805,7 @@ fn shop_floor_agrees_with_lean() {
                 confirmed_good: 0,
                 confirmed_scrap: 0,
                 released_to_next: 0,
-                gate_open: true,
+                inspection_open: true,
             })
             .collect();
 
@@ -837,14 +852,14 @@ fn shop_floor_agrees_with_lean() {
                         *auto_release,
                     );
                     if let Ok(next) = pure_res {
-                        pure_slots[*idx] = next;
+                        pure_slots[*idx] = next.slot();
                     }
                     (engine_res.is_ok(), pure_res.is_ok())
                 }
                 LeanShopAction::SetHold { idx, open_flag } => {
                     let seq = scenario.specs[*idx].0;
                     gate_overrides.insert(seq, *open_flag);
-                    pure_slots[*idx].gate_open = *open_flag;
+                    pure_slots[*idx].inspection_open = *open_flag;
                     (true, true)
                 }
                 LeanShopAction::Transfer { idx, qty } => {
@@ -868,14 +883,14 @@ fn shop_floor_agrees_with_lean() {
                     let avail = input_available(pure_supply, &pure_slots, *idx).unwrap();
                     let pure_res = apply_transfer(pure_slots[*idx], avail, qty * OP_FLOW_SCALE);
                     if let Ok(next) = pure_res {
-                        pure_slots[*idx] = next;
+                        pure_slots[*idx] = next.slot();
                     }
                     (engine_res.is_ok(), pure_res.is_ok())
                 }
                 LeanShopAction::Remake { qty } => {
                     let pure_res = apply_remake(pure_supply, qty * OP_FLOW_SCALE);
                     if let Ok(next) = pure_res {
-                        pure_supply = next;
+                        pure_supply = next.lot_supply();
                     }
                     (pure_res.is_ok(), pure_res.is_ok())
                 }
@@ -909,8 +924,8 @@ fn shop_floor_agrees_with_lean() {
                         apply_remake(pure_supply, qty * OP_FLOW_SCALE).map(|sup| (slot, sup))
                     });
                     if let Ok((next_slot, next_sup)) = pure_res {
-                        pure_slots[*idx] = next_slot;
-                        pure_supply = next_sup;
+                        pure_slots[*idx] = next_slot.slot();
+                        pure_supply = next_sup.lot_supply();
                     }
                     (engine_res.is_ok(), pure_res.is_ok())
                 }

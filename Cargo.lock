@@ -465,6 +465,7 @@ dependencies = [
  "bomcad-compliance",
  "bomcad-docs-pdf",
  "bomcad-erp-core",
+ "bomcad-erp-kernel",
  "bomcad-finance",
  "bomcad-issues",
  "bomcad-ledger",
@@ -476,6 +477,7 @@ dependencies = [
  "chrono",
  "csv",
  "flate2",
+ "proptest",
  "regex",
  "rusqlite",
  "rust_decimal",
@@ -702,6 +704,7 @@ dependencies = [
 name = "bomcad-erp-core"
 version = "2.4.44"
 dependencies = [
+ "bomcad-erp-kernel",
  "bomcad-platform-db",
  "chrono",
  "num-bigint",
@@ -716,6 +719,10 @@ dependencies = [
  "thiserror",
  "uuid",
 ]
+
+[[package]]
+name = "bomcad-erp-kernel"
+version = "2.4.44"
 
 [[package]]
 name = "bomcad-escalations"
@@ -812,6 +819,7 @@ name = "bomcad-finance"
 version = "2.4.44"
 dependencies = [
  "bomcad-erp-core",
+ "bomcad-erp-kernel",
  "bomcad-platform-db",
  "chrono",
  "proptest",
@@ -904,6 +912,7 @@ name = "bomcad-ledger"
 version = "2.4.44"
 dependencies = [
  "bomcad-erp-core",
+ "bomcad-erp-kernel",
  "bomcad-master",
  "bomcad-platform-db",
  "chrono",
@@ -1005,6 +1014,7 @@ name = "bomcad-mrp"
 version = "2.4.44"
 dependencies = [
  "bomcad-erp-core",
+ "bomcad-erp-kernel",
  "bomcad-master",
  "bomcad-ops",
  "chrono",
@@ -1020,6 +1030,7 @@ name = "bomcad-ops"
 version = "2.4.44"
 dependencies = [
  "bomcad-erp-core",
+ "bomcad-erp-kernel",
  "bomcad-ledger",
  "bomcad-master",
  "bomcad-platform-db",

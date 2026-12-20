@@ -14,6 +14,7 @@ serde_json.workspace = true
 rust_decimal.workspace = true
 chrono.workspace = true
 rayon.workspace = true
+bomcad-erp-kernel.workspace = true
 bomcad-erp-core.workspace = true
 bomcad-master.workspace = true
 bomcad-ops.workspace = true

@@ -495,6 +495,7 @@ impl TenantDb {
         tx: &rusqlite::Transaction<'_>,
         events: &[EventEnvelope],
     ) -> ErpResult<Vec<EventEnvelope>> {
+        bomcad_erp_core::validate_journal_events(events)?;
         let mut appended = Vec::with_capacity(events.len());
         for ev in events {
             let Some(seq) = insert_event_row(tx, ev)? else {

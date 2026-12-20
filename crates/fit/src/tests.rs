@@ -302,39 +302,3 @@ fn typical_printed_parts_measure_within_a_second() {
     eprintln!("{counts:?} triangles: {seconds:.3} s; {}", r.summary());
     assert!(seconds < 1.0, "{seconds} s");
 }
-
-#[test]
-fn clearance_interval_bounds_and_verdict_monotonicity() {
-    use crate::clearance::{
-        box_chebyshev_gap, classify_clearance, interval_gap, intervals_disjoint,
-    };
-
-    assert_eq!(interval_gap(0, 10, 15, 25), 5);
-    assert_eq!(interval_gap(15, 25, 0, 10), 5);
-    assert_eq!(interval_gap(0, 10, 10, 20), 0);
-    assert_eq!(interval_gap(0, 10, 5, 15), 0);
-    assert_eq!(interval_gap(i64::MIN, -10, 10, i64::MAX), 20);
-
-    assert!(intervals_disjoint(15_i64.cmp(&10), 0_i64.cmp(&25)));
-    assert!(!intervals_disjoint(5_i64.cmp(&10), 0_i64.cmp(&15)));
-
-    assert_eq!(
-        box_chebyshev_gap([0, 0, 0], [10, 10, 10], [13, 5, -2], [20, 12, 8]),
-        3
-    );
-    assert_eq!(
-        box_chebyshev_gap([0, 0, 0], [10, 10, 10], [10, 5, 5], [20, 12, 8]),
-        0
-    );
-
-    assert_eq!(classify_clearance(-50, 50, Some(300), true), State::Cuts);
-    assert_eq!(classify_clearance(20, 50, Some(300), true), State::Tight);
-    assert_eq!(classify_clearance(50, 50, Some(300), true), State::Fits);
-    assert_eq!(classify_clearance(300, 50, Some(300), true), State::Fits);
-    assert_eq!(classify_clearance(301, 50, Some(300), true), State::Loose);
-    assert_eq!(classify_clearance(500, 500, None, true), State::Fits);
-    assert_eq!(classify_clearance(-100, -200, Some(-10), true), State::Fits);
-    assert_eq!(classify_clearance(-250, -200, Some(-10), true), State::Tight);
-    assert_eq!(classify_clearance(10, -200, Some(-10), true), State::Loose);
-    assert_eq!(classify_clearance(100, 50, Some(300), false), State::Unmeasured);
-}

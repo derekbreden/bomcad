@@ -2761,6 +2761,8 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
                 run_minutes_per_unit: print_min,
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: Some("hardware/ledger/machine-time.md#1-printing".into()),
+                min_send_ahead: None,
+                auto_release_on_confirm: true,
             },
             RoutingOperation {
                 seq: 20,
@@ -2770,6 +2772,8 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
                 run_minutes_per_unit: cure_min,
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: Some("hardware/ledger/machine-time.md#2-curing-and-baking".into()),
+                min_send_ahead: None,
+                auto_release_on_confirm: true,
             },
             RoutingOperation {
                 seq: 30,
@@ -2779,6 +2783,8 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
                 run_minutes_per_unit: soak_min,
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: Some("hardware/ledger/machine-time.md#3-soaking-and-holding".into()),
+                min_send_ahead: None,
+                auto_release_on_confirm: true,
             },
             RoutingOperation {
                 seq: 40,
@@ -2788,6 +2794,8 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
                 run_minutes_per_unit: labor_sum,
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: Some("hardware/ledger/labor.md#totals".into()),
+                min_send_ahead: None,
+                auto_release_on_confirm: true,
             },
             RoutingOperation {
                 seq: 50,
@@ -2797,6 +2805,8 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
                 run_minutes_per_unit: run_min,
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: Some("hardware/ledger/machine-time.md#4-running".into()),
+                min_send_ahead: None,
+                auto_release_on_confirm: true,
             },
         ],
     };
@@ -3575,6 +3585,8 @@ fn batch25_synthetic_finite_capacity_and_pdf_pipeline() {
                 run_minutes_per_unit: Decimal::from(12_000),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: true,
             },
             RoutingOperation {
                 seq: 20,
@@ -3584,6 +3596,8 @@ fn batch25_synthetic_finite_capacity_and_pdf_pipeline() {
                 run_minutes_per_unit: Decimal::from(720),
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: true,
             },
         ],
     };

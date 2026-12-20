@@ -143,12 +143,26 @@ pub struct CombinedBalanceSheet {
 }
 
 fn common_amount(left: Decimal, right: Decimal) -> Decimal {
-    crate::elimination::reciprocal(
-        (left, left.cmp(&Decimal::ZERO)),
-        (right, right.cmp(&Decimal::ZERO)),
-        left.cmp(&right),
-    )
-    .unwrap_or_default()
+    let l = left.normalize();
+    let r = right.normalize();
+    let scale = l.scale().max(r.scale());
+    let to_i128 = |d: Decimal| -> Option<i128> {
+        let factor = 10i128.checked_pow(scale - d.scale())?;
+        d.mantissa().checked_mul(factor)
+    };
+    if let (Some(li), Some(ri)) = (to_i128(l), to_i128(r)) {
+        let offset = bomcad_erp_kernel::consolidation::reciprocal_offset(li, ri).amount();
+        if let Ok(dec) = Decimal::try_from_i128_with_scale(offset, scale) {
+            return dec.normalize();
+        }
+    }
+    if l > Decimal::ZERO && r > Decimal::ZERO {
+        l.min(r)
+    } else if l < Decimal::ZERO && r < Decimal::ZERO {
+        l.max(r)
+    } else {
+        Decimal::ZERO
+    }
 }
 
 pub(crate) fn trading_partner(line: &bomcad_erp_core::JournalLine) -> Option<&str> {

@@ -4746,14 +4746,14 @@ fn rt1_p7_p1_02_unchecked_decimal_overflow_returns_validation_error_never_panics
                 "MAIN",
                 "PART-DEP-OVF",
                 Qty::each(100_000_000_000_000i64),
-                Decimal::from(100_000_000i64),
+                Decimal::from(1_000_000_000i64),
                 d(2026, 1, 10),
                 "GR-BIG",
             ),
         )
         .unwrap();
 
-        // Partial depletion of 5e13: remaining_value (1e22) * take (5e13) = 5e35 > Decimal::MAX!
+        // Partial depletion of 5e13: remaining_value (1e25 cents) * take (5e13) = 5e38 > u128::MAX.
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             LedgerService::post_movement(
                 &store,
