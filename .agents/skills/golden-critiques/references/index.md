@@ -8,7 +8,7 @@ Run `golden-critiques gallery --open` for the side-by-side visual gallery.
 
 | Specimen | Project | Platform | Failure classes | Related Design Idioms |
 | --- | --- | --- | --- | --- |
-| `fch-ipad-pitch-bidding` — Family Card House — iPad Pitch bidding table | `familycardhouse` | iPadOS (landscape) | 5 | [Shared focus](https://derekbreden.com/idioms/#shared-focus), [Exit friction](https://derekbreden.com/idioms/#exit-friction), [Visible absence](https://derekbreden.com/idioms/#visible-absence), [Diegetic interface](https://derekbreden.com/idioms/#diegetic-interface), [Window chrome](https://derekbreden.com/idioms/#window-chrome), [Visual metaphor](https://derekbreden.com/idioms/#visual-metaphor), [Placeholder](https://derekbreden.com/idioms/#placeholder) |
+| `fch-ipad-pitch-bidding` — Family Card House — iPad Pitch bidding table | `familycardhouse` | iPadOS (landscape) | 5 | [Shared focus](https://derekbreden.com/idioms/#shared-focus), [Exit friction](https://derekbreden.com/idioms/#exit-friction), [Visible absence](https://derekbreden.com/idioms/#visible-absence), [Diegetic interface](https://derekbreden.com/idioms/#diegetic-interface), [Window chrome](https://derekbreden.com/idioms/#window-chrome), [Visual metaphor](https://derekbreden.com/idioms/#visual-metaphor), [Placeholder](https://derekbreden.com/idioms/#placeholder), [Status indicator](https://derekbreden.com/idioms/#status-indicator), [Signifier](https://derekbreden.com/idioms/#signifier) |
 
 ## `fch-ipad-pitch-bidding` — Family Card House — iPad Pitch bidding table
 
@@ -25,6 +25,7 @@ Run `golden-critiques gallery --open` for the side-by-side visual gallery.
 
 **Design truths:**
 - **Keep participant video small and crisp while the shared cards hold center focus.** When nobody's face is the stage and the cards hold everyone's attention, hanging out stays socially comfortable in a way face-first video calls are not.
+- **Dedicate ONE unmistakable, unoverloaded indicator to whose bid or turn it is — and land that exact same indicator on your own seat when the turn reaches you.** Digital card tables lose physical nonverbal cues (eye gaze, leaning back, head turns); one singular turn beacon traveling across every chair including yours replaces them cleanly so you never wonder whether the table is waiting on you or a peer.
 
 Inspect full verbatim quotes: `golden-critiques show fch-ipad-pitch-bidding`  
 Calibrate a blind critic: `golden-critiques calibrate fch-ipad-pitch-bidding --runner claude`
