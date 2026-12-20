@@ -34,14 +34,14 @@
     "alternative": "I might want an Excel template to track daily OEE across multiple shifts over a month.",
     "promise": "Calculate Availability, Performance and Quality cleanly without conflating planned stops with breakdowns, and show which loss cost the most good parts.",
     "scan": [
-      "Current checkpoint opens Production planning ('What will hold up the next build?') rather than a standalone OEE calculator.",
-      "Page walks through Midwest Hydraulic Controls MRP supply and demand screenshots.",
-      "No interactive shift OEE inputs exist on the current page — this marks the exact checkpoint gap before the standalone OEE instrument is built."
+      "Standalone OEE & shift loss calculator opens directly at docs/oee-calculator/index.html with no sign-up.",
+      "Public workflow container mounts interactive shift length, planned stops, downtime, ideal cycle time, output and scrap controls.",
+      "Footer links directly to Bomcad Shop, Download Bomcad and Privacy."
     ],
     "change": "Move 30 minutes from planned lunch into unplanned machine breakdown on an 8-hour shift. Planned production time must rise while Availability falls, leaving ideal cycle time intact.",
     "leave": "Save the shift summary and carry the downtime and scrap breakdown into a Bomcad work center or shop traveler without re-typing the numbers.",
     "swap": "Try the 'bill of materials calculator' ad here. Supply planning mentions shortages, not shift OEE math.",
-    "next": "Build a dedicated standalone OEE instrument with explicit planned-vs-unplanned stops and capture live desktop Google results for 'oee calculator' before running blind visits."
+    "next": "Run blind desktop visits against the standalone OEE calculator and capture competing desktop Google results for 'oee calculator'."
   },
   {
     "id": "electrician-estimate",
@@ -112,6 +112,23 @@
     "change": "Import a millimeter STEP bracket, adjust mesh tessellation quality from draft to fine, and check triangle count and bounding dimensions before saving the STL.",
     "leave": "Load the exported STL into a slicer (such as Bambu Studio or PrusaSlicer) and verify the outer dimensions match the original STEP part within tolerance.",
     "swap": "Try the 'step viewer online' ad here. A viewer answers inspection questions, while 'step to stl' visitors leave immediately if there is no STL export button.",
-    "next": "Add client-side STL export with visible unit and chord-tolerance confirmation to step-viewer, then capture desktop Google SERPs for 'step to stl' and run blind desktop visits."
+    "next": "Run blind desktop visits exercising client-side STL export and verifying unit and dimension confirmation."
+  },
+  {
+    "id": "batch-traveler",
+    "words": "manufacturing job card template",
+    "group": "Route a shop job",
+    "need": "Lay out multi-operation shop steps, compare sequential vs. overlapped transfer-batch lead time, and print a clean QR shop traveler PDF for the bench without setting up an ERP first.",
+    "alternative": "I only want a blank printable Word or Excel job card to fill in by hand on the floor.",
+    "promise": "Enter operations, setup and run minutes, and transfer-batch size right in the browser, see exact hours saved and quoted job cost, and download an editable QR traveler PDF.",
+    "scan": [
+      "Standalone tool opens directly at docs/batch-traveler/index.html above the interactive multi-op routing builder.",
+      "Public workflow container shows sequential vs. overlapped lead time, bottleneck operation, quoted cost, and QR PDF download.",
+      "Footer links directly to Bomcad Shop, Download Bomcad and Privacy."
+    ],
+    "change": "Change the send-ahead transfer batch on a 40-piece 3-op job from 40 (sequential) to 10 pieces and verify the exact lead-time hours saved update alongside the bottleneck readout.",
+    "leave": "Download the printable QR shop traveler PDF, reopen it in the tool to revise an operation, or carry the routing into Bomcad Shop.",
+    "swap": "Try the 'oee calculator' ad here. OEE diagnoses shift downtime and scrap rather than building a multi-op job traveler.",
+    "next": "Run blind desktop visits on 'manufacturing job card template' and verify reopening the saved traveler PDF and Shop studio handoff."
   }
 ]

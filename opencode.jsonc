@@ -1,0 +1,17 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "bomcad": {
+        "type": "local",
+        "command": ["bomcad", "mcp"],
+        "environment": {
+          "PATH": "{env:HOME}/.local/bin:{env:PATH}"
+        }
+      }
+    }
+  },
+  "instructions": [
+    "~/Developer/harness/memory/projects/bomcad/MEMORY.md"
+  ]
+}

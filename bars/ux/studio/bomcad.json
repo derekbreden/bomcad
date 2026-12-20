@@ -4,12 +4,15 @@
   "brand": "Bomcad",
   "host": "bomcad.com",
   "first": "step-viewer",
-  "checkpoint": "3d7d9f4d469185f18f1529ea3ebd3c2acd98dc96",
+  "checkpoint": "4dbc01750e66ccc1ef56640de215705cfcfbdbd4",
   "paths": [
     "docs/step-viewer",
     "docs/quoting-software",
     "docs/assembly-costing",
     "docs/production-planning",
+    "docs/oee-calculator",
+    "docs/batch-traveler",
+    "docs/shop",
     "docs/cad",
     "docs/bom",
     "docs/sales",
@@ -26,6 +29,10 @@
     "docs/tabs.js",
     "docs/images/ranch-water-monitor.webp",
     "docs/images/ranch-water-monitor-square.webp",
+    "docs/images/app/cad-adapter-time-dark.webp",
+    "docs/images/app/cad-adapter-time-light.webp",
+    "docs/images/app/cad-adapter-time-mobile-dark.webp",
+    "docs/images/app/cad-adapter-time-mobile-light.webp",
     "docs/images/app/assembly-dark.webp",
     "docs/images/app/assembly-light.webp",
     "docs/images/app/assembly-mobile-dark.webp",
@@ -149,11 +156,11 @@
       "ad": [
         "OEE Calculator for Real Shop Shifts",
         "Separate availability, performance and quality losses from planned stops. Check what drives shift output before changing the schedule.",
-        "production-planning"
+        "oee-calculator"
       ],
       "challenge": "Planned lunch and changeover stops differ from machine breakdowns. Does the shift figure separate planned stops from availability loss and show which loss cost the most good parts?",
-      "page": "docs/production-planning/index.html",
-      "evidence": "docs/bom/index.html"
+      "page": "docs/oee-calculator/index.html",
+      "evidence": "docs/shop/index.html"
     },
     {
       "id": "electrician-estimate",
@@ -196,6 +203,20 @@
       "challenge": "A maker converts a metric bracket for 3D printing. Can they verify mesh chord tolerance and unit scale before loading the STL into a slicer?",
       "page": "docs/step-viewer/index.html",
       "evidence": "docs/cad/index.html"
+    },
+    {
+      "id": "batch-traveler",
+      "words": "manufacturing job card template",
+      "kind": "search",
+      "device": "desktop",
+      "ad": [
+        "Job Routing & QR Shop Traveler",
+        "Lay out shop operations, compare sequential vs. overlapped transfer-batch lead time, and download a printable QR job traveler PDF. No sign-up.",
+        "batch-traveler"
+      ],
+      "challenge": "A shop owner splits a 40-piece batch across sawing, CNC mill, and deburr with a 10-piece transfer batch. Can they see exact hours saved by overlap and download a printable QR job traveler PDF?",
+      "page": "docs/batch-traveler/index.html",
+      "evidence": "docs/shop/index.html"
     }
   ]
 }

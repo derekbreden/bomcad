@@ -595,7 +595,8 @@
   },
   {
     "key": "batch-traveler",
-    "query": "job traveler template transfer batch routing calculator",
+    "query": "manufacturing job card template",
+    "device": "desktop",
     "expectation": "On desktop, lay out 3 shop operations, slide the send-ahead transfer batch to see overlapped lead time savings, and download a printable QR shop traveler PDF.",
     "hosting": {
       "start": "shop",

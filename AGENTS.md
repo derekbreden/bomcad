@@ -41,6 +41,14 @@ before you change code, tests or documents here.
   engine crate. Its routes go in [the server written fresh](bars/written-fresh/server.md), never
   in the half that server replaces.
 
+## Verified kernel
+
+Invariant financial, inventory, and shop-floor laws live in the zero-dependency
+`crates/erp-kernel` and are verified by `python3 scripts/verify_kernel.py` (Verus
+`--no-cheating`, Lean, production caller check, and store-level boundaries). Outer crates
+stay plain Rust routing through its proof-carrying types; do not add `#[cfg(verus_only)]`
+outside `crates/erp-kernel`.
+
 ## UX
 
 Read [the UX bar](bars/ux/README.md) before changing anything a person sees, reads,
@@ -57,8 +65,11 @@ Bomcad through daily use is chosen for that person and placed by hand.
   fresh readers get through it unaided. Everything after a shortcut is conditional.
 - Close a finding where the product allowed it, never with words on the screen.
 - A new area's screens are made of the words, headers, drawers and tables a person already knows.
+- Run blind first-visit trials with `node bars/ux/visit.mjs` (`--runner auto|antigravity|codex|claude`),
+  which isolates each reader from repo rules, plugins and prior reports.
 
 ## Releases
 
-Releases are routine. Tag a new version whenever a change is worth putting in a person's hands.
-Nothing here has outside users, so a release needs no sign-off and keeps no upgrade path.
+Releases are routine and need no sign-off or upgrade path. Routine commits ship directly on
+`main` and GitHub Pages; cut a version tag when testing signed installers or updates, or when
+handing someone a fresh downloadable desktop build.

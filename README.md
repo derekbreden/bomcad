@@ -14,6 +14,7 @@ These tools open in your browser without an account. For your stock, books, crew
 | --- | --- |
 | **[BOM](https://bomcad.com/bom/)** | Count inventory, plan purchases and builds, cost an assembly or study the impact of a change. |
 | **[CAD](https://bomcad.com/cad/)** | Open a model, measure a clearance, inspect drawings and review a CNC program. |
+| **[Shop](https://bomcad.com/shop/)** | Run today’s bench across concurrent operations, release transfer batches, log downtime reasons and track live OEE and job margin. |
 | **[Books](https://bomcad.com/books/)** | Record checks and bills, reconcile statements and prepare reports. Bring in QuickBooks or PcMars records. |
 | **[Tickets](https://bomcad.com/tickets/)** | Dispatch crews, track a software release, review a capital request or follow a support ticket through delivery. |
 | **[Sales](https://bomcad.com/sales/)** | Price a quote, accept an order, check availability, split a delivery and follow it through shipment. |

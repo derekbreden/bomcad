@@ -1,6 +1,6 @@
 {
   "title": "One file or shift number, then a running shop",
-  "scope": "Nineteen phrases checked on 17 Dec 2026 across Google Ads Keyword Planner (US, English) and the browser-tools keyword archive. Five high-demand front doors replace earlier 0–10/mo scenario phrases while keeping desktop-first CAD and manufacturing demand distinct from phone-first field estimates.",
+  "scope": "Twenty phrases checked on 17 Dec 2026 across Google Ads Keyword Planner (US, English) and the browser-tools keyword archive. Six high-demand front doors replace earlier 0–10/mo scenario phrases while keeping desktop-first CAD and shop-floor manufacturing demand distinct from phone-first field estimates.",
   "shared": "Each person arrives with one real job in hand — a supplier STEP file, a parts sheet, a shift count, or a customer quote — and needs an answer they can verify, save and bring back when the facts change, without creating an account first. If they adopt Bomcad later, the same part numbers, files and customer totals carry into their workspace.",
   "split": "Separate CAD inspection and mesh conversion (desktop-heavy file work) from BOM batch costing (spreadsheet or quick interactive counts), shift OEE diagnostics (time and scrap breakdown), and electrical estimates (phone-first customer PDF). Do not force one landing screen to answer different first decisions.",
   "rival": "FreeCAD, Autodesk Viewer, Meshy, Excel spreadsheets, Jobber estimate templates, and carbon estimate pads already cover pieces of these jobs. Beat them on zero-upload privacy, clear reversible edits, and clean customer or supplier handoffs.",
@@ -8,6 +8,7 @@
     "Inspect and convert CAD": "Desktop-first engineers and makers opening a supplier STEP solid to verify clearances or export a print-ready STL locally.",
     "Price and check a build": "Buyers and planners checking batch cost and net shortages after reserved stock from a parts list or quick inputs.",
     "Measure shift efficiency": "Supervisors and small-shop owners separating availability, performance and quality losses on real production runs.",
+    "Route a shop job": "Machine-shop leads laying out multi-op routings, checking transfer-batch overlap savings, and printing QR job travelers.",
     "Quote a trade job": "Electricians on site preparing a clean itemized customer PDF and revising it cleanly when scope changes."
   },
   "outside": {
