@@ -251,6 +251,10 @@ pub struct StatementImportResult {
     /// True if parsed transaction signs were inverted during normalization.
     #[serde(default)]
     pub signs_inverted: bool,
+    /// Non-blocking review warnings emitted during statement import (for example, a re-downloaded
+    /// reference whose description changed while date and amount stayed identical).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Suggested match between an unmatched bank/card statement line and an existing GL entry.
@@ -807,21 +811,77 @@ pub fn import_statement_with_options(
         }
     });
 
+    let saved_csv_invert = if is_liab_acct && req.format == StatementFormat::Csv {
+        load_saved_csv_invert_signs(ws, &acct.code)?
+    } else {
+        None
+    };
+
     // Determine whether parsed transaction signs must be inverted into `sign_conv`:
-    // - Explicit `req.invert_signs` always wins.
+    // - Explicit `req.invert_signs` wins and is remembered per liability account for CSV imports.
     // - Standard OFX/QFX/QBO Credit Card / Operating LOC / Loan files report charges/draws as
-    //   NEGATIVE (`-74.20`) and payments/credits as POSITIVE (`+333.25`). When storing under
-    //   `StatementSignConvention::CreditCard` (+charge increases liability, -payment decreases it),
-    //   invert so `-74.20` becomes `+74.20` (posting Dr Expense +74.20 / Cr Credit Card +74.20).
-    // - Same for Chase Ink CC CSV (`Type=Sale` with negative amount) and Capital One 2-column
-    //   `Debit`/`Credit` CC CSV (`Credit - Debit` yields negative for purchases).
+    //   negative (`-74.20`) and payments/credits as positive (`+333.25`).
+    // - Recognized Chase Ink / 2-column Debit-Credit card CSVs invert automatically.
+    // - Generic single-amount CSVs on liability accounts fail closed until charge direction is
+    //   confirmed once (`invert_signs: Some(true|false)`), preventing silent sign reversal.
     let should_invert = match req.invert_signs {
         Some(explicit) => explicit,
         None => {
             if sign_conv == StatementSignConvention::CreditCard {
                 match req.format {
                     StatementFormat::Ofx => detected_credit_card_ofx || is_liab_acct,
-                    StatementFormat::Csv => is_liab_acct && csv_auto_invert_for_card,
+                    StatementFormat::Csv => {
+                        let bal_inferred = match (req.opening_balance, req.closing_balance) {
+                            (Some(open), Some(close)) => {
+                                let raw_net: Decimal = parsed_lines
+                                    .iter()
+                                    .filter(|l| !l.pending && !l.removed)
+                                    .map(|l| l.amount)
+                                    .sum();
+                                let expected_delta = close - open;
+                                if !raw_net.is_zero() && raw_net == expected_delta {
+                                    Some(false)
+                                } else if !raw_net.is_zero() && -raw_net == expected_delta {
+                                    Some(true)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if csv_auto_invert_for_card {
+                            true
+                        } else if let Some(inferred) = bal_inferred {
+                            inferred
+                        } else if let Some(saved) = saved_csv_invert {
+                            saved
+                        } else if is_liab_acct
+                            && req.raw_content.is_some()
+                            && parsed_lines.iter().any(|l| !l.amount.is_zero())
+                        {
+                            let preview: Vec<String> = parsed_lines
+                                .iter()
+                                .take(3)
+                                .map(|l| {
+                                    format!(
+                                        "{} '{}' raw={}",
+                                        l.date,
+                                        l.description.trim(),
+                                        fmt_money_2(l.amount)
+                                    )
+                                })
+                                .collect();
+                            return Err(ErpError::Validation(format!(
+                                "Ambiguous credit-card CSV sign convention for account '{}' ({}): generic single-amount CSVs vary by card issuer. Preview: [{}]. Confirm charge direction with --invert-signs true (invert_signs=true) when purchases are negative and payments are positive, or --invert-signs false (invert_signs=false) when purchases are positive and payments are negative. Once confirmed, this mapping is remembered for account '{}'.",
+                                acct.code.as_str(),
+                                acct.name,
+                                preview.join("; "),
+                                acct.code.as_str()
+                            )));
+                        } else {
+                            false
+                        }
+                    }
                     _ => false,
                 }
             } else {
@@ -829,6 +889,10 @@ pub fn import_statement_with_options(
             }
         }
     };
+    let should_persist_sign_pref = is_liab_acct
+        && req.format == StatementFormat::Csv
+        && req.invert_signs.is_some()
+        && saved_csv_invert != Some(should_invert);
 
     if should_invert {
         for line in &mut parsed_lines {
@@ -890,6 +954,24 @@ pub fn import_statement_with_options(
         }
 
         let mut batch = Vec::new();
+        let mut warnings = Vec::new();
+
+        if should_persist_sign_pref {
+            batch.push(EventEnvelope::new(
+                ws.company().clone(),
+                None,
+                &actor.id,
+                BOOKS_WRITER_ID,
+                "books_statement_sign_pref",
+                acct_code.as_str(),
+                "books.statement_sign_preference_recorded",
+                serde_json::json!({
+                    "account_code": acct_code.as_str(),
+                    "invert_signs": should_invert,
+                    "sign_convention": sign_conv,
+                }),
+            ));
+        }
 
     // Persist explicit statement header metadata when BOTH opening and closing balances are provided.
     if let (Some(open), Some(close)) = (req.opening_balance, req.closing_balance) {
@@ -986,8 +1068,7 @@ pub fn import_statement_with_options(
     // so two genuine identical charges in one statement both import cleanly, while re-importing
     // the exact same file (or overlapping file with those same 2 charges) skips both cleanly.
     let mut per_file_occ: BTreeMap<(NaiveDate, String, String), usize> = BTreeMap::new();
-    let mut batch_ext_occ: BTreeMap<(String, NaiveDate, String, String), usize> = BTreeMap::new();
-    let mut batch_dedup_keys: BTreeSet<String> = BTreeSet::new();
+    let mut batch_ext_occ: BTreeMap<(String, NaiveDate, String), usize> = BTreeMap::new();
     let mut imported_count = 0usize;
     let mut duplicate_skipped_count = 0usize;
     let mut updated_pending_count = 0usize;
@@ -1066,16 +1147,31 @@ pub fn import_statement_with_options(
             continue;
         }
 
-        // Compute deterministic dedup key:
-        // - If external_id is present, key on (account, external_id); if an already-posted line
-        //   shares that external_id with a different date or amount (e.g. a recurring bank reference
-        //   such as `UTIL-01`), disambiguate by (account, external_id, date, amount) so a distinct
-        //   later payment is never silently discarded as a duplicate.
-        // - Otherwise, key on (account, date, description, amount, per-file occurrence #k)
-        //   so two identical charges on the same day in one statement both import cleanly while
-        //   re-importing the same file skips both cleanly.
+        // Compute deterministic, file-order-independent dedup key:
+        // - With external_id: track per-file occurrence index on (external_id, date, amount).
+        //   Occurrence #1 uses `ext|<acct>|<ext>` unless that key already holds a different date or
+        //   amount (recurring reference), in which case it uses `ext_dated|<acct>|<ext>|<date>|<amt>|1`.
+        //   Occurrence #k (k >= 2) always uses `ext_dated|<acct>|<ext>|<date>|<amt>|<k>`, so
+        //   importing [row1] then [row1, row2] yields the exact same rows as importing [row1, row2].
+        //   A re-download with identical (external_id, date, amount) and revised description skips
+        //   duplicate insertion and records a review warning instead of inflating statement activity.
+        // - Without external_id: key on (account, date, description, amount, per-file occurrence #k).
         let mut dedup_key = if let Some(ref ext) = ext_opt {
-            format!("ext|{}|{}", acct.code.as_str(), ext)
+            let ext_occ_key = (ext.clone(), raw_line.date, fmt_money_2(amt));
+            let occ = batch_ext_occ.entry(ext_occ_key).or_insert(0);
+            *occ += 1;
+            if *occ == 1 {
+                format!("ext|{}|{}", acct.code.as_str(), ext)
+            } else {
+                format!(
+                    "ext_dated|{}|{}|{}|{}|{}",
+                    acct.code.as_str(),
+                    ext,
+                    raw_line.date,
+                    fmt_money_2(amt),
+                    *occ
+                )
+            }
         } else {
             let occ_key = (raw_line.date, norm_desc.to_ascii_lowercase(), fmt_money_2(amt));
             let occ = per_file_occ.entry(occ_key).or_insert(0);
@@ -1117,52 +1213,49 @@ pub fn import_statement_with_options(
             }
             if !prev.pending
                 && !raw_line.pending
-                && (prev.amount != amt
-                    || prev.date != raw_line.date
-                    || !prev.description.eq_ignore_ascii_case(&norm_desc)
-                    || batch_dedup_keys.contains(&dedup_key))
+                && (prev.amount != amt || prev.date != raw_line.date)
                 && let Some(ref ext) = ext_opt
             {
-                let ext_occ_key = (
-                    ext.clone(),
+                dedup_key = format!(
+                    "ext_dated|{}|{}|{}|{}|1",
+                    acct.code.as_str(),
+                    ext,
                     raw_line.date,
-                    norm_desc.to_ascii_lowercase(),
                     fmt_money_2(amt),
                 );
-                let occ = batch_ext_occ.entry(ext_occ_key).or_insert(0);
-                *occ += 1;
-                dedup_key = if *occ == 1 {
-                    format!(
-                        "ext_dated|{}|{}|{}|{}|{}",
-                        acct.code.as_str(),
-                        ext,
-                        raw_line.date,
-                        norm_desc.to_ascii_lowercase(),
-                        fmt_money_2(amt)
-                    )
-                } else {
-                    format!(
-                        "ext_dated|{}|{}|{}|{}|{}|{}",
-                        acct.code.as_str(),
-                        ext,
-                        raw_line.date,
-                        norm_desc.to_ascii_lowercase(),
-                        fmt_money_2(amt),
-                        *occ
-                    )
-                };
                 if let Some(prev_dated) = existing_by_dedup.get(&dedup_key) {
+                    if !prev_dated.description.eq_ignore_ascii_case(&norm_desc) {
+                        warnings.push(format!(
+                            "Skipped duplicate reference '{}' on {} ({}): description changed from '{}' to '{}'",
+                            ext,
+                            raw_line.date,
+                            fmt_money_2(amt),
+                            prev_dated.description,
+                            norm_desc
+                        ));
+                    }
                     duplicate_skipped_count += 1;
                     line_ids.push(prev_dated.line_id.clone());
                     continue;
                 }
             } else {
+                if let Some(ref ext) = ext_opt
+                    && !prev.description.eq_ignore_ascii_case(&norm_desc)
+                {
+                    warnings.push(format!(
+                        "Skipped duplicate reference '{}' on {} ({}): description changed from '{}' to '{}'",
+                        ext,
+                        raw_line.date,
+                        fmt_money_2(amt),
+                        prev.description,
+                        norm_desc
+                    ));
+                }
                 duplicate_skipped_count += 1;
                 line_ids.push(prev.line_id.clone());
                 continue;
             }
         }
-        batch_dedup_keys.insert(dedup_key.clone());
 
         let line_id = format!(
             "STL-{}-{}",
@@ -1222,10 +1315,28 @@ pub fn import_statement_with_options(
                 period_end: effective_period_end,
                 detected_credit_card_ofx,
                 signs_inverted: should_invert,
+                warnings,
             },
             batch,
         ))
     })
+}
+
+fn load_saved_csv_invert_signs(
+    ws: &BooksWorkspace,
+    account: &AccountCode,
+) -> ErpResult<Option<bool>> {
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_statement_sign_pref".to_string()),
+        aggregate_id: Some(account.as_str().to_string()),
+        event_type: Some("books.statement_sign_preference_recorded".to_string()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq);
+    Ok(events
+        .last()
+        .and_then(|ev| ev.payload.get("invert_signs").and_then(|v| v.as_bool())))
 }
 
 /// Lists all statement lines for an account with live match status and suggested GL match candidates.

@@ -662,6 +662,8 @@ components:
       type: object
     CapabilityMap:
       properties:
+        can_adjust_stock:
+          type: boolean
         can_approve_eco:
           type: boolean
         can_approve_po:
@@ -729,6 +731,7 @@ components:
         - can_manage_finance_master
         - can_manage_quality
         - can_post_stock
+        - can_adjust_stock
         - can_release_production
         - can_approve_po
         - can_approve_eco

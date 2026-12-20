@@ -702,11 +702,10 @@ pub fn preview_depreciation(
         event_type: Some("books.depreciation_posted".to_string()),
         ..Default::default()
     })?;
-    if let Some(ev) = prior.into_iter().next() {
-        let mut prev: DepreciationRunResult = serde_json::from_value(ev.payload)?;
-        prev.idempotent_replay = true;
-        return Ok(prev);
-    }
+    let prior_result: Option<DepreciationRunResult> = match prior.into_iter().next() {
+        Some(ev) => Some(serde_json::from_value(ev.payload)?),
+        None => None,
+    };
 
     let filter_ids: BTreeSet<String> = req
         .asset_ids
@@ -775,10 +774,15 @@ pub fn preview_depreciation(
         .collect();
     let same_year_sec179_used: Decimal = all_posted_runs
         .iter()
-        .filter(|(yr, _, _)| *yr == req.tax_year)
+        .filter(|(yr, _, run)| *yr == req.tax_year && run.run_id != run_id)
         .flat_map(|(_, _, run)| run.lines.iter())
         .map(|line| line.section_179_amount)
         .sum();
+    let other_runs_same_year_assets: BTreeSet<String> = all_posted_runs
+        .iter()
+        .filter(|(yr, _, run)| *yr == req.tax_year && run.run_id != run_id)
+        .flat_map(|(_, _, run)| run.lines.iter().map(|l| l.asset_id.clone()))
+        .collect();
     remaining_dollar_cap = (remaining_dollar_cap - same_year_sec179_used).max(Decimal::ZERO);
     if let Some(ref mut inc_cap) = remaining_income_cap {
         *inc_cap = (*inc_cap - same_year_sec179_used).max(Decimal::ZERO);
@@ -811,7 +815,7 @@ pub fn preview_depreciation(
         if !filter_ids.is_empty() && !filter_ids.contains(&asset.asset_id) {
             continue;
         }
-        if asset.depreciated_tax_years.contains(&req.tax_year) {
+        if other_runs_same_year_assets.contains(&asset.asset_id) {
             continue;
         }
         let disp_date = asset.disposal.as_ref().map(|d| d.disposal_date);
@@ -949,7 +953,7 @@ pub fn preview_depreciation(
         });
     }
 
-    Ok(DepreciationRunResult {
+    let computed = DepreciationRunResult {
         run_id: run_id.to_string(),
         tax_year: req.tax_year,
         posting_date: req.posting_date,
@@ -960,7 +964,31 @@ pub fn preview_depreciation(
         section_179_carryforward: norm_ccy(total_sec179_carryforward, ccy),
         mid_quarter_triggered: mid_quarter_triggered_this_year,
         lines,
-    })
+    };
+
+    if let Some(mut prev) = prior_result {
+        let matches_prior = prev.tax_year == computed.tax_year
+            && prev.posting_date == computed.posting_date
+            && prev.total_depreciation == computed.total_depreciation
+            && prev.total_bonus_depreciation == computed.total_bonus_depreciation
+            && prev.section_179_carryforward == computed.section_179_carryforward
+            && prev.mid_quarter_triggered == computed.mid_quarter_triggered
+            && prev.lines == computed.lines;
+        if matches_prior {
+            prev.idempotent_replay = true;
+            return Ok(prev);
+        }
+        return Err(ErpError::Validation(format!(
+            "Depreciation run '{}' was already posted for {} (total {}) with different assets, dates, or Section 179 limits than the current calculation (total {}). Use a distinct supplemental run_id or reverse journal '{}' first.",
+            run_id,
+            prev.tax_year,
+            prev.total_depreciation,
+            computed.total_depreciation,
+            prev.journal_entry_id.as_deref().unwrap_or(run_id)
+        )));
+    }
+
+    Ok(computed)
 }
 
 pub(crate) fn post_reviewed_depreciation(

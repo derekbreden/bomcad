@@ -199,7 +199,7 @@ pub(super) struct GlEnrichment {
     pub(super) payee_by_je: BTreeMap<String, String>,
     pub(super) check_no_by_je: BTreeMap<String, String>,
     pub(super) doc_num_by_je: BTreeMap<String, String>,
-    pub(super) settled_doc_by_je: BTreeMap<String, String>,
+    pub(super) settled_doc_by_je: BTreeMap<String, Vec<String>>,
 }
 
 pub(super) fn build_gl_enrichment(
@@ -256,10 +256,13 @@ pub(super) fn build_gl_enrichment(
                                 .get(br)
                                 .cloned()
                                 .unwrap_or_else(|| br.to_string());
-                            enrich
+                            let list = enrich
                                 .settled_doc_by_je
                                 .entry(je_id.to_string())
-                                .or_insert(settled);
+                                .or_default();
+                            if !list.contains(&settled) {
+                                list.push(settled);
+                            }
                             if let Some(pid) = ev.payload.get("payment_id").and_then(|v| v.as_str()) {
                                 enrich
                                     .doc_num_by_je
@@ -307,10 +310,13 @@ pub(super) fn build_gl_enrichment(
                                 .or_insert_with(|| cname.clone());
                         }
                         if ev.event_type == "ar.receipt_posted" {
-                            enrich
+                            let list = enrich
                                 .settled_doc_by_je
                                 .entry(je_id.to_string())
-                                .or_insert_with(|| ir.to_string());
+                                .or_default();
+                            if !list.iter().any(|s| s == ir) {
+                                list.push(ir.to_string());
+                            }
                             if let Some(rid) = ev.payload.get("receipt_id").and_then(|v| v.as_str()) {
                                 enrich
                                     .doc_num_by_je

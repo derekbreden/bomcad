@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
-    AccountCode, CostCenter, Currency, EventFilter, EventId, EventStore, LotId, PartId, Permission,
+    AccountCode, CostCenter, Currency, EventFilter, EventId, EventStore, LotId, PartId,
     PlantId, Qty, SerialNo, StorageLocation, Unit, WbsId, accounts,
 };
 use bomcad_master::{
@@ -608,9 +608,13 @@ pub fn post_movement(
         Some(p) => PlantId::new(p),
         None => default_plant_for_company(db, &company)?,
     };
-    enforce_write(caller, &company, Some(&plant), Permission::PostStock)?;
-
     let mvt_type = parse_movement_type(&req.movement_type)?;
+    enforce_write(
+        caller,
+        &company,
+        Some(&plant),
+        LedgerService::required_movement_permission(mvt_type),
+    )?;
     if (req.expected_on_hand.is_some() || req.expected_reserved.is_some())
         && (!matches!(mvt_type, MovementType::CycleCountAdjustment | MovementType::OpeningStock)
             || req.expected_on_hand.is_none())

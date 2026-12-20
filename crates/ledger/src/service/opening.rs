@@ -297,7 +297,7 @@ pub fn post_opening_stock(
 ) -> LedgerServiceResult<OpeningStockResult> {
     let company = CompanyCode::new(request.company.trim());
     let plant = PlantId::new(request.plant.trim());
-    enforce_write(caller, &company, Some(&plant), Permission::PostStock)?;
+    enforce_write(caller, &company, Some(&plant), Permission::AdjustStock)?;
     enforce_write_any(
         caller,
         &company,

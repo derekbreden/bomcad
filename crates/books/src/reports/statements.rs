@@ -651,8 +651,8 @@ pub(super) fn evaluate_cash_basis_ledger(
     // settled inside `[pnl_from, as_of]` trace back to their originating revenue and expense lines.
     let mut ar_inv_meta: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
     let mut ar_inv_je_ids: BTreeSet<String> = BTreeSet::new();
-    let mut ar_receipt_by_je: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
-    let mut ar_refund_by_je: BTreeMap<String, (String, Decimal)> = BTreeMap::new();
+    let mut ar_receipt_by_je: BTreeMap<String, Vec<(String, Decimal)>> = BTreeMap::new();
+    let mut ar_refund_by_je: BTreeMap<String, Vec<(String, Decimal)>> = BTreeMap::new();
 
     for ev in ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
@@ -683,7 +683,10 @@ pub(super) fn evaluate_cash_basis_ledger(
                         .and_then(|v| v.as_str())
                         .and_then(|s| s.parse::<Decimal>().ok()),
                 ) {
-                    ar_receipt_by_je.insert(je_id.to_string(), (inv_id.to_string(), amt));
+                    ar_receipt_by_je
+                        .entry(je_id.to_string())
+                        .or_default()
+                        .push((inv_id.to_string(), amt));
                 }
             }
             "ar.credit_note_refunded" => {
@@ -696,7 +699,10 @@ pub(super) fn evaluate_cash_basis_ledger(
                         .and_then(|v| v.as_str())
                         .and_then(|s| s.parse::<Decimal>().ok()),
                 ) {
-                    ar_refund_by_je.insert(je_id.to_string(), (cn_id.to_string(), amt));
+                    ar_refund_by_je
+                        .entry(je_id.to_string())
+                        .or_default()
+                        .push((cn_id.to_string(), amt));
                 }
             }
             _ => {}
@@ -883,16 +889,18 @@ pub(super) fn evaluate_cash_basis_ledger(
         })
     };
 
-    let trace_originating = |out: &mut Vec<RecognizedPnlLine>,
-                             settlement: &JournalEntry,
-                             orig_je: &JournalEntry,
-                             settled_amt: Decimal,
-                             orig_grand: Decimal,
-                             sign: Decimal| {
+    let mut cum_settled_by_orig: BTreeMap<String, Decimal> = BTreeMap::new();
+    let mut cum_alloc_by_orig: BTreeMap<String, Vec<Decimal>> = BTreeMap::new();
+    let mut trace_originating = |out: &mut Vec<RecognizedPnlLine>,
+                                 settlement: &JournalEntry,
+                                 orig_je: &JournalEntry,
+                                 settled_amt: Decimal,
+                                 orig_grand: Decimal,
+                                 sign: Decimal| {
         if orig_grand <= Decimal::ZERO || settled_amt <= Decimal::ZERO {
             return;
         }
-        let exact_full = settled_amt == orig_grand;
+        let mut eligible: Vec<(&bomcad_erp_core::JournalLine, AccountType, Decimal)> = Vec::new();
         for l in &orig_je.lines {
             let acct_type = engine.coa().classify(&l.account);
             let base = match acct_type {
@@ -900,23 +908,31 @@ pub(super) fn evaluate_cash_basis_ledger(
                 AccountType::Expense => l.functional_debit - l.functional_credit,
                 _ => continue,
             };
-            if base.is_zero() {
-                continue;
+            if !base.is_zero() {
+                eligible.push((l, acct_type, base));
             }
-            let scaled = if exact_full {
-                base
-            } else {
-                round_ccy(base * settled_amt / orig_grand, ccy)
-            };
-            if !scaled.is_zero() {
+        }
+        if eligible.is_empty() {
+            return;
+        }
+        let bases: Vec<Decimal> = eligible.iter().map(|(_, _, b)| *b).collect();
+        let prev_settled = cum_settled_by_orig.get(&orig_je.id).copied().unwrap_or(Decimal::ZERO);
+        let new_settled = prev_settled + sign * settled_amt;
+        let prev_alloc = cum_alloc_by_orig
+            .get(&orig_je.id)
+            .cloned()
+            .unwrap_or_else(|| vec![Decimal::ZERO; bases.len()]);
+        let new_alloc = allocate_cumulative_lines(&bases, new_settled, orig_grand, ccy);
+        cum_settled_by_orig.insert(orig_je.id.clone(), new_settled);
+        cum_alloc_by_orig.insert(orig_je.id.clone(), new_alloc.clone());
+        let exact_full = settled_amt == orig_grand;
+        for (idx, (l, acct_type, base)) in eligible.into_iter().enumerate() {
+            let delta = new_alloc[idx] - prev_alloc.get(idx).copied().unwrap_or(Decimal::ZERO);
+            if !delta.is_zero() {
                 let is_rev = acct_type == AccountType::Revenue;
                 let (raw_qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
                 let scaled_qty = raw_qty.map(|q| {
-                    let directed = if is_rev && base < Decimal::ZERO {
-                        -q.abs()
-                    } else {
-                        q
-                    };
+                    let directed = if is_rev && base < Decimal::ZERO { -q.abs() } else { q };
                     if exact_full {
                         sign * directed
                     } else {
@@ -927,7 +943,7 @@ pub(super) fn evaluate_cash_basis_ledger(
                     entry_id: settlement.id.clone(),
                     source_id: Some(orig_je.id.clone()),
                     account: l.account.clone(),
-                    signed_amount: sign * scaled,
+                    signed_amount: delta,
                     dimensions: l.dimensions.clone(),
                     cost_center: l.cost_center.clone(),
                     wbs: l.wbs.clone(),
@@ -1017,7 +1033,15 @@ pub(super) fn evaluate_cash_basis_ledger(
             }
             continue;
         }
-        if !compute_bs && entry.posting_date < pnl_from {
+        let is_subledger_settlement = ar_receipt_by_je.contains_key(&entry.id)
+            || ar_refund_by_je.contains_key(&entry.id)
+            || ap_payment_by_je.contains_key(&entry.id)
+            || entry.reverses_entry_id.as_ref().is_some_and(|orig_id| {
+                ar_receipt_by_je.contains_key(orig_id)
+                    || ar_refund_by_je.contains_key(orig_id)
+                    || ap_payment_by_je.contains_key(orig_id)
+            });
+        if !compute_bs && entry.posting_date < pnl_from && !is_subledger_settlement {
             continue;
         }
         let in_window = entry.posting_date >= pnl_from;
@@ -1052,53 +1076,59 @@ pub(super) fn evaluate_cash_basis_ledger(
 
         let mut entry_cash_lines: Vec<RecognizedPnlLine> = Vec::new();
 
-        // 1. AR collection (or reversal) traces originating invoice revenue and deduction lines.
-        if let Some((inv_id, settled_amt, sign)) = ar_receipt_by_je
+        // 1. AR collection (or reversal) traces every originating invoice covered by this receipt.
+        if let Some((receipts, sign)) = ar_receipt_by_je
             .get(&entry.id)
-            .map(|(id, amt)| (id, *amt, Decimal::ONE))
+            .map(|list| (list, Decimal::ONE))
             .or_else(|| {
                 entry.reverses_entry_id.as_ref().and_then(|orig_id| {
                     ar_receipt_by_je
                         .get(orig_id)
-                        .map(|(id, amt)| (id, *amt, -Decimal::ONE))
+                        .map(|list| (list, -Decimal::ONE))
                 })
             })
         {
-            if let Some((orig_je_id, orig_grand)) = ar_inv_meta.get(inv_id)
-                && let Some(&orig_je) = entries_by_id.get(orig_je_id)
-            {
-                let mut inv_lines = Vec::new();
-                trace_originating(&mut inv_lines, entry, orig_je, settled_amt, *orig_grand, sign);
-                if compute_bs {
-                    let traced_inv_ni = pnl_lines_net_income(&inv_lines);
-                    if !traced_inv_ni.is_zero() {
-                        let ar_acct =
-                            find_cash_basis_ar_account(entry, Some(orig_je), engine.coa(), catalog);
-                        *assets.entry(ar_acct).or_insert(Decimal::ZERO) += traced_inv_ni;
-                    }
-                }
-                entry_cash_lines.extend(inv_lines);
-                if let Some(basis_entries) = deferred_grain_basis_by_inv.get(inv_id) {
-                    for &basis_je in basis_entries {
-                        let mut basis_lines = Vec::new();
-                        trace_originating(
-                            &mut basis_lines,
-                            entry,
-                            basis_je,
-                            settled_amt,
-                            *orig_grand,
-                            sign,
-                        );
-                        if compute_bs {
-                            let traced_basis_ni = pnl_lines_net_income(&basis_lines);
-                            if !traced_basis_ni.is_zero() {
-                                let basis_acct =
-                                    find_non_pnl_asset_account(basis_je, engine.coa());
-                                *assets.entry(basis_acct).or_insert(Decimal::ZERO) +=
-                                    traced_basis_ni;
-                            }
+            for (inv_id, settled_amt) in receipts {
+                if let Some((orig_je_id, orig_grand)) = ar_inv_meta.get(inv_id)
+                    && let Some(&orig_je) = entries_by_id.get(orig_je_id)
+                {
+                    let mut inv_lines = Vec::new();
+                    trace_originating(&mut inv_lines, entry, orig_je, *settled_amt, *orig_grand, sign);
+                    if compute_bs {
+                        let traced_inv_ni = pnl_lines_net_income(&inv_lines);
+                        if !traced_inv_ni.is_zero() {
+                            let ar_acct = find_cash_basis_ar_account(
+                                entry,
+                                Some(orig_je),
+                                engine.coa(),
+                                catalog,
+                            );
+                            *assets.entry(ar_acct).or_insert(Decimal::ZERO) += traced_inv_ni;
                         }
-                        entry_cash_lines.extend(basis_lines);
+                    }
+                    entry_cash_lines.extend(inv_lines);
+                    if let Some(basis_entries) = deferred_grain_basis_by_inv.get(inv_id) {
+                        for &basis_je in basis_entries {
+                            let mut basis_lines = Vec::new();
+                            trace_originating(
+                                &mut basis_lines,
+                                entry,
+                                basis_je,
+                                *settled_amt,
+                                *orig_grand,
+                                sign,
+                            );
+                            if compute_bs {
+                                let traced_basis_ni = pnl_lines_net_income(&basis_lines);
+                                if !traced_basis_ni.is_zero() {
+                                    let basis_acct =
+                                        find_non_pnl_asset_account(basis_je, engine.coa());
+                                    *assets.entry(basis_acct).or_insert(Decimal::ZERO) +=
+                                        traced_basis_ni;
+                                }
+                            }
+                            entry_cash_lines.extend(basis_lines);
+                        }
                     }
                 }
             }
@@ -1129,32 +1159,38 @@ pub(super) fn evaluate_cash_basis_ledger(
                 }
             }
             push_direct_pnl_lines(&mut entry_cash_lines, entry);
-        } else if let Some((cn_id, refunded_amt, sign)) = ar_refund_by_je
+        } else if let Some((refunds, sign)) = ar_refund_by_je
             .get(&entry.id)
-            .map(|(id, amt)| (id, *amt, Decimal::ONE))
+            .map(|list| (list, Decimal::ONE))
             .or_else(|| {
                 entry.reverses_entry_id.as_ref().and_then(|orig_id| {
                     ar_refund_by_je
                         .get(orig_id)
-                        .map(|(id, amt)| (id, *amt, -Decimal::ONE))
+                        .map(|list| (list, -Decimal::ONE))
                 })
             })
         {
             // 2. AR credit-note cash refund (or reversal) traces credit-note revenue lines.
-            if let Some((cn_je_id, cn_grand)) = ar_inv_meta.get(cn_id)
-                && let Some(&cn_je) = entries_by_id.get(cn_je_id)
-            {
-                let mut cn_lines = Vec::new();
-                trace_originating(&mut cn_lines, entry, cn_je, refunded_amt, *cn_grand, sign);
-                if compute_bs {
-                    let traced_cn_ni = pnl_lines_net_income(&cn_lines);
-                    if !traced_cn_ni.is_zero() {
-                        let ar_acct =
-                            find_cash_basis_ar_account(entry, Some(cn_je), engine.coa(), catalog);
-                        *assets.entry(ar_acct).or_insert(Decimal::ZERO) += traced_cn_ni;
+            for (cn_id, refunded_amt) in refunds {
+                if let Some((cn_je_id, cn_grand)) = ar_inv_meta.get(cn_id)
+                    && let Some(&cn_je) = entries_by_id.get(cn_je_id)
+                {
+                    let mut cn_lines = Vec::new();
+                    trace_originating(&mut cn_lines, entry, cn_je, *refunded_amt, *cn_grand, sign);
+                    if compute_bs {
+                        let traced_cn_ni = pnl_lines_net_income(&cn_lines);
+                        if !traced_cn_ni.is_zero() {
+                            let ar_acct = find_cash_basis_ar_account(
+                                entry,
+                                Some(cn_je),
+                                engine.coa(),
+                                catalog,
+                            );
+                            *assets.entry(ar_acct).or_insert(Decimal::ZERO) += traced_cn_ni;
+                        }
                     }
+                    entry_cash_lines.extend(cn_lines);
                 }
-                entry_cash_lines.extend(cn_lines);
             }
             push_direct_pnl_lines(&mut entry_cash_lines, entry);
         } else if let Some((paid_bills, sign)) = ap_payment_by_je
@@ -1905,5 +1941,44 @@ pub fn dimension_profit_and_loss(
         columns,
         total,
     })
+}
+
+fn allocate_cumulative_lines(
+    bases: &[Decimal],
+    cum_settled: Decimal,
+    orig_grand: Decimal,
+    ccy: Currency,
+) -> Vec<Decimal> {
+    if bases.is_empty() || cum_settled.is_zero() || orig_grand <= Decimal::ZERO {
+        return vec![Decimal::ZERO; bases.len()];
+    }
+    if cum_settled == orig_grand {
+        return bases.to_vec();
+    }
+    let total_base: Decimal = bases.iter().copied().sum();
+    let target_total = round_ccy(total_base * cum_settled / orig_grand, ccy);
+    let mut rounded = Vec::with_capacity(bases.len());
+    let mut errs = Vec::with_capacity(bases.len());
+    for &b in bases {
+        let exact = b * cum_settled / orig_grand;
+        let r = round_ccy(exact, ccy);
+        rounded.push(r);
+        errs.push(exact - r);
+    }
+    let step = Decimal::new(1, ccy.minor_units());
+    let mut rem = target_total - rounded.iter().copied().sum::<Decimal>();
+    while !rem.is_zero() {
+        let delta = if rem > Decimal::ZERO { step } else { -step };
+        let best = if rem > Decimal::ZERO {
+            errs.iter().enumerate().max_by(|(ai, a), (bi, b)| a.cmp(b).then_with(|| bi.cmp(ai))).map(|(i, _)| i)
+        } else {
+            errs.iter().enumerate().min_by(|(ai, a), (bi, b)| a.cmp(b).then_with(|| ai.cmp(bi))).map(|(i, _)| i)
+        };
+        let Some(idx) = best else { break };
+        rounded[idx] += delta;
+        errs[idx] -= delta;
+        rem -= delta;
+    }
+    rounded
 }
 

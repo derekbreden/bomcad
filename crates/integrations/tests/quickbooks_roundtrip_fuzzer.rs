@@ -154,7 +154,7 @@ fn quickbooks_sample_iif_roundtrip_verifies_cash_pnl_tax_hints_conflict_guard_an
     // 2. Live verifier passes 7/7 checks AND reports matching $29,370.50 trial balance.
     let v1 = verify_tenant_db(&db, Some(&company)).expect("verify");
     assert!(v1.passed, "verify failed: {v1:?}");
-    assert_eq!(v1.checks.len(), 7);
+    assert_eq!(v1.checks.len(), 8);
     let tb_check = v1.checks.iter().find(|c| c.id == "trial_balance").unwrap();
     assert!(
         tb_check.summary.contains("29,370.50"),

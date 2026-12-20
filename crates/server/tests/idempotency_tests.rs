@@ -464,3 +464,83 @@ async fn failed_response_save_never_double_posts_and_replays_original_journal_ac
         base_count + 1
     );
 }
+
+#[tokio::test]
+async fn books_op_crash_recovery_returns_200_domain_deposit_record_without_double_posting() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (booted, router, auth) = setup_shop(dir.path()).await;
+    let db_path = dir.path().join(".bomcad/tenants/shop/workspace.sqlite");
+    let db = bomcad_platform_db::TenantDb::open(&db_path).expect("shop db");
+
+    db.with_writer_tx(|tx| {
+        tx.execute_batch(
+            "CREATE TRIGGER fail_idem_complete BEFORE UPDATE ON http_idempotency
+             WHEN NEW.status = 'completed'
+             BEGIN SELECT RAISE(ABORT, 'simulated books op response-save failure'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install trigger");
+
+    let dep_payload = json!({
+        "deposit_id": "D22",
+        "date": "2026-01-15",
+        "customer_id": "CUST-CEDAR",
+        "customer_name": "Cedar Pump Buyer",
+        "amount": "1500.00",
+        "deposit_account": "1100",
+        "description": "Custom pump deposit"
+    });
+    let (st1, _, body1) = send_json(
+        &router,
+        req_with_idem(
+            Method::POST,
+            "/api/tenants/shop/books/op/books.deposits.record",
+            Some(&auth),
+            Some("cedar-dep-key-1"),
+            Some(dep_payload.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::INTERNAL_SERVER_ERROR, "{body1}");
+    let after_first = tenant_event_count(&router, &auth).await;
+
+    db.with_writer_tx(|tx| {
+        tx.execute_batch("DROP TRIGGER fail_idem_complete;")?;
+        Ok(())
+    })
+    .expect("drop trigger");
+    drop(db);
+    drop(router);
+    drop(booted);
+
+    let rebooted = boot_local_workspace(&ServerConfig::local(dir.path(), 3481)).expect("reboot");
+    let reboot_auth = format!("Bearer {}", rebooted.loopback_token);
+    let reboot_router = build_router(rebooted.app.clone());
+
+    let (st2, hdrs2, body2) = send_json(
+        &reboot_router,
+        req_with_idem(
+            Method::POST,
+            "/api/tenants/shop/books/op/books.deposits.record",
+            Some(&reboot_auth),
+            Some("cedar-dep-key-1"),
+            Some(dep_payload),
+        ),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "{body2}");
+    assert_eq!(
+        hdrs2
+            .get(&HEADER_IDEMPOTENCY_REPLAYED)
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(body2["data"]["deposit_id"].as_str(), Some("D22"));
+    assert_eq!(body2["data"]["remaining_amount"].as_str(), Some("1500.00"));
+    assert_eq!(body2["data"]["status"].as_str(), Some("open"));
+    assert_eq!(
+        tenant_event_count(&reboot_router, &reboot_auth).await,
+        after_first
+    );
+}

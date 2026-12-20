@@ -1689,7 +1689,10 @@ pub fn list_vendor_bills(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Ven
             open_amount: open_amt,
             currency: ccy.or(Some(ws.currency())),
             fx_rate_to_functional: fx_rate.or(Some(Decimal::ONE)),
-            functional_amount: m.functional_amount.or(Some(m.amount)),
+            functional_amount: m
+                .functional_amount
+                .or_else(|| fx_rate.map(|r| round_ccy(m.amount * r, ws.currency())))
+                .or(Some(m.amount)),
             status,
             days_past_due: days_past,
             aging_bucket: bucket,

@@ -508,7 +508,7 @@ impl ApiSchema for CapabilityMap {
                 "is_admin", "is_agent", "can_read_all", "can_write_draft",
                 "can_edit_engineering_master", "can_edit_planning_params",
                 "can_manage_procurement", "can_manage_finance_master", "can_manage_quality",
-                "can_post_stock", "can_release_production", "can_approve_po", "can_approve_eco",
+                "can_post_stock", "can_adjust_stock", "can_release_production", "can_approve_po", "can_approve_eco",
                 "can_review_eco", "can_write_sales", "can_configure_quote", "can_post_invoice",
                 "can_collect_payment", "can_post_journal", "can_close_period",
                 "can_export_financials",

@@ -2405,6 +2405,13 @@ pub fn list_customer_deposits(ws: &BooksWorkspace) -> ErpResult<Vec<CustomerDepo
     deposits_after_reversals(ws, NaiveDate::MAX)
 }
 
+pub fn list_customer_deposits_as_of(
+    ws: &BooksWorkspace,
+    as_of: NaiveDate,
+) -> ErpResult<Vec<CustomerDepositRecord>> {
+    deposits_after_reversals(ws, as_of)
+}
+
 /// A future reversal releases an advance only from its posting date onward.
 fn available_deposit(ws: &BooksWorkspace, dep: &CustomerDepositRecord, day: NaiveDate) -> ErpResult<Decimal> {
     if dep.date > day {
@@ -2450,6 +2457,7 @@ fn deposits_after_reversals(ws: &BooksWorkspace, through: NaiveDate) -> ErpResul
         match ev.event_type.as_str() {
             "books.customer_deposit_recorded" => {
                 if let Ok(m) = serde_json::from_value::<CustomerDepositMetaPayload>(ev.payload)
+                    && m.date <= through
                     && !reversed.contains(&m.journal_entry_id)
                 {
                     by_id.insert(
@@ -2476,6 +2484,7 @@ fn deposits_after_reversals(ws: &BooksWorkspace, through: NaiveDate) -> ErpResul
             }
             "books.customer_deposit_recognized" => {
                 if let Ok(rec) = serde_json::from_value::<CustomerDepositRecognitionRecord>(ev.payload)
+                    && rec.date <= through
                     && !reversed.contains(&rec.journal_entry_id)
                     && let Some(dep) = by_id.get_mut(&rec.deposit_id)
                 {

@@ -7,9 +7,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use bomcad_books::{
-    ActionSignOff, BooksWorkspace, ImportStatementRequest, StatementFormat,
+    ActionSignOff, BooksWorkspace, StatementFormat,
     build_accountant_zip_bytes_extended, export_quickbooks_iif,
-    import_cpa_adjusting_entries_csv, import_statement,
+    import_cpa_adjusting_entries_csv,
 };
 use bomcad_erp_core::CompanyCode;
 use bomcad_master::{CompanyRecord, ListQuery, MasterStore};
@@ -45,6 +45,12 @@ pub enum BooksCommand {
         /// Input format: `auto`, `csv`, `ofx`, or `json`.
         #[arg(long, default_value = "auto")]
         format: String,
+        /// Optional sign convention override: `bank` or `credit-card`.
+        #[arg(long)]
+        sign_convention: Option<String>,
+        /// Invert imported line signs (`true` when card purchases are negative, `false` when positive).
+        #[arg(long)]
+        invert_signs: Option<bool>,
         /// Actor ID recorded in the immutable audit log.
         #[arg(long, default_value = "cli-books")]
         actor: String,
@@ -129,12 +135,32 @@ pub fn run_books(
             company,
             account,
             format,
+            sign_convention,
+            invert_signs,
             actor,
         } => {
             let input_path = resolve_path(cwd, &path);
             let raw_content = std::fs::read_to_string(&input_path)
                 .with_context(|| format!("reading statement {}", input_path.display()))?;
             let fmt = parse_statement_format(&format, &input_path)?;
+            let parsed_sign_conv = match sign_convention
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => None,
+                Some("bank") | Some("bank_checking") | Some("checking") => {
+                    Some(bomcad_books::StatementSignConvention::BankChecking)
+                }
+                Some("credit-card") | Some("credit_card") | Some("card") => {
+                    Some(bomcad_books::StatementSignConvention::CreditCard)
+                }
+                Some(other) => {
+                    anyhow::bail!(
+                        "unsupported --sign-convention '{other}' (expected bank or credit-card)"
+                    );
+                }
+            };
             let source_label = input_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -153,13 +179,13 @@ pub fn run_books(
                 display_name: Some("CLI Books".to_string()),
                 role: Some("admin".to_string()),
             };
-            let result = import_statement(
+            let result = bomcad_books::import_statement_with_options(
                 &ws,
-                ImportStatementRequest {
+                bomcad_books::ImportStatementOptionsRequest {
                     account_code: account,
                     format: fmt,
                     source_label,
-                    sign_convention: None,
+                    sign_convention: parsed_sign_conv,
                     statement_id: None,
                     period_start: None,
                     period_end: None,
@@ -167,6 +193,8 @@ pub fn run_books(
                     closing_balance: None,
                     raw_content: Some(raw_content),
                     lines: Vec::new(),
+                    invert_signs,
+                    csv_column_map: None,
                     sign_off,
                 },
             )
@@ -188,10 +216,14 @@ pub fn run_books(
                     ws.company(),
                     result.account_code.as_str()
                 );
-                println!("  File:       {}", input_path.display());
-                println!("  Imported:   {} new line(s)", result.imported_count);
-                println!("  Duplicates: {} skipped", result.duplicate_skipped_count);
-                println!("  Import ID:  {}", result.import_id);
+                println!("  File:           {}", input_path.display());
+                println!("  Imported:       {} new line(s)", result.imported_count);
+                println!("  Duplicates:     {} skipped", result.duplicate_skipped_count);
+                println!("  Signs inverted: {}", result.signs_inverted);
+                println!("  Import ID:      {}", result.import_id);
+                for warn in &result.warnings {
+                    println!("  Warning:        {warn}");
+                }
             }
             Ok(0)
         }
@@ -572,6 +604,8 @@ mod tests {
                     company: None,
                     account: "1100".into(),
                     format: "auto".into(),
+                    sign_convention: None,
+                    invert_signs: None,
                     actor: "test".into(),
                 },
             },

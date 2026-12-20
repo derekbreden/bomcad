@@ -204,6 +204,12 @@ pub struct MigrationTieOutReport {
     pub source_trial_balance_credits: Option<Decimal>,
     pub balanced: bool,
     pub tied_out_to_source: bool,
+    /// True only when an independent source Trial Balance was supplied and every account matched.
+    #[serde(default)]
+    pub source_trial_balance_verified: bool,
+    /// Distinguishes verified source trial-balance tie-out from imports with no source TB supplied.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_tie_out_status: String,
     pub accounts_persisted: usize,
     pub customers_persisted: usize,
     pub vendors_persisted: usize,
@@ -358,6 +364,7 @@ struct StagedMigration {
     journals: Vec<JournalEntry>,
     tb_opening_journal: Option<JournalEntry>,
     seen_journal_ids: BTreeSet<String>,
+    synthetic_tx_counter: usize,
     bills: Vec<StagedBill>,
     bill_payments: Vec<StagedBillPayment>,
     invoices: Vec<StagedInvoice>,
@@ -1151,6 +1158,7 @@ fn resolve_format(
 struct PendingIifTx {
     line_no: usize,
     trns_id: String,
+    has_explicit_trns_id: bool,
     trns_type: String,
     date_str: String,
     doc_num: String,
@@ -1172,7 +1180,6 @@ struct IifTxRow {
 fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut StagedMigration) {
     let mut headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut active_tx: Option<PendingIifTx> = None;
-    let mut tx_counter = 0usize;
 
     for (idx, raw_line) in input.lines().enumerate() {
         let line_no = idx + 1;
@@ -1463,11 +1470,15 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                         unclosed.line_no, unclosed.trns_id
                     ));
                 }
-                tx_counter += 1;
                 let m = row_map("TRNS");
-                let trns_id = non_empty_ref(m.get("TRNSID"))
+                let explicit_id = non_empty_ref(m.get("TRNSID"));
+                let has_explicit_trns_id = explicit_id.is_some();
+                let trns_id = explicit_id
                     .map(|s| format!("QB-IIF-{s}"))
-                    .unwrap_or_else(|| format!("QB-IIF-TX-{tx_counter:05}"));
+                    .unwrap_or_else(|| {
+                        staged.synthetic_tx_counter += 1;
+                        format!("QB-IIF-TX-{:05}", staged.synthetic_tx_counter)
+                    });
                 let trns_type = m
                     .get("TRNSTYPE")
                     .cloned()
@@ -1495,6 +1506,7 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                 active_tx = Some(PendingIifTx {
                     line_no,
                     trns_id,
+                    has_explicit_trns_id,
                     trns_type,
                     date_str,
                     doc_num,
@@ -1669,7 +1681,6 @@ fn finalize_iif_tx(
         ));
     }
 
-    let je_id = staged.unique_journal_id(&tx.trns_id);
     let trns_type_upper = tx.trns_type.trim().to_ascii_uppercase();
     let header_name = tx
         .rows
@@ -1686,23 +1697,8 @@ fn finalize_iif_tx(
         tx.trns_type.clone()
     };
 
-                if diff.is_zero() {
-                    stage_iif_subledger_doc(
-                        &trns_type_upper,
-                        &je_id,
-                        &doc_num_clean,
-                        &header_name,
-                        &tx.memo,
-                        posting_date,
-                        tx_currency,
-                        fx_rate,
-                        &lines,
-                        staged,
-                    );
-                }
-
-    staged.journals.push(JournalEntry {
-        id: je_id,
+    let candidate_entry = JournalEntry {
+        id: tx.trns_id.clone(),
         company: options.company.clone(),
         posting_date,
         document_date: posting_date,
@@ -1712,7 +1708,60 @@ fn finalize_iif_tx(
         reverses_entry_id: None,
         lines,
         posted_by: options.actor_id.clone(),
-    });
+    };
+
+    if tx.has_explicit_trns_id
+        && let Some(prev) = staged.journals.iter().find(|j| j.id == tx.trns_id)
+    {
+        if journal_financial_fingerprint(prev) == journal_financial_fingerprint(&candidate_entry) {
+            staged.warnings.push(format!(
+                "IIF line {} ({}): duplicate source transaction already staged with identical lines; skipped duplicate",
+                tx.line_no, tx.trns_id
+            ));
+            return;
+        }
+        staged.errors.push(format!(
+            "IIF line {} ({}): duplicate source transaction ID conflicts with an earlier staged transaction in this import batch; refusing ambiguous commit",
+            tx.line_no, tx.trns_id
+        ));
+        return;
+    }
+
+    if !tx.has_explicit_trns_id && !doc_num_clean.is_empty() {
+        let cand_fp = journal_financial_fingerprint(&candidate_entry);
+        if staged
+            .journals
+            .iter()
+            .any(|j| journal_financial_fingerprint(j) == cand_fp)
+        {
+            staged.warnings.push(format!(
+                "IIF line {} ({} #{}): duplicate source transaction already staged with identical lines; skipped duplicate",
+                tx.line_no, tx.trns_type, doc_num_clean
+            ));
+            return;
+        }
+    }
+
+    let je_id = staged.unique_journal_id(&tx.trns_id);
+    let mut entry = candidate_entry;
+    entry.id = je_id.clone();
+
+    if diff.is_zero() {
+        stage_iif_subledger_doc(
+            &trns_type_upper,
+            &je_id,
+            &doc_num_clean,
+            &header_name,
+            &tx.memo,
+            posting_date,
+            tx_currency,
+            fx_rate,
+            &entry.lines,
+            staged,
+        );
+    }
+
+    staged.journals.push(entry);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6211,6 +6260,17 @@ fn finalize_and_maybe_commit(
     let balanced = variance.is_zero()
         && staged.journals.iter().all(|j| j.validate_balanced().is_ok())
         && staged.errors.is_empty();
+    let has_source_tb = !staged.source_account_nets.is_empty()
+        || staged.source_tb_debits.is_some()
+        || staged.source_tb_credits.is_some();
+    let source_trial_balance_verified = has_source_tb && tied_out_to_source && balanced;
+    let source_tie_out_status = if !has_source_tb {
+        "no_source_trial_balance_supplied".to_string()
+    } else if source_trial_balance_verified {
+        "verified_against_source_trial_balance".to_string()
+    } else {
+        "source_trial_balance_mismatch".to_string()
+    };
 
     let mut report = MigrationTieOutReport {
         source_format: staged.detected_format.clone(),
@@ -6230,6 +6290,8 @@ fn finalize_and_maybe_commit(
         source_trial_balance_credits: staged.source_tb_credits,
         balanced,
         tied_out_to_source,
+        source_trial_balance_verified,
+        source_tie_out_status,
         accounts_persisted: 0,
         customers_persisted: 0,
         vendors_persisted: 0,
@@ -6652,6 +6714,7 @@ fn build_books_subledger_envelopes(
                 "currency": bill.currency,
                 "fx_rate_to_functional": bill.booking_fx_rate.to_string(),
                 "amount": bill.amount.round_dp(2).to_string(),
+                "functional_amount": bill.functional_amount.round_dp(2).to_string(),
                 "journal_entry_id": bill.journal_entry_id,
                 "attachment_id": null,
                 "lines": bill.lines,

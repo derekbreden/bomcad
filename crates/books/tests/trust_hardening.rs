@@ -1,0 +1,551 @@
+use std::str::FromStr;
+use std::sync::Arc;
+
+use bomcad_books::{
+    AccountRole, ActionSignOff, BooksWorkspace, CloseMonthRequest, CreateAccountV2Request,
+    CreateFromLineRequest, ImportStatementOptionsRequest, OpeningBalanceLine,
+    OpeningBalanceRequest, PostDepreciationRunV2Request, RecordCustomerDepositRequest,
+    RegisterFixedAssetRequest, StatementFormat, build_accountant_zip_bytes, close_month,
+    create_account, create_and_match_from_statement, import_statement_with_options, list_accounts,
+    list_statement_lines, post_depreciation_run, record_customer_deposit, record_opening_balances,
+    register_fixed_asset, verify_workspace,
+};
+use bomcad_erp_core::{AccountType, Actor, CompanyCode, PlantId, Qty, Role, accounts};
+use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest, MovementType};
+use bomcad_master::{BusinessProfile, CompanyRecord, MasterStore};
+use bomcad_platform_db::TenantDb;
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use serde_json::{from_value, json};
+use tempfile::TempDir;
+
+fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(y, m, day).unwrap()
+}
+
+fn dec(s: &str) -> Decimal {
+    Decimal::from_str(s).unwrap()
+}
+
+fn owner() -> ActionSignOff {
+    ActionSignOff {
+        confirmed: true,
+        actor_id: Some("owner".into()),
+        display_name: Some("Owner".into()),
+        role: Some("admin".into()),
+    }
+}
+
+fn open_ws(tmp: &TempDir, profile: BusinessProfile) -> (Arc<TenantDb>, BooksWorkspace) {
+    let db = Arc::new(TenantDb::open(&tmp.path().join("workspace.sqlite")).unwrap());
+    db.with_writer_tx(|tx| {
+        MasterStore::init_schema(tx)?;
+        let co: CompanyRecord = from_value(json!({
+            "company_code": "US01",
+            "legal_name": "Hardening Co",
+            "business_profile": profile,
+            "base_currency": "USD"
+        }))?;
+        MasterStore::create(tx, &co)?;
+        Ok(())
+    })
+    .unwrap();
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        CompanyCode::from("US01"),
+        tmp.path().join("attachments"),
+        Some(profile),
+    )
+    .unwrap();
+    (db, ws)
+}
+
+#[test]
+fn cashier_can_sell_and_reserve_but_cannot_write_off_or_reverse_stock() {
+    let tmp = TempDir::new().unwrap();
+    let (db, _ws) = open_ws(&tmp, BusinessProfile::SmbGeneral);
+    let co = CompanyCode::from("US01");
+    let plant = PlantId::new("P1");
+    let admin = Actor::system_admin("owner");
+    let cashier = Actor {
+        id: "clerk-1".into(),
+        display_name: "Clerk One".into(),
+        roles: vec![Role::Cashier],
+        allowed_companies: vec![co.clone()],
+        allowed_plants: vec![],
+    };
+    let policy = LedgerPolicy::default();
+
+    let opening = LedgerService::post_movement(
+        db.as_ref(),
+        &admin,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            co.clone(),
+            plant.clone(),
+            "SHOP",
+            "TUBE-700",
+            Qty::each(10),
+            dec("4.00"),
+            d(2026, 1, 1),
+            "OPEN-1",
+        ),
+    )
+    .unwrap();
+
+    // Cashier can reserve stock for a phone hold and sell at the counter.
+    LedgerService::post_movement(
+        db.as_ref(),
+        &cashier,
+        &policy,
+        MovementRequest::reserve(
+            co.clone(),
+            plant.clone(),
+            "SHOP",
+            "TUBE-700",
+            Qty::each(1),
+            d(2026, 1, 2),
+            "HOLD-1",
+        ),
+    )
+    .unwrap();
+    LedgerService::post_movement(
+        db.as_ref(),
+        &cashier,
+        &policy,
+        MovementRequest::sales_delivery(
+            co.clone(),
+            plant.clone(),
+            "SHOP",
+            "TUBE-700",
+            Qty::each(1),
+            d(2026, 1, 2),
+            "SALE-1",
+        ),
+    )
+    .unwrap();
+
+    // Cashier cannot post shrinkage write-offs (702), scrap (551), internal use (201), opening (561), or reversals (102).
+    let mut opening_req = MovementRequest::cycle_count(
+        co.clone(),
+        plant.clone(),
+        "SHOP",
+        "TUBE-700",
+        Qty::each(1),
+        d(2026, 1, 3),
+        "DENY-OPEN",
+    );
+    opening_req.movement_type = MovementType::OpeningStock;
+    let mut internal_req = MovementRequest::scrap(
+        co.clone(),
+        plant.clone(),
+        "SHOP",
+        "TUBE-700",
+        Qty::each(1),
+        d(2026, 1, 3),
+        "DENY-201",
+    );
+    internal_req.movement_type = MovementType::InternalUse;
+
+    for req in [
+        MovementRequest::cycle_count(
+            co.clone(),
+            plant.clone(),
+            "SHOP",
+            "TUBE-700",
+            Qty::each(-1),
+            d(2026, 1, 3),
+            "DENY-702",
+        ),
+        MovementRequest::scrap(
+            co.clone(),
+            plant.clone(),
+            "SHOP",
+            "TUBE-700",
+            Qty::each(1),
+            d(2026, 1, 3),
+            "DENY-551",
+        ),
+        internal_req,
+        opening_req,
+    ] {
+        let mvt = req.movement_type;
+        let err = LedgerService::post_movement(db.as_ref(), &cashier, &policy, req).unwrap_err();
+        assert!(
+            err.to_string().contains("adjust_stock"),
+            "expected adjust_stock denial for {mvt:?}, got {err}"
+        );
+    }
+
+    let rev_err = LedgerService::reverse_movement(
+        db.as_ref(),
+        &cashier,
+        opening.stock_event_id,
+        "cashier reversal attempt",
+        d(2026, 1, 3),
+    )
+    .unwrap_err();
+    assert!(
+        rev_err.to_string().contains("adjust_stock"),
+        "expected adjust_stock denial on reversal, got {rev_err}"
+    );
+
+    // Owner/admin can still post a cycle-count shrinkage adjustment cleanly.
+    LedgerService::post_movement(
+        db.as_ref(),
+        &admin,
+        &policy,
+        MovementRequest::cycle_count(
+            co,
+            plant,
+            "SHOP",
+            "TUBE-700",
+            Qty::each(-1),
+            d(2026, 1, 3),
+            "OWNER-COUNT",
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn generic_credit_card_csv_requires_sign_confirmation_and_remembers_mapping() {
+    let tmp = TempDir::new().unwrap();
+    let (_db, ws) = open_ws(&tmp, BusinessProfile::SmbGeneral);
+    let csv1 = "Date,Description,Amount\n2026-01-10,BIKE PARTS SUPPLY,-49.99\n2026-01-20,AUTOPAY THANK YOU,30.00\n";
+
+    // Unrecognized generic CSV on liability account 2050 fails closed until charge direction is confirmed.
+    let err = import_statement_with_options(
+        &ws,
+        ImportStatementOptionsRequest {
+            account_code: "2050".into(),
+            format: StatementFormat::Csv,
+            source_label: "card-jan.csv".into(),
+            sign_convention: None,
+            statement_id: None,
+            period_start: None,
+            period_end: None,
+            opening_balance: None,
+            closing_balance: None,
+            raw_content: Some(csv1.into()),
+            lines: vec![],
+            invert_signs: None,
+            csv_column_map: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("Ambiguous credit-card CSV sign convention"), "{err}");
+
+    // Confirming invert_signs=true normalizes purchases to +49.99 and payments to -30.00 and persists the mapping.
+    let imp1 = import_statement_with_options(
+        &ws,
+        ImportStatementOptionsRequest {
+            account_code: "2050".into(),
+            format: StatementFormat::Csv,
+            source_label: "card-jan.csv".into(),
+            sign_convention: None,
+            statement_id: None,
+            period_start: None,
+            period_end: None,
+            opening_balance: None,
+            closing_balance: None,
+            raw_content: Some(csv1.into()),
+            lines: vec![],
+            invert_signs: Some(true),
+            csv_column_map: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert!(imp1.signs_inverted);
+    let lines = list_statement_lines(&ws, "2050").unwrap();
+    let purchase = lines.iter().find(|l| l.description.contains("BIKE PARTS")).unwrap();
+    assert_eq!(purchase.amount, dec("49.99"));
+    create_and_match_from_statement(
+        &ws,
+        CreateFromLineRequest {
+            line_id: purchase.line_id.clone(),
+            category_account: accounts::COGS.into(),
+            memo: "Parts".into(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    let accts = list_accounts(&ws, d(2026, 1, 31)).unwrap();
+    assert_eq!(accts.iter().find(|a| a.code.as_str() == "2050").unwrap().balance, dec("49.99"));
+
+    // Subsequent CSV on account 2050 without explicit invert_signs reuses the remembered mapping.
+    let csv2 = "Date,Description,Amount\n2026-02-05,TUBE WHOLESALE,-15.00\n";
+    let imp2 = import_statement_with_options(
+        &ws,
+        ImportStatementOptionsRequest {
+            account_code: "2050".into(),
+            format: StatementFormat::Csv,
+            source_label: "card-feb.csv".into(),
+            sign_convention: None,
+            statement_id: None,
+            period_start: None,
+            period_end: None,
+            opening_balance: None,
+            closing_balance: None,
+            raw_content: Some(csv2.into()),
+            lines: vec![],
+            invert_signs: None,
+            csv_column_map: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert!(imp2.signs_inverted);
+    let lines2 = list_statement_lines(&ws, "2050").unwrap();
+    assert_eq!(
+        lines2.iter().find(|l| l.description.contains("TUBE WHOLESALE")).unwrap().amount,
+        dec("15.00")
+    );
+}
+
+#[test]
+fn month_close_and_verify_agree_on_deposits_across_accounts_and_reject_unsupported_gl() {
+    let tmp1 = TempDir::new().unwrap();
+    let (_db1, ws1) = open_ws(&tmp1, BusinessProfile::EnterpriseMfg);
+    record_opening_balances(
+        &ws1,
+        OpeningBalanceRequest {
+            entry_id: "OPEN-UNSUPPORTED-DEP".into(),
+            date: d(2026, 1, 1),
+            memo: "Opening with unsupported 2400".into(),
+            lines: vec![
+                OpeningBalanceLine { account: "1100".into(), amount: dec("25000.00"), side: Some("debit".into()) },
+                OpeningBalanceLine { account: "2400".into(), amount: dec("25000.00"), side: Some("credit".into()) },
+            ],
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert!(!verify_workspace(&ws1).unwrap().passed);
+    let close_err = close_month(
+        &ws1,
+        CloseMonthRequest {
+            year: 2026,
+            month: 1,
+            require_bank_reconciliation: false,
+            sign_off: owner(),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        close_err.to_string().contains("customer deposit verification failed"),
+        "expected close refusal on unsupported 2400 balance, got {close_err}"
+    );
+
+    // Custom deferred revenue account 2410 passes verify, close, and CPA export.
+    let tmp2 = TempDir::new().unwrap();
+    let (_db2, ws2) = open_ws(&tmp2, BusinessProfile::EnterpriseMfg);
+    create_account(
+        &ws2,
+        CreateAccountV2Request {
+            code: "2410".into(),
+            name: "Custom Pump Deposits".into(),
+            account_type: AccountType::Liability,
+            role: AccountRole::DeferredRevenue,
+            parent_code: None,
+            tax_line_hint: Some("Unearned customer advances".into()),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    record_customer_deposit(
+        &ws2,
+        RecordCustomerDepositRequest {
+            deposit_id: "DEP-2410-1".into(),
+            date: d(2026, 1, 12),
+            customer_id: "CUST-1".into(),
+            customer_name: "Cedar Customer".into(),
+            amount: dec("1500.00"),
+            deposit_account: "1100".into(),
+            deferred_revenue_account: Some("2410".into()),
+            target_revenue_account: Some("4000".into()),
+            reference_order_id: None,
+            description: "Custom valve deposit".into(),
+            dimensions: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    let v = verify_workspace(&ws2).unwrap();
+    assert!(v.passed, "verify failed on custom 2410 deposit: {v:#?}");
+    close_month(
+        &ws2,
+        CloseMonthRequest {
+            year: 2026,
+            month: 1,
+            require_bank_reconciliation: false,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    let zip = build_accountant_zip_bytes(
+        &ws2,
+        d(2026, 1, 1),
+        d(2026, 1, 31),
+        "enterprise_mfg",
+    )
+    .unwrap();
+    assert!(!zip.zip_bytes.is_empty());
+}
+
+#[test]
+fn bank_overlap_is_order_independent_flags_revised_desc_and_verify_checks_attachments() {
+    let tmp_a = TempDir::new().unwrap();
+    let (_dba, wsa) = open_ws(&tmp_a, BusinessProfile::AgFarm);
+    let tmp_b = TempDir::new().unwrap();
+    let (_dbb, wsb) = open_ws(&tmp_b, BusinessProfile::AgFarm);
+
+    let one_row = "Date,Description,Amount,Reference\n2026-01-24,POS BATCH JAN 24,1425.75,BATCH-0124\n";
+    let two_rows = "Date,Description,Amount,Reference\n2026-01-24,POS BATCH JAN 24,1425.75,BATCH-0124\n2026-01-24,POS BATCH JAN 24,1425.75,BATCH-0124\n";
+    let revised_desc = "Date,Description,Amount,Reference\n2026-01-24,POS BATCH JAN 24 FINAL,1425.75,BATCH-0124\n";
+
+    let mk = |csv: &str, label: &str| ImportStatementOptionsRequest {
+        account_code: "1100".into(),
+        format: StatementFormat::Csv,
+        source_label: label.into(),
+        sign_convention: None,
+        statement_id: None,
+        period_start: None,
+        period_end: None,
+        opening_balance: None,
+        closing_balance: None,
+        raw_content: Some(csv.into()),
+        lines: vec![],
+        invert_signs: None,
+        csv_column_map: None,
+        sign_off: owner(),
+    };
+
+    // Order A: import [row1, row2] together.
+    let res_a = import_statement_with_options(&wsa, mk(two_rows, "two.csv")).unwrap();
+    assert_eq!(res_a.imported_count, 2);
+
+    // Order B: import [row1], then [row1, row2].
+    let res_b1 = import_statement_with_options(&wsb, mk(one_row, "one.csv")).unwrap();
+    assert_eq!(res_b1.imported_count, 1);
+    let res_b2 = import_statement_with_options(&wsb, mk(two_rows, "two.csv")).unwrap();
+    assert_eq!(res_b2.imported_count, 1);
+    assert_eq!(res_b2.duplicate_skipped_count, 1);
+
+    let lines_a = list_statement_lines(&wsa, "1100").unwrap();
+    let lines_b = list_statement_lines(&wsb, "1100").unwrap();
+    assert_eq!(lines_a.len(), 2);
+    assert_eq!(lines_b.len(), 2);
+    assert_eq!(
+        lines_a.iter().map(|l| &l.line_id).collect::<Vec<_>>(),
+        lines_b.iter().map(|l| &l.line_id).collect::<Vec<_>>()
+    );
+
+    // Revised description on same (reference, date, amount) skips duplicate and emits warning.
+    let res_rev = import_statement_with_options(&wsa, mk(revised_desc, "rev.csv")).unwrap();
+    assert_eq!(res_rev.imported_count, 0);
+    assert_eq!(res_rev.duplicate_skipped_count, 1);
+    assert!(
+        res_rev.warnings.iter().any(|w| w.contains("JAN 24 FINAL")),
+        "expected revised description warning, got {:?}",
+        res_rev.warnings
+    );
+
+    // Attachment evidence verification passes while .bin exists, fails when removed or tampered.
+    let ok_v = verify_workspace(&wsa).unwrap();
+    assert!(ok_v.passed, "{ok_v:#?}");
+    assert_eq!(ok_v.checks.len(), 8);
+
+    let att_id = res_a.attachment_id.clone();
+    let (meta, orig_bytes) = wsa.read_attachment(&att_id).unwrap();
+    let bin_path = wsa.attachments_dir().join(format!("{}.bin", meta.sha256));
+    std::fs::remove_file(&bin_path).unwrap();
+    let missing_v = verify_workspace(&wsa).unwrap();
+    assert!(!missing_v.passed);
+    assert!(
+        missing_v
+            .checks
+            .iter()
+            .find(|c| c.id == "attachments")
+            .is_some_and(|c| !c.passed)
+    );
+
+    let mut tampered = orig_bytes.clone();
+    tampered[0] ^= 0xFF;
+    std::fs::write(&bin_path, &tampered).unwrap();
+    assert!(wsa.read_attachment(&att_id).is_err());
+    assert!(!verify_workspace(&wsa).unwrap().passed);
+}
+
+#[test]
+fn annual_depreciation_rejects_stale_replay_when_assets_change() {
+    let tmp = TempDir::new().unwrap();
+    let (_db, ws) = open_ws(&tmp, BusinessProfile::AgFarm);
+
+    register_fixed_asset(
+        &ws,
+        serde_json::from_value::<RegisterFixedAssetRequest>(serde_json::json!({
+            "asset_id": "TRAC-1",
+            "name": "Orchard Tractor",
+            "category": "Machinery",
+            "in_service_date": "2026-03-01",
+            "cost_basis": "50000.00",
+            "salvage_value": "0.00",
+            "useful_life_months": 60,
+            "method": "macrs5",
+            "section_179_election": "0.00",
+            "bonus_depreciation_rate_override": "0.00",
+            "asset_account": "1500",
+            "funding_account": "1100",
+            "sign_off": owner()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let req = PostDepreciationRunV2Request {
+        run_id: "DEPR-2026-ANNUAL".into(),
+        tax_year: 2026,
+        posting_date: d(2026, 12, 31),
+        asset_ids: vec![],
+        business_income_limit: None,
+        tax_regime: None,
+        sign_off: owner(),
+    };
+    let first = post_depreciation_run(&ws, req.clone()).unwrap();
+    assert!(!first.idempotent_replay);
+
+    let replay = post_depreciation_run(&ws, req.clone()).unwrap();
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.total_depreciation, first.total_depreciation);
+
+    // Adding a late sprayer changes the annual depreciation total; reusing DEPR-2026-ANNUAL must fail closed.
+    register_fixed_asset(
+        &ws,
+        serde_json::from_value::<RegisterFixedAssetRequest>(serde_json::json!({
+            "asset_id": "SPRAY-2",
+            "name": "Air-Blast Sprayer",
+            "category": "Machinery",
+            "in_service_date": "2026-10-15",
+            "cost_basis": "20000.00",
+            "salvage_value": "0.00",
+            "useful_life_months": 60,
+            "method": "macrs5",
+            "section_179_election": "0.00",
+            "bonus_depreciation_rate_override": "0.00",
+            "asset_account": "1500",
+            "funding_account": "1100",
+            "sign_off": owner()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let conflict = post_depreciation_run(&ws, req).unwrap_err();
+    assert!(
+        conflict.to_string().contains("already posted"),
+        "expected stale depreciation run conflict, got {conflict}"
+    );
+}

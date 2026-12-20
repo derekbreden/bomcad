@@ -3,12 +3,14 @@ use std::io::{Cursor, Read};
 use std::sync::Arc;
 
 use bomcad_books::{
-    ActionSignOff, BooksWorkspace, ImportStatementRequest, LoanKind, PaymentFrequency,
-    PayrollLineV2Input, PayrollRegisterImportV2Request, RecognizeCustomerDepositRequest,
-    RecordCustomerDepositRequest, RegisterFixedAssetRequest, RegisterLoanRequest, StatementFormat,
-    build_accountant_zip_bytes_extended, compute_asset_year_depreciation, import_payroll_register,
-    import_statement, list_accounts, recognize_customer_deposit, record_customer_deposit,
-    register_fixed_asset, register_loan,
+    AccountingBasis, ActionSignOff, BooksWorkspace, ImportStatementRequest, LoanKind,
+    PaymentFrequency, PayrollLineV2Input, PayrollRegisterImportV2Request,
+    RecognizeCustomerDepositRequest, RecordCustomerDepositRequest, RegisterFixedAssetRequest,
+    RegisterLoanRequest, StatementFormat, build_accountant_zip_bytes_extended,
+    build_schedule_f_report, compute_asset_year_depreciation, export_quickbooks_iif,
+    financial_statements, import_payroll_register, import_statement, list_accounts,
+    list_vendor_bills, recognize_customer_deposit, record_customer_deposit, register_fixed_asset,
+    register_loan, verify_workspace,
 };
 use bomcad_erp_core::{CompanyCode, Currency};
 use bomcad_integrations::migrate::quickbooks::{
@@ -405,4 +407,213 @@ fn account_aliases_item_collisions_payees_deposits_macrs_loans_943_and_csv() {
         .is_err(),
         "unquoted thousands-separator row with extra columns should fail closed"
     );
+}
+
+#[test]
+fn overlapping_iif_multi_invoice_cash_rounding_eur_roundtrip_and_spraying_chemicals() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Overlapping IIF files & duplicated TRNSID inside one file must never double-post,
+    //    and conflicting payload on a repeated TRNSID must fail atomically.
+    let base_iif = concat!(
+        "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n",
+        "ACCNT\tChecking\tBANK\t1100\n",
+        "ACCNT\tOwner Equity\tEQUITY\t3000\n",
+        "ACCNT\tRent\tEXP\t6100\n",
+        "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!ENDTRNS\n",
+        "TRNS\t1001\tDEPOSIT\t01/01/2026\tChecking\tOwner\t25000.00\tOPEN-1\tOpening\n",
+        "SPL\t1002\tDEPOSIT\t01/01/2026\tOwner Equity\tOwner\t-25000.00\tOPEN-1\tOpening\n",
+        "ENDTRNS\n",
+        "TRNS\t1005\tCHECK\t01/05/2026\tChecking\tLandlord\t-1850.00\t1042\tJan Rent\n",
+        "SPL\t1006\tCHECK\t01/05/2026\tRent\tLandlord\t1850.00\t1042\tJan Rent\n",
+        "ENDTRNS\n",
+    );
+    let overlap_dir = dir.path().join("overlap");
+    std::fs::create_dir_all(&overlap_dir).unwrap();
+    std::fs::write(overlap_dir.join("month.iif"), base_iif).unwrap();
+    std::fs::write(
+        overlap_dir.join("week.iif"),
+        concat!(
+            "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n",
+            "ACCNT\tChecking\tBANK\t1100\n",
+            "ACCNT\tOwner Equity\tEQUITY\t3000\n",
+            "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+            "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+            "!ENDTRNS\n",
+            "TRNS\t1001\tDEPOSIT\t01/01/2026\tChecking\tOwner\t25000.00\tOPEN-1\tOpening\n",
+            "SPL\t1002\tDEPOSIT\t01/01/2026\tOwner Equity\tOwner\t-25000.00\tOPEN-1\tOpening\n",
+            "ENDTRNS\n",
+        ),
+    )
+    .unwrap();
+    let opts = |co: &str| QuickBooksImportOptions {
+        company: CompanyCode::new(co),
+        currency: Currency::USD,
+        format: QuickBooksFormat::Auto,
+        commit: true,
+        ..Default::default()
+    };
+
+    let db_ov = Arc::new(TenantDb::open(dir.path().join("ov.sqlite")).unwrap());
+    let rep_ov = QuickBooksImporter::import_path(&overlap_dir, &db_ov, &opts("OV1")).unwrap();
+    assert!(rep_ov.committed, "{rep_ov:#?}");
+    assert_eq!(rep_ov.transactions, 2);
+    assert!(!rep_ov.source_trial_balance_verified);
+    assert_eq!(rep_ov.source_tie_out_status, "no_source_trial_balance_supplied");
+    let ws_ov = BooksWorkspace::open_read_only(Arc::clone(&db_ov), CompanyCode::new("OV1")).unwrap();
+    let accts_ov = list_accounts(&ws_ov, d(2026, 1, 31)).unwrap();
+    assert_eq!(
+        accts_ov.iter().find(|a| a.code.as_str() == "1100").unwrap().balance,
+        dec("23150.00")
+    );
+    assert_eq!(
+        accts_ov.iter().find(|a| a.code.as_str() == "6100").unwrap().balance,
+        dec("1850.00")
+    );
+
+    let conflict_iif = format!(
+        "{base_iif}TRNS\t1005\tCHECK\t01/05/2026\tChecking\tLandlord\t-1950.00\t1042\tJan Rent\nSPL\t1006\tCHECK\t01/05/2026\tRent\tLandlord\t1950.00\t1042\tJan Rent\nENDTRNS\n"
+    );
+    let cf_path = dir.path().join("conflict.iif");
+    std::fs::write(&cf_path, conflict_iif).unwrap();
+    let db_cf = Arc::new(TenantDb::open(dir.path().join("cf.sqlite")).unwrap());
+    let rep_cf = QuickBooksImporter::import_path(&cf_path, &db_cf, &opts("CF1")).unwrap();
+    assert!(!rep_cf.committed);
+    assert_eq!(rep_cf.journals_persisted, 0);
+    assert!(rep_cf.errors.iter().any(|e| e.contains("conflicts")));
+
+    // 2. Multi-invoice $1,000 receipt ($640 + $360) and 3x$1,000 installments on a 3-line $3,000 invoice
+    //    must report exact cash income ($1,000 and $3,000) before AND after IIF export/re-import,
+    //    and "Spraying Chemicals" must map to Schedule F Line 11 (Chemicals), not Line 13.
+    let multi_iif = concat!(
+        "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n",
+        "ACCNT\tChecking\tBANK\t1100\n",
+        "ACCNT\tAccounts Receivable\tAR\t1200\n",
+        "ACCNT\tOrchard Sales\tINC\t4100\n",
+        "ACCNT\tCustom Spraying Income\tINC\t4300\n",
+        "ACCNT\tSpraying Chemicals\tEXP\t5210\n",
+        "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!ENDTRNS\n",
+        "TRNS\t2001\tINVOICE\t02/01/2026\tAccounts Receivable\tGrower A\t640.00\tINV-A1\tApples\n",
+        "SPL\t2002\tINVOICE\t02/01/2026\tOrchard Sales\tGrower A\t-640.00\tINV-A1\tApples\n",
+        "ENDTRNS\n",
+        "TRNS\t2003\tINVOICE\t02/02/2026\tAccounts Receivable\tGrower A\t360.00\tINV-A2\tCustom Spray\n",
+        "SPL\t2004\tINVOICE\t02/02/2026\tCustom Spraying Income\tGrower A\t-360.00\tINV-A2\tCustom Spray\n",
+        "ENDTRNS\n",
+        "TRNS\t2005\tPAYMENT\t02/10/2026\tChecking\tGrower A\t1000.00\tPMT-A\tPayment for INV-A1 and INV-A2\n",
+        "SPL\t2006\tPAYMENT\t02/10/2026\tAccounts Receivable\tGrower A\t-1000.00\tPMT-A\tPayment for INV-A1 and INV-A2\n",
+        "ENDTRNS\n",
+        "TRNS\t2010\tINVOICE\t03/01/2026\tAccounts Receivable\tGrower B\t3000.00\tINV-B1\tThree-lot sale\n",
+        "SPL\t2011\tINVOICE\t03/01/2026\tOrchard Sales\tGrower B\t-1000.00\tINV-B1\tLot 1\n",
+        "SPL\t2012\tINVOICE\t03/01/2026\tOrchard Sales\tGrower B\t-1000.00\tINV-B1\tLot 2\n",
+        "SPL\t2013\tINVOICE\t03/01/2026\tOrchard Sales\tGrower B\t-1000.00\tINV-B1\tLot 3\n",
+        "ENDTRNS\n",
+        "TRNS\t2020\tPAYMENT\t03/10/2026\tChecking\tGrower B\t1000.00\tPMT-B1\tInstallment 1 INV-B1\n",
+        "SPL\t2021\tPAYMENT\t03/10/2026\tAccounts Receivable\tGrower B\t-1000.00\tPMT-B1\tInstallment 1 INV-B1\n",
+        "ENDTRNS\n",
+        "TRNS\t2022\tPAYMENT\t03/20/2026\tChecking\tGrower B\t1000.00\tPMT-B2\tInstallment 2 INV-B1\n",
+        "SPL\t2023\tPAYMENT\t03/20/2026\tAccounts Receivable\tGrower B\t-1000.00\tPMT-B2\tInstallment 2 INV-B1\n",
+        "ENDTRNS\n",
+        "TRNS\t2024\tPAYMENT\t03/30/2026\tChecking\tGrower B\t1000.00\tPMT-B3\tInstallment 3 INV-B1\n",
+        "SPL\t2025\tPAYMENT\t03/30/2026\tAccounts Receivable\tGrower B\t-1000.00\tPMT-B3\tInstallment 3 INV-B1\n",
+        "ENDTRNS\n",
+        "TRNS\t2030\tCHECK\t03/15/2026\tChecking\tAg Chem Co\t-450.00\t501\tSpraying chemicals\n",
+        "SPL\t2031\tCHECK\t03/15/2026\tSpraying Chemicals\tAg Chem Co\t450.00\t501\tSpraying chemicals\n",
+        "ENDTRNS\n",
+    );
+    let multi_path = dir.path().join("multi.iif");
+    std::fs::write(&multi_path, multi_iif).unwrap();
+    let db_m = Arc::new(TenantDb::open(dir.path().join("multi.sqlite")).unwrap());
+    let rep_m = QuickBooksImporter::import_path(&multi_path, &db_m, &opts("FM1")).unwrap();
+    assert!(rep_m.committed, "{rep_m:#?}");
+    let ws_m = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_m),
+        CompanyCode::new("FM1"),
+        dir.path().join("m-att"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+    assert!(verify_workspace(&ws_m).unwrap().passed);
+
+    let cash_stmts = financial_statements(&ws_m, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash).unwrap();
+    assert_eq!(cash_stmts.income_statement.total_revenue, dec("4000.00"));
+    let sched_f = build_schedule_f_report(&ws_m, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash).unwrap();
+    assert_eq!(sched_f.gross_farm_income_line_9, dec("4000.00"));
+    assert_eq!(
+        sched_f.part_ii_expenses.iter().find(|l| l.line == "11").unwrap().amount,
+        dec("450.00"),
+        "Spraying Chemicals must map to Schedule F Line 11, not Line 13"
+    );
+
+    // Export IIF and re-import into a fresh tenant: full $4,000 cash revenue must survive round-trip.
+    let iif_out = export_quickbooks_iif(&ws_m, None, None).unwrap();
+    let exported_path = dir.path().join("exported.iif");
+    std::fs::write(&exported_path, &iif_out.content).unwrap();
+    let db_rt = Arc::new(TenantDb::open(dir.path().join("multi_exported.sqlite")).unwrap());
+    let rep_rt = QuickBooksImporter::import_path(&exported_path, &db_rt, &opts("FM2")).unwrap();
+    assert!(rep_rt.committed, "{rep_rt:#?}");
+    let ws_rt = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_rt),
+        CompanyCode::new("FM2"),
+        dir.path().join("rt-att"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+    let cash_rt = financial_statements(&ws_rt, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash).unwrap();
+    assert_eq!(cash_rt.income_statement.total_revenue, dec("4000.00"));
+
+    // 3. EUR bill carries USD functional_amount=1488.60 in Books metadata and preserves EUR @ 1.20 across IIF round-trip.
+    let eur_iif = concat!(
+        "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n",
+        "ACCNT\tAccounts Payable\tAP\t2100\n",
+        "ACCNT\tParts Expense\tEXP\t5100\n",
+        "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\tCURRENCY\tEXCHRATE\n",
+        "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\tCURRENCY\tEXCHRATE\n",
+        "!ENDTRNS\n",
+        "TRNS\t441\tBILL\t01/15/2026\tAccounts Payable\tEuro Seals GmbH\t-1240.50\tBILL-441\tSeals\tEUR\t1.20\n",
+        "SPL\t442\tBILL\t01/15/2026\tParts Expense\tEuro Seals GmbH\t1240.50\tBILL-441\tSeals\tEUR\t1.20\n",
+        "ENDTRNS\n",
+    );
+    let eu_path = dir.path().join("eur.iif");
+    std::fs::write(&eu_path, eur_iif).unwrap();
+    let db_eu = Arc::new(TenantDb::open(dir.path().join("eu.sqlite")).unwrap());
+    let rep_eu = QuickBooksImporter::import_path(&eu_path, &db_eu, &opts("EU1")).unwrap();
+    assert!(rep_eu.committed, "{rep_eu:#?}");
+    let ws_eu = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_eu),
+        CompanyCode::new("EU1"),
+        dir.path().join("eu-att"),
+        Some(BusinessProfile::EnterpriseMfg),
+    )
+    .unwrap();
+    let bills_eu = list_vendor_bills(&ws_eu, d(2026, 1, 31)).unwrap();
+    assert_eq!(bills_eu.bills.len(), 1);
+    assert_eq!(bills_eu.bills[0].currency, Some(Currency::EUR));
+    assert_eq!(bills_eu.bills[0].amount, dec("1240.50"));
+    assert_eq!(bills_eu.bills[0].functional_amount, Some(dec("1488.60")));
+    assert_eq!(bills_eu.total_open_bills, dec("1488.60"));
+    assert!(bills_eu.reconciles_to_gl);
+
+    let eu_iif_out = export_quickbooks_iif(&ws_eu, None, None).unwrap();
+    assert!(eu_iif_out.content.contains("CURRENCY\tEXCHRATE"));
+    assert!(eu_iif_out.content.contains("\tEUR\t1.2"));
+    let eu_rt_path = dir.path().join("eu-rt.iif");
+    std::fs::write(&eu_rt_path, &eu_iif_out.content).unwrap();
+    let db_eu2 = Arc::new(TenantDb::open(dir.path().join("eu2.sqlite")).unwrap());
+    let rep_eu2 = QuickBooksImporter::import_path(&eu_rt_path, &db_eu2, &opts("EU2")).unwrap();
+    assert!(rep_eu2.committed, "{rep_eu2:#?}");
+    let ws_eu2 = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_eu2),
+        CompanyCode::new("EU2"),
+        dir.path().join("eu2-att"),
+        Some(BusinessProfile::EnterpriseMfg),
+    )
+    .unwrap();
+    let bills_eu2 = list_vendor_bills(&ws_eu2, d(2026, 1, 31)).unwrap();
+    assert_eq!(bills_eu2.bills[0].currency, Some(Currency::EUR));
+    assert_eq!(bills_eu2.bills[0].amount, dec("1240.50"));
+    assert_eq!(bills_eu2.bills[0].functional_amount, Some(dec("1488.60")));
 }

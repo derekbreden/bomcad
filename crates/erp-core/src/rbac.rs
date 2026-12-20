@@ -47,6 +47,10 @@ pub enum Permission {
     ReadAll,
     WriteDraft,
     PostStock,
+    /// Inventory counts, shrinkage/scrap write-offs, internal use, opening stock, cost revaluations,
+    /// and stock movement reversals — separated from `PostStock` so counter cashiers can sell and
+    /// reserve stock without writing off or reversing inventory.
+    AdjustStock,
     ApprovePo,
     PostJournal,
     ClosePeriod,
@@ -87,6 +91,7 @@ impl fmt::Display for Permission {
             Self::ReadAll => "read_all",
             Self::WriteDraft => "write_draft",
             Self::PostStock => "post_stock",
+            Self::AdjustStock => "adjust_stock",
             Self::ApprovePo => "approve_po",
             Self::PostJournal => "post_journal",
             Self::ClosePeriod => "close_period",
@@ -119,6 +124,7 @@ impl Role {
                 ReadAll,
                 WriteDraft,
                 PostStock,
+                AdjustStock,
                 ApprovePo,
                 PostJournal,
                 ClosePeriod,
@@ -162,8 +168,8 @@ impl Role {
                 EditPlanningParams,
                 RunSimulation,
             ],
-            Role::WarehouseOperator => &[ReadAll, WriteDraft, PostStock],
-            Role::ShopFloorOperator => &[ReadAll, WriteDraft, PostStock, ReleaseProduction],
+            Role::WarehouseOperator => &[ReadAll, WriteDraft, PostStock, AdjustStock],
+            Role::ShopFloorOperator => &[ReadAll, WriteDraft, PostStock, AdjustStock, ReleaseProduction],
             Role::SalesRep => &[
                 ReadAll,
                 WriteDraft,
@@ -309,6 +315,8 @@ pub struct CapabilityMap {
     pub can_manage_finance_master: bool,
     pub can_manage_quality: bool,
     pub can_post_stock: bool,
+    #[serde(default)]
+    pub can_adjust_stock: bool,
     pub can_release_production: bool,
     pub can_approve_po: bool,
     pub can_approve_eco: bool,
@@ -369,6 +377,7 @@ pub fn capabilities_for_actor(actor: &Actor, is_agent: bool) -> CapabilityMap {
         can_manage_finance_master,
         can_manage_quality,
         can_post_stock: human_has(Permission::PostStock),
+        can_adjust_stock: human_has(Permission::AdjustStock),
         can_release_production: human_has(Permission::ReleaseProduction),
         can_approve_po,
         can_approve_eco,
@@ -427,6 +436,7 @@ mod tests {
             Permission::ApproveEco,
             Permission::ApprovePo,
             Permission::PostStock,
+            Permission::AdjustStock,
             Permission::ClosePeriod,
             Permission::ReleaseProduction,
             Permission::EditEngineeringMaster,
@@ -482,12 +492,12 @@ mod tests {
         assert!(!qa.can_export_financials);
 
         let wh = capabilities_for_actor(&actor_with(Role::WarehouseOperator), false);
-        assert!(wh.can_post_stock);
+        assert!(wh.can_post_stock && wh.can_adjust_stock);
         assert!(!wh.can_manage_quality, "WarehouseOperator must NOT disposition MRB or close CAPAs");
         assert!(!wh.can_export_financials);
 
         let shop = capabilities_for_actor(&actor_with(Role::ShopFloorOperator), false);
-        assert!(shop.can_post_stock && shop.can_release_production);
+        assert!(shop.can_post_stock && shop.can_adjust_stock && shop.can_release_production);
         assert!(!shop.can_manage_quality, "ShopFloorOperator must NOT disposition MRB or close CAPAs");
         assert!(!shop.can_export_financials);
 
@@ -516,12 +526,14 @@ mod tests {
                 && cashier.can_collect_payment
         );
         assert!(
-            !cashier.can_post_journal
+            !cashier.can_adjust_stock
+                && !cashier.can_post_journal
                 && !cashier.can_close_period
                 && !cashier.can_manage_finance_master
                 && !cashier.can_export_financials
                 && !cashier.can_download_backup
                 && !cashier.can_manage_members
         );
+        assert!(!actor_with(Role::Cashier).has_permission(Permission::AdjustStock));
     }
 }

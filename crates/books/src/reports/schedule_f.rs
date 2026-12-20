@@ -417,6 +417,14 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
     {
         return Some("Schedule F Line 1b");
     }
+    if lower.contains("chemical")
+        || lower.contains("herbicide")
+        || lower.contains("pesticide")
+        || lower.contains("fungicide")
+        || lower.contains("insecticide")
+    {
+        return Some("Schedule F Line 11");
+    }
     if lower.contains("custom hire")
         || lower.contains("machine work")
         || lower.contains("contract spray")
@@ -448,9 +456,6 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
         } else {
             Some("Schedule F Line 24b")
         };
-    }
-    if lower.contains("chemical") || lower.contains("herbicide") || lower.contains("pesticide") || lower.contains("fungicide") {
-        return Some("Schedule F Line 11");
     }
     if lower.contains("fertilizer") || lower.contains("lime") {
         return Some("Schedule F Line 17");

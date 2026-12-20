@@ -581,7 +581,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
   const caps = useCapabilities();
   const { canApprovePo, canCreateDraftPo, canPostStock } = usePurchasingRights();
-  const canCount = liveAuthenticated && canPostStock && !caps.is_agent;
+  const canCount = liveAuthenticated && caps.can_adjust_stock && !caps.is_agent;
   const canAddItem = inBrowserSample || (canCount && (caps.can_edit_engineering_master || caps.is_admin));
   const personalCopy = inBrowserSample && activeTenant === personalStockCompany.slug;
   const canSellHere = inBrowserSample ? activeTenant === sampleCompanies.smb_general.slug

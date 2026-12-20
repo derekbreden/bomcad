@@ -287,6 +287,28 @@ impl BooksWorkspace {
                 };
                 if meta.attachment_id == needle || meta.sha256 == needle {
                     let bytes = fs::read(dir.join(format!("{}.bin", meta.sha256)))?;
+                    let actual_sha = sha256_hex(&bytes);
+                    if actual_sha != meta.sha256 {
+                        return Err(ErpError::Validation(format!(
+                            "attachment '{}' content hash mismatch: expected {}, got {}",
+                            meta.attachment_id, meta.sha256, actual_sha
+                        )));
+                    }
+                    if bytes.len() as u64 != meta.size_bytes {
+                        return Err(ErpError::Validation(format!(
+                            "attachment '{}' size mismatch: expected {} bytes, got {}",
+                            meta.attachment_id,
+                            meta.size_bytes,
+                            bytes.len()
+                        )));
+                    }
+                    let expected_id = attachment_id_from_sha256(&meta.sha256);
+                    if meta.attachment_id != expected_id {
+                        return Err(ErpError::Validation(format!(
+                            "attachment '{}' metadata id does not match sha256 '{}'",
+                            meta.attachment_id, meta.sha256
+                        )));
+                    }
                     return Ok((meta, bytes));
                 }
             }

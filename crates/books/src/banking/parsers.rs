@@ -708,9 +708,11 @@ pub fn parse_plaid_sandbox_feed(raw: &str) -> ErpResult<Vec<RawStatementLine>> {
                 let raw_amt: Decimal = if let Some(s) = raw_amt_val.as_str() {
                     s.parse()
                         .map_err(|e| ErpError::Validation(format!("invalid amount '{s}': {e}")))?
-                } else if let Some(f) = raw_amt_val.as_f64() {
-                    Decimal::try_from(f)
-                        .map_err(|e| ErpError::Validation(format!("invalid float amount: {e}")))?
+                } else if raw_amt_val.is_number() {
+                    raw_amt_val
+                        .to_string()
+                        .parse()
+                        .map_err(|e| ErpError::Validation(format!("invalid numeric amount: {e}")))?
                 } else {
                     return Err(ErpError::Validation("invalid Plaid fixture amount".into()));
                 };

@@ -21,9 +21,9 @@ use bomcad_erp_core::{
 use bomcad_ledger::{MovementType, StockEventPayload, StockLedger};
 use bomcad_platform_db::TenantDb;
 
-use crate::accounts::build_finance_engine;
+use crate::accounts::{AccountRole, BooksAccount, build_finance_engine};
 use crate::builds_sales::{
-    CustomerDepositRecognitionRecord, list_customer_deposits, list_customer_invoices,
+    CustomerDepositRecognitionRecord, list_customer_deposits_as_of, list_customer_invoices,
 };
 use crate::purchasing::list_vendor_bills;
 use crate::types::fmt_money_2;
@@ -154,8 +154,9 @@ pub fn verify_workspace(ws: &BooksWorkspace) -> ErpResult<WorkspaceVerificationR
     let trial_balance_check = check_trial_balance(ws, &currency, tb_as_of);
     let (periods_check, closed_periods) = check_closed_periods(&events, &checkpoints, &accounts);
     let inventory_check = check_inventory(ws, company, &events, &currency);
-    let deposits_check = check_deposits(ws, &events, &currency, tb_as_of);
+    let deposits_check = check_deposits(ws, &events, &accounts, &currency, NaiveDate::MAX);
     let subledgers_check = check_subledgers(ws, &currency);
+    let (attachments_check, verified_attachments) = check_attachments(ws, &events);
 
     let checks = vec![
         chain_check,
@@ -165,6 +166,7 @@ pub fn verify_workspace(ws: &BooksWorkspace) -> ErpResult<WorkspaceVerificationR
         inventory_check,
         deposits_check,
         subledgers_check,
+        attachments_check,
     ];
     let passed = checks.iter().all(|c| c.passed);
 
@@ -179,6 +181,7 @@ pub fn verify_workspace(ws: &BooksWorkspace) -> ErpResult<WorkspaceVerificationR
         events: &events,
         checkpoints: &checkpoints,
         checks: &checks,
+        attachments: &verified_attachments,
     });
 
     Ok(WorkspaceVerificationReport {
@@ -894,9 +897,48 @@ fn check_inventory(
     }
 }
 
+pub(crate) fn check_deposits_for_close(
+    ws: &BooksWorkspace,
+    cutoff: NaiveDate,
+) -> VerificationCheck {
+    let currency = ws.company_details().currency.as_str().to_string();
+    let events = match ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_customer_deposit".to_string()),
+        ..Default::default()
+    }) {
+        Ok(e) => e,
+        Err(err) => {
+            return VerificationCheck {
+                id: "deposits".to_string(),
+                label: "Customer deposits".to_string(),
+                passed: false,
+                summary: "Failed to load customer deposit events".to_string(),
+                count: 0,
+                issues: vec![err.to_string()],
+            };
+        }
+    };
+    let accounts = match crate::accounts::load_accounts_catalog(ws) {
+        Ok(a) => a,
+        Err(err) => {
+            return VerificationCheck {
+                id: "deposits".to_string(),
+                label: "Customer deposits".to_string(),
+                passed: false,
+                summary: "Failed to load chart of accounts".to_string(),
+                count: 0,
+                issues: vec![err.to_string()],
+            };
+        }
+    };
+    check_deposits(ws, &events, &accounts, &currency, cutoff)
+}
+
 fn check_deposits(
     ws: &BooksWorkspace,
     events: &[EventEnvelope],
+    accounts: &BTreeMap<AccountCode, BooksAccount>,
     currency: &str,
     as_of: NaiveDate,
 ) -> VerificationCheck {
@@ -914,9 +956,19 @@ fn check_deposits(
         }
     }
 
-    match list_customer_deposits(ws) {
+    match list_customer_deposits_as_of(ws, as_of) {
         Ok(deposits) => {
             let mut remaining_total = Decimal::ZERO;
+            let mut remaining_by_acct: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+            let mut accounts_to_check: BTreeSet<AccountCode> = BTreeSet::new();
+            accounts_to_check.insert(AccountCode::from(
+                bomcad_erp_core::accounts::DEFERRED_REVENUE,
+            ));
+            for (code, acct) in accounts {
+                if acct.role == AccountRole::DeferredRevenue {
+                    accounts_to_check.insert(code.clone());
+                }
+            }
             for dep in &deposits {
                 if dep.original_amount < Decimal::ZERO
                     || dep.recognized_amount < Decimal::ZERO
@@ -940,19 +992,35 @@ fn check_deposits(
                     ));
                 }
                 remaining_total += dep.remaining_amount;
+                accounts_to_check.insert(dep.deferred_revenue_account.clone());
+                *remaining_by_acct
+                    .entry(dep.deferred_revenue_account.clone())
+                    .or_insert(Decimal::ZERO) += dep.remaining_amount;
             }
             if let Ok(engine) = build_finance_engine(ws)
                 && let Ok(tb) = engine.trial_balance(ws.store(), ws.company(), as_of)
             {
-                let gl_deferred =
-                    -tb.account_debit_minus_credit(bomcad_erp_core::accounts::DEFERRED_REVENUE);
-                if gl_deferred != remaining_total {
-                    issues.push(format!(
-                        "Customer deposit subledger ({} {currency}) differs from GL 2400 Deferred Revenue ({} {currency}) by {} {currency}",
-                        fmt_money_grouped(remaining_total),
-                        fmt_money_grouped(gl_deferred),
-                        fmt_money_grouped(remaining_total - gl_deferred)
-                    ));
+                for acct_code in accounts_to_check {
+                    let sub_remaining = remaining_by_acct
+                        .get(&acct_code)
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    let gl_deferred = -tb.account_debit_minus_credit(acct_code.as_str());
+                    if gl_deferred != sub_remaining {
+                        let acct_label = accounts
+                            .get(&acct_code)
+                            .map(|a| a.name.as_str())
+                            .unwrap_or("Deferred Revenue");
+                        issues.push(format!(
+                            "Customer deposit subledger on {} ({} {currency}) differs from GL {} {} ({} {currency}) by {} {currency}",
+                            acct_code.as_str(),
+                            fmt_money_grouped(sub_remaining),
+                            acct_code.as_str(),
+                            acct_label,
+                            fmt_money_grouped(gl_deferred),
+                            fmt_money_grouped(sub_remaining - gl_deferred)
+                        ));
+                    }
                 }
             }
             let passed = issues.is_empty();
@@ -1147,6 +1215,84 @@ struct DigestInput<'a> {
     events: &'a [EventEnvelope],
     checkpoints: &'a [StoredCheckpointRow],
     checks: &'a [VerificationCheck],
+    attachments: &'a [(String, String)],
+}
+
+fn collect_attachment_ids_from_json(value: &serde_json::Value, out: &mut BTreeSet<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if (k == "attachment_id" || k == "source_attachment_id")
+                    && let Some(id) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    out.insert(id.to_string());
+                } else {
+                    collect_attachment_ids_from_json(v, out);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_attachment_ids_from_json(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_attachments(
+    ws: &BooksWorkspace,
+    events: &[EventEnvelope],
+) -> (VerificationCheck, Vec<(String, String)>) {
+    let mut referenced = BTreeSet::new();
+    for ev in events {
+        collect_attachment_ids_from_json(&ev.payload, &mut referenced);
+    }
+    if referenced.is_empty() {
+        return (
+            VerificationCheck {
+                id: "attachments".to_string(),
+                label: "Source attachments".to_string(),
+                passed: true,
+                summary: "No source attachments referenced".to_string(),
+                count: 0,
+                issues: Vec::new(),
+            },
+            Vec::new(),
+        );
+    }
+    let mut issues = Vec::new();
+    let mut verified = Vec::new();
+    for att_id in &referenced {
+        match ws.read_attachment(att_id) {
+            Ok((meta, _bytes)) => {
+                verified.push((meta.attachment_id, meta.sha256));
+            }
+            Err(err) => {
+                issues.push(format!(
+                    "Attachment '{att_id}' referenced by ledger failed verification: {err}"
+                ));
+            }
+        }
+    }
+    let passed = issues.is_empty();
+    let count = referenced.len();
+    let summary = if passed {
+        format!("{count} source attachment(s) present and SHA-256 verified")
+    } else {
+        format!("{} of {count} source attachment(s) missing or tampered", issues.len())
+    };
+    (
+        VerificationCheck {
+            id: "attachments".to_string(),
+            label: "Source attachments".to_string(),
+            passed,
+            summary,
+            count,
+            issues,
+        },
+        verified,
+    )
 }
 
 fn compute_audit_digest(input: &DigestInput<'_>) -> String {
@@ -1218,6 +1364,10 @@ fn compute_audit_digest(input: &DigestInput<'_>) -> String {
         for issue in &check.issues {
             feed(&mut hasher, "check_issue", issue.as_bytes());
         }
+    }
+    for (att_id, att_sha) in input.attachments {
+        feed(&mut hasher, "att_id", att_id.as_bytes());
+        feed(&mut hasher, "att_sha256", att_sha.as_bytes());
     }
 
     let digest = hasher.finalize();
@@ -1338,7 +1488,7 @@ mod tests {
         assert_eq!(first.company_code, "SHOP");
         assert_eq!(first.company_name, "Maple Bike Shop");
         assert_eq!(first.closed_periods, vec!["2026-01"]);
-        assert_eq!(first.checks.len(), 7);
+        assert_eq!(first.checks.len(), 8);
         assert!(first.checks.iter().all(|c| c.passed));
         assert_eq!(first.audit_digest_sha256.len(), 64);
         assert_eq!(first.audit_digest_sha256, second.audit_digest_sha256);

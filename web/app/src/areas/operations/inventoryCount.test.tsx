@@ -10,7 +10,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const access = { can_post_stock: true, can_edit_engineering_master: true };
+const access = { can_post_stock: true, can_adjust_stock: true, can_edit_engineering_master: true };
 const each = {
   part_id: "M8", base_unit: "ea", company: "US01", plant: "P1", storage_location: "Blue crate",
   on_hand: "45", reserved: "10", available: "35", unit_cost: "0.25", bucket: { kind: "unrestricted" },
@@ -105,7 +105,7 @@ it("finds a shelf by location and subtracts from physical stock for that plant a
     { ...each, lot_id: "B" }, { ...each, lot_id: "C", on_hand: "9" },
     { ...each, bucket: { kind: "quarantine" }, on_hand: "12", available: "0" },
     { ...each, plant: "P2", on_hand: "80", storage_location: "Shop" },
-  ], { can_post_stock: true });
+  ], { can_post_stock: true, can_adjust_stock: true });
   const row = await screen.findByTestId("shelf-row-M8");
   expect(screen.queryByTestId("shelf-add-item")).toBeNull();
   expect(row).toHaveTextContent("Blue crate");
@@ -165,7 +165,14 @@ it("rechecks a conflict at commit and never retries the original adjustment auto
 });
 
 it("keeps viewing stock independent of posting permission", async () => {
-  shelf([each], { can_edit_engineering_master: true, can_post_stock: false });
+  shelf([each], { can_edit_engineering_master: true, can_post_stock: false, can_adjust_stock: false });
+  await screen.findByTestId("shelf-row-M8");
+  expect(screen.queryByTestId("shelf-count-M8")).toBeNull();
+  expect(screen.queryByTestId("shelf-add-item")).toBeNull();
+});
+
+it("hides stock counts from a cashier who can sell stock without adjustment rights", async () => {
+  shelf([each], { can_post_stock: true, can_adjust_stock: false });
   await screen.findByTestId("shelf-row-M8");
   expect(screen.queryByTestId("shelf-count-M8")).toBeNull();
   expect(screen.queryByTestId("shelf-add-item")).toBeNull();

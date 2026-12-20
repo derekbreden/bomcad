@@ -62,7 +62,52 @@ async fn recover_committed_response(
     }
 
     let tenant = tenant_slug_from_path(&scope.path_query);
-    let response = if rec.aggregate_type.as_deref() == Some("journal")
+    let is_books_op = scope.path_query.contains("/books/op/");
+    let response = if is_books_op {
+        let domain_ev = events
+            .iter()
+            .find(|e| e.event_type != "journal.posted")
+            .or_else(|| events.first());
+        let payload = if let Some(ev) = domain_ev {
+            if ev.event_type == "books.customer_deposit_recorded" {
+                let mut obj = ev.payload.clone();
+                if let Some(map) = obj.as_object_mut() {
+                    let orig = map
+                        .get("original_amount")
+                        .cloned()
+                        .unwrap_or_else(|| json!("0"));
+                    map.entry("recognized_amount").or_insert_with(|| json!("0"));
+                    map.entry("remaining_amount").or_insert(orig);
+                    map.entry("status").or_insert_with(|| json!("open"));
+                    map.entry("recognitions").or_insert_with(|| json!([]));
+                }
+                obj
+            } else if ev.event_type == "journal.posted"
+                && let Ok(entry) = serde_json::from_value::<JournalEntry>(ev.payload.clone())
+            {
+                json!({
+                    "entry": entry,
+                    "event_id": ev.id,
+                    "recovered": true,
+                })
+            } else {
+                ev.payload.clone()
+            }
+        } else {
+            json!({
+                "recovered": true,
+                "aggregate_type": rec.aggregate_type,
+                "aggregate_id": rec.aggregate_id,
+                "event_ids": rec.event_ids,
+            })
+        };
+        let ok = ApiOk::ok(payload);
+        let ok = match tenant {
+            Some(slug) => ok.with_tenant(slug),
+            None => ok,
+        };
+        ok.into_response()
+    } else if rec.aggregate_type.as_deref() == Some("journal")
         && let Some(ev) = events.iter().find(|e| e.event_type == "journal.posted")
         && let Ok(entry) = serde_json::from_value::<JournalEntry>(ev.payload.clone())
     {

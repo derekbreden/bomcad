@@ -940,6 +940,14 @@ pub(super) fn prepare_month_close(
             sub.issues.join("; ")
         )));
     }
+    let dep = crate::verify::check_deposits_for_close(ws, to);
+    if !dep.passed {
+        return Err(ErpError::Validation(format!(
+            "cannot close period {}: customer deposit verification failed ({})",
+            period.key(),
+            dep.issues.join("; ")
+        )));
+    }
 
     let engine = build_finance_engine(ws)?;
     let (mut event, checkpoint) = engine.prepare_close(ws.store(), &actor, ws.company(), period)?;

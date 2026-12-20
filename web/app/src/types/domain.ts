@@ -22,6 +22,7 @@ export interface CapabilityMap {
   can_manage_finance_master: boolean;
   can_manage_quality: boolean;
   can_post_stock: boolean;
+  can_adjust_stock: boolean;
   can_release_production: boolean;
   can_approve_po: boolean;
   can_approve_eco: boolean;
@@ -60,6 +61,7 @@ export const FULL_CAPABILITIES: CapabilityMap = {
   can_manage_finance_master: true,
   can_manage_quality: true,
   can_post_stock: true,
+  can_adjust_stock: true,
   can_release_production: true,
   can_approve_po: true,
   can_approve_eco: true,
@@ -91,6 +93,7 @@ export const READ_ONLY_CAPABILITIES: CapabilityMap = {
   can_manage_finance_master: false,
   can_manage_quality: false,
   can_post_stock: false,
+  can_adjust_stock: false,
   can_release_production: false,
   can_approve_po: false,
   can_approve_eco: false,

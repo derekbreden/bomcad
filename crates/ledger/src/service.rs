@@ -353,6 +353,22 @@ impl LedgerService {
         Ok((ledger, stock_aggregate_id, stock_expected_version))
     }
 
+    /// Permission required to post a given stock movement type.
+    /// Counts, shrinkage/scrap write-offs, internal use, opening stock, cost revaluations,
+    /// and reversals require `Permission::AdjustStock` so counter cashiers cannot write off stock.
+    pub fn required_movement_permission(movement_type: MovementType) -> Permission {
+        match movement_type {
+            MovementType::CycleCountAdjustment
+            | MovementType::Scrap
+            | MovementType::InternalUse
+            | MovementType::OpeningStock
+            | MovementType::LandedCostCapitalization
+            | MovementType::StandardCostRevaluation
+            | MovementType::Reversal => Permission::AdjustStock,
+            _ => Permission::PostStock,
+        }
+    }
+
     /// None means the observed shelf balance no longer matches the selected stock.
     pub(crate) fn post_observed_count(
         store: &dyn EventStore,
@@ -364,7 +380,7 @@ impl LedgerService {
     ) -> ErpResult<Option<PostMovementResult>> {
         Authorizer::check(
             actor,
-            Permission::PostStock,
+            Self::required_movement_permission(movement.movement_type),
             &movement.company,
             Some(&movement.plant),
         )?;
@@ -449,9 +465,10 @@ impl LedgerService {
         }
 
         // 1. RBAC enforcement on primary company & plant
+        let required_perm = Self::required_movement_permission(movement.movement_type);
         Authorizer::check(
             actor,
-            Permission::PostStock,
+            required_perm,
             &movement.company,
             Some(&movement.plant),
         )?;
@@ -1282,7 +1299,7 @@ impl LedgerService {
                 }
                 Authorizer::check(
                     actor,
-                    Permission::PostStock,
+                    Permission::AdjustStock,
                     &cmd.company,
                     Some(&pos.key.plant),
                 )?;
@@ -1592,7 +1609,7 @@ impl LedgerService {
         let mut reserved_rev_je_ids: Vec<String> = Vec::new();
 
         for (idx, (ev, payload)) in targets.iter().enumerate() {
-            Authorizer::check(actor, Permission::PostStock, &ev.company, ev.plant.as_ref())?;
+            Authorizer::check(actor, Permission::AdjustStock, &ev.company, ev.plant.as_ref())?;
             let mut touched_plants: BTreeSet<(CompanyCode, PlantId)> = BTreeSet::new();
             if let Some(sk) = &payload.source_key {
                 touched_plants.insert((sk.company.clone(), sk.plant.clone()));
@@ -1607,7 +1624,7 @@ impl LedgerService {
                 touched_plants.insert((r.stock_key.company.clone(), r.stock_key.plant.clone()));
             }
             for (co, pl) in &touched_plants {
-                Authorizer::check(actor, Permission::PostStock, co, Some(pl))?;
+                Authorizer::check(actor, Permission::AdjustStock, co, Some(pl))?;
             }
             if posting_date < payload.posting_date {
                 return Err(ErpError::Validation(format!(

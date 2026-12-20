@@ -115,8 +115,17 @@ pub fn export_quickbooks_iif(
         ));
     }
 
-    out.push_str("!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\n");
-    out.push_str("!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\n");
+    let func_ccy = ws.currency();
+    let has_fx = filtered
+        .iter()
+        .any(|e| e.lines.iter().any(|l| l.currency != func_ccy));
+    if has_fx {
+        out.push_str("!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\tCURRENCY\tEXCHRATE\n");
+        out.push_str("!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\tCURRENCY\tEXCHRATE\n");
+    } else {
+        out.push_str("!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\n");
+        out.push_str("!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\n");
+    }
     out.push_str("!ENDTRNS\n");
 
     let mut next_row_id: u64 = 1;
@@ -143,17 +152,42 @@ pub fn export_quickbooks_iif(
             .get(&entry.id)
             .map(|s| sanitize_iif_field(s))
             .filter(|s| !s.is_empty());
-        let settled_doc = enrich
+        let settled_docs: Vec<String> = enrich
             .settled_doc_by_je
             .get(&entry.id)
-            .map(|s| sanitize_iif_field(s))
-            .filter(|s| !s.is_empty());
+            .map(|docs| {
+                docs.iter()
+                    .map(|s| sanitize_iif_field(s))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let (trns_type, ordered_lines) = classify_and_order_lines(entry, &catalog, check_no.is_some());
         let date_str = entry.posting_date.format("%m/%d/%Y").to_string();
         let doc_num = check_no
             .or(doc_from_enrich)
             .unwrap_or_else(|| sanitize_iif_field(&entry.id));
+        let entry_tx_ccy = ordered_lines
+            .iter()
+            .find(|l| l.currency != func_ccy)
+            .map(|l| l.currency);
+        let entry_uniform_fx = entry_tx_ccy.is_some_and(|ccy| {
+            ordered_lines.iter().all(|l| l.currency == ccy)
+        });
+        let entry_fx_rate = if entry_uniform_fx {
+            ordered_lines.iter().find_map(|l| {
+                let tx_mag = (l.debit - l.credit).abs();
+                let fn_mag = (l.functional_debit - l.functional_credit).abs();
+                if tx_mag > Decimal::ZERO {
+                    Some((fn_mag / tx_mag).round_dp(6).normalize())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
 
         for (idx, line) in ordered_lines.iter().enumerate() {
             let tag = if idx == 0 { "TRNS" } else { "SPL" };
@@ -169,7 +203,11 @@ pub fn export_quickbooks_iif(
                 .and_then(|d| d.enterprise.as_deref().or(d.class.as_deref()))
                 .map(sanitize_iif_field)
                 .unwrap_or_default();
-            let signed_amount = line.functional_debit - line.functional_credit;
+            let signed_amount = if entry_uniform_fx {
+                line.debit - line.credit
+            } else {
+                line.functional_debit - line.functional_credit
+            };
             let amt_str = fmt_money_2(signed_amount);
             let mut memo = sanitize_iif_field(if line.memo.trim().is_empty() {
                 &entry.reference
@@ -178,19 +216,36 @@ pub fn export_quickbooks_iif(
             });
             if idx == 0
                 && matches!(trns_type, "PAYMENT" | "BILLPMT")
-                && let Some(ref target_doc) = settled_doc
-                && !memo.contains(target_doc.as_str())
-                && !doc_num.contains(target_doc.as_str())
+                && !settled_docs.is_empty()
             {
-                if memo.is_empty() {
-                    memo = format!("Payment for {target_doc}");
-                } else {
-                    memo = format!("{memo} [ref:{target_doc}]");
+                let missing: Vec<&str> = settled_docs
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|d| !memo.contains(*d) && !doc_num.contains(*d))
+                    .collect();
+                if !missing.is_empty() {
+                    let joined = missing.join(", ");
+                    if memo.is_empty() {
+                        memo = format!("Payment for {joined}");
+                    } else {
+                        memo = format!("{memo} [ref:{joined}]");
+                    }
                 }
             }
-            out.push_str(&format!(
-                "{tag}\t{row_id}\t{trns_type}\t{date_str}\t{acct_name}\t{payee}\t{class_name}\t{amt_str}\t{doc_num}\t{memo}\n"
-            ));
+            if has_fx {
+                let (ccy_col, rate_col) = if let (Some(tx_c), Some(rate)) = (entry_tx_ccy.filter(|_| entry_uniform_fx), entry_fx_rate) {
+                    (tx_c.as_str().to_string(), rate.to_string())
+                } else {
+                    (String::new(), String::new())
+                };
+                out.push_str(&format!(
+                    "{tag}\t{row_id}\t{trns_type}\t{date_str}\t{acct_name}\t{payee}\t{class_name}\t{amt_str}\t{doc_num}\t{memo}\t{ccy_col}\t{rate_col}\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{tag}\t{row_id}\t{trns_type}\t{date_str}\t{acct_name}\t{payee}\t{class_name}\t{amt_str}\t{doc_num}\t{memo}\n"
+                ));
+            }
         }
         out.push_str("ENDTRNS\n");
         transaction_count += 1;
