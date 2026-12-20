@@ -1077,8 +1077,9 @@ pub fn outside_process_send(
         }
     };
 
+    let staging = bomcad_erp_core::StagingEventStore::new(db);
     let out = ops.send_to_outside_process(
-        db,
+        &staging,
         caller.actor,
         OutsideProcessSendInput {
             work_order_id: wo_id,
@@ -1093,13 +1094,13 @@ pub fn outside_process_send(
     )?;
 
     append_journal_entries_to_db(
-        db,
+        &staging,
         &caller.actor.id,
         "ops-sub",
         Some(&out.order.plant),
         &out.journal_entries,
     )?;
-    sync_wo_to_master(db, &ops, &out.order);
+    commit_staged_with_wo_sync(db, staging, &ops, &out.order, None)?;
 
     Ok(OpsOutcome::with_event(
         json!({
@@ -1172,8 +1173,9 @@ pub fn outside_process_receive(
         Decimal::ZERO
     };
 
+    let staging = bomcad_erp_core::StagingEventStore::new(db);
     let out = ops.receive_from_outside_process(
-        db,
+        &staging,
         caller.actor,
         OutsideProcessReceiptInput {
             work_order_id: wo_id,
@@ -1189,20 +1191,28 @@ pub fn outside_process_receive(
     )?;
 
     append_journal_entries_to_db(
-        db,
+        &staging,
         &caller.actor.id,
         "ops-sub",
         Some(&out.order.plant),
         &out.journal_entries,
     )?;
-    sync_wo_to_master(db, &ops, &out.order);
-    let _ = db.with_writer_tx(|tx| {
+    let (staged_events, expected_versions) = staging.into_parts()?;
+    let checks: Vec<(&str, &str, u64)> = expected_versions
+        .iter()
+        .map(|((kind, id), ver)| (kind.as_str(), id.as_str(), *ver))
+        .collect();
+    db.with_writer_tx(|tx| {
+        if !staged_events.is_empty() {
+            TenantDb::append_expected_in_tx(tx, &checks, &staged_events)?;
+        }
+        crate::service::hydration::sync_wo_to_master_in_tx(tx, &ops, &out.order)?;
         if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, wo_id_str)? {
             stored.data.actual_outside_cost += service_cost;
-            let _ = MasterStore::update(tx, &stored.data, stored.version);
+            MasterStore::update(tx, &stored.data, stored.version)?;
         }
         Ok(())
-    });
+    })?;
 
     Ok(OpsOutcome::with_event(
         json!({
@@ -1490,25 +1500,40 @@ pub fn scrap_remake(
             *fixed_materials.entry(component.part_id).or_insert(Decimal::ZERO) += component.qty_fixed;
         }
     }
-    let out = ops.record_scrap_and_remake(db, caller.actor, &req.work_order_id, &fixed_materials, req.input)?;
+    let staging = bomcad_erp_core::StagingEventStore::new(db);
+    let out = ops.record_scrap_and_remake(
+        &staging,
+        caller.actor,
+        &req.work_order_id,
+        &fixed_materials,
+        req.input,
+    )?;
 
     append_journal_entries_to_db(
-        db,
+        &staging,
         &caller.actor.id,
         "ops-scrap",
         Some(&out.order.plant),
         &out.journal_entries,
     )?;
 
-    let _ = db.with_writer_tx(|tx| {
+    let (staged_events, expected_versions) = staging.into_parts()?;
+    let checks: Vec<(&str, &str, u64)> = expected_versions
+        .iter()
+        .map(|((kind, id), ver)| (kind.as_str(), id.as_str(), *ver))
+        .collect();
+    db.with_writer_tx(|tx| {
+        if !staged_events.is_empty() {
+            TenantDb::append_expected_in_tx(tx, &checks, &staged_events)?;
+        }
         if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, out.order.id.as_str())? {
             stored.data.qty_scrapped = out.order.scrapped_qty;
             stored.data.qty_remake = out.summary.qty_remake;
             stored.data.actual_scrap_cost += out.record.accrued_wip_written_off;
-            let _ = MasterStore::update(tx, &stored.data, stored.version);
+            MasterStore::update(tx, &stored.data, stored.version)?;
         }
         Ok(())
-    });
+    })?;
 
     Ok(OpsOutcome::with_event(
         json!({

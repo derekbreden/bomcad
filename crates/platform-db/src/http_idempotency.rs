@@ -108,7 +108,8 @@ pub(crate) fn bind_committed_events_in_tx(
     };
 
     if status == "completed"
-        || (status == "committed" && stored_attempt.as_deref() != Some(active.attempt_id.as_str()))
+        || ((status == "committed" || status == "in_flight")
+            && stored_attempt.as_deref() != Some(active.attempt_id.as_str()))
     {
         return Err(ErpError::ConcurrencyConflict {
             aggregate: format!("http_idempotency:{}", scope.key),
@@ -143,7 +144,8 @@ pub(crate) fn bind_committed_events_in_tx(
              committed_aggregate_type = ?7,
              committed_aggregate_id = ?8
          WHERE actor_id = ?1 AND method = ?2 AND path_query = ?3 AND idem_key = ?4
-           AND (status = 'in_flight' OR (status = 'committed' AND attempt_id = ?5))",
+           AND attempt_id = ?5
+           AND (status = 'in_flight' OR status = 'committed')",
         params![
             scope.actor_id,
             scope.method,
@@ -362,43 +364,153 @@ impl TenantDb {
     }
 
     /// Marks an `in_flight` or `committed` idempotency slot completed and persists the response for future replays.
+    /// When `attempt_id` is `Some`, only completes the row if it still belongs to that attempt (or is already committed).
     pub fn finish_http_idempotency(
         &self,
         scope: &HttpIdempotencyScope,
+        attempt_id: Option<&str>,
         status: u16,
         content_type: Option<&str>,
         body: &[u8],
     ) -> ErpResult<()> {
         self.with_writer_tx(|tx| {
-            tx.execute(
-                "UPDATE http_idempotency
-                 SET status = 'completed', response_status = ?5, content_type = ?6, response_body = ?7
-                 WHERE actor_id = ?1 AND method = ?2 AND path_query = ?3 AND idem_key = ?4",
+            let updated = match attempt_id {
+                Some(aid) => tx.execute(
+                    "UPDATE http_idempotency
+                     SET status = 'completed', response_status = ?5, content_type = ?6, response_body = ?7
+                     WHERE actor_id = ?1 AND method = ?2 AND path_query = ?3 AND idem_key = ?4
+                       AND attempt_id = ?8",
+                    params![
+                        scope.actor_id,
+                        scope.method,
+                        scope.path_query,
+                        scope.key,
+                        i64::from(status),
+                        content_type,
+                        body,
+                        aid,
+                    ],
+                )?,
+                None => tx.execute(
+                    "UPDATE http_idempotency
+                     SET status = 'completed', response_status = ?5, content_type = ?6, response_body = ?7
+                     WHERE actor_id = ?1 AND method = ?2 AND path_query = ?3 AND idem_key = ?4
+                       AND status = 'committed'",
+                    params![
+                        scope.actor_id,
+                        scope.method,
+                        scope.path_query,
+                        scope.key,
+                        i64::from(status),
+                        content_type,
+                        body,
+                    ],
+                )?,
+            };
+            if updated == 0 && attempt_id.is_some() {
+                return Err(ErpError::ConcurrencyConflict {
+                    aggregate: format!("http_idempotency:{}", scope.key),
+                    expected: 0,
+                    actual: 1,
+                });
+            }
+            Ok(())
+        })
+    }
+
+    /// Releases an `in_flight` idempotency slot owned by `attempt_id` (on 5xx server failure or
+    /// cancelled task) so the caller can safely retry with the same key. Never removes a successor
+    /// attempt's claim after lease takeover or any `committed`/`completed` row.
+    pub fn abort_http_idempotency(
+        &self,
+        scope: &HttpIdempotencyScope,
+        attempt_id: &str,
+    ) -> ErpResult<bool> {
+        self.with_writer_tx(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM http_idempotency
+                 WHERE actor_id = ?1 AND method = ?2 AND path_query = ?3 AND idem_key = ?4
+                   AND status = 'in_flight' AND attempt_id = ?5",
                 params![
                     scope.actor_id,
                     scope.method,
                     scope.path_query,
                     scope.key,
-                    i64::from(status),
-                    content_type,
-                    body,
+                    attempt_id,
                 ],
             )?;
-            Ok(())
+            Ok(deleted > 0)
         })
     }
+}
 
-    /// Releases an `in_flight` idempotency slot (on 5xx server failure or cancelled task) so the
-    /// caller can safely retry with the same key. Never removes a `committed` or `completed` row.
-    pub fn abort_http_idempotency(&self, scope: &HttpIdempotencyScope) -> ErpResult<()> {
-        self.with_writer_tx(|tx| {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_attempt_abort_and_finish_cannot_release_or_overwrite_successor_claim() {
+        let db = TenantDb::open_in_memory().unwrap();
+        let scope = HttpIdempotencyScope {
+            actor_id: "clerk-1".into(),
+            method: "POST".into(),
+            path_query: "/api/books/ops".into(),
+            key: "idem-race-1".into(),
+        };
+        let hash = "a".repeat(64);
+
+        assert!(matches!(
+            db.begin_http_idempotency_attempt(&scope, &hash, "attempt-a", 60)
+                .unwrap(),
+            HttpIdempotencyClaim::Acquired
+        ));
+        // Age attempt-a's lease so attempt-b takes over the slot.
+        db.with_writer_tx(|tx| {
             tx.execute(
-                "DELETE FROM http_idempotency
-                 WHERE actor_id = ?1 AND method = ?2 AND path_query = ?3 AND idem_key = ?4
-                   AND status = 'in_flight'",
-                params![scope.actor_id, scope.method, scope.path_query, scope.key],
+                "UPDATE http_idempotency SET created_at = '2020-01-01T00:00:00Z' WHERE idem_key = ?1",
+                params![scope.key],
             )?;
             Ok(())
         })
+        .unwrap();
+        assert!(matches!(
+            db.begin_http_idempotency_attempt(&scope, &hash, "attempt-b", 60)
+                .unwrap(),
+            HttpIdempotencyClaim::Acquired
+        ));
+
+        // Stale attempt-a abort must NOT delete attempt-b's active lock.
+        assert!(!db.abort_http_idempotency(&scope, "attempt-a").unwrap());
+        // Stale attempt-a finish must fail with concurrency conflict.
+        assert!(
+            db.finish_http_idempotency(&scope, Some("attempt-a"), 200, None, b"stale")
+                .is_err()
+        );
+        // Attempt-c still sees attempt-b as in-flight.
+        assert!(matches!(
+            db.begin_http_idempotency_attempt(&scope, &hash, "attempt-c", 60)
+                .unwrap(),
+            HttpIdempotencyClaim::InFlight
+        ));
+
+        // Active owner attempt-b finishes cleanly and future callers replay its response.
+        db.finish_http_idempotency(
+            &scope,
+            Some("attempt-b"),
+            200,
+            Some("application/json"),
+            br#"{"ok":true}"#,
+        )
+        .unwrap();
+        match db
+            .begin_http_idempotency_attempt(&scope, &hash, "attempt-d", 60)
+            .unwrap()
+        {
+            HttpIdempotencyClaim::Replay(r) => {
+                assert_eq!(r.status, 200);
+                assert_eq!(r.body, br#"{"ok":true}"#);
+            }
+            other => panic!("expected Replay, got {other:?}"),
+        }
     }
 }

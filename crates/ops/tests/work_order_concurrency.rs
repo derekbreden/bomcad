@@ -268,3 +268,185 @@ fn concurrent_work_order_releases_never_exceed_available_stock_and_rollback_atom
     assert!(master_rec.is_none());
     let _ = std::fs::remove_dir_all(&td);
 }
+
+#[test]
+fn phantom_bom_cycle_and_missing_effective_phantom_bom_fail_work_order_creation() {
+    let uniq = format!(
+        "bomcad_wo_phantom_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let td = std::env::temp_dir().join(uniq);
+    std::fs::create_dir_all(&td).expect("create temp dir");
+    let db = setup_trial_db(&td, "phantom.sqlite");
+    let co = CompanyCode::new("US01");
+
+    let line = |part: &str, qty: i64, is_phantom: bool| BomLineRecord {
+        component_item_id: PartId::new(part),
+        qty_per: Decimal::from(qty),
+        unit: Unit::Ea,
+        is_phantom,
+        is_optional: false,
+        operation_seq: None,
+        effective_from: None,
+        effective_to: None,
+        fixed_qty: false,
+        component_scrap_pct: Decimal::ZERO,
+        alt_group: None,
+        usage_probability_pct: Some(Decimal::from(100)),
+        is_co_product: false,
+        is_by_product: false,
+    };
+
+    db.with_writer_tx(|tx| {
+        for (id, kind) in [
+            ("ASM-MISSING-PH", ItemKind::Manufactured),
+            ("PH-NO-BOM", ItemKind::Phantom),
+            ("ASM-CYC", ItemKind::Manufactured),
+            ("PH-CYC-A", ItemKind::Phantom),
+            ("PH-CYC-B", ItemKind::Phantom),
+        ] {
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new(id),
+                    company: co.clone(),
+                    sku: id.into(),
+                    name: id.into(),
+                    description: String::new(),
+                    kind,
+                    base_unit: Unit::Ea,
+                    uom_conversions: vec![],
+                    standard_unit_cost_6dp: Decimal::from(10),
+                    default_sell_price: Decimal::from(50),
+                    revenue_account: None,
+                    cogs_account: None,
+                    inventory_account: None,
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: Some("fifo".into()),
+                    plant_mrp: BTreeMap::new(),
+                    revision: Some(Revision::new("A")),
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: None,
+                },
+            )?;
+        }
+        MasterStore::create(
+            tx,
+            &BomRecord {
+                id: "BOM-MISSING-PH".into(),
+                company: co.clone(),
+                plant_id: PlantId::new("P100"),
+                parent_item_id: PartId::new("ASM-MISSING-PH"),
+                revision: Revision::new("A"),
+                alt_bom: "01".into(),
+                valid_from: None,
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![line("PH-NO-BOM", 1, true)],
+            },
+        )?;
+        MasterStore::create(
+            tx,
+            &BomRecord {
+                id: "BOM-CYC-TOP".into(),
+                company: co.clone(),
+                plant_id: PlantId::new("P100"),
+                parent_item_id: PartId::new("ASM-CYC"),
+                revision: Revision::new("A"),
+                alt_bom: "01".into(),
+                valid_from: None,
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![line("PH-CYC-A", 1, true)],
+            },
+        )?;
+        MasterStore::create(
+            tx,
+            &BomRecord {
+                id: "BOM-CYC-A".into(),
+                company: co.clone(),
+                plant_id: PlantId::new("P100"),
+                parent_item_id: PartId::new("PH-CYC-A"),
+                revision: Revision::new("A"),
+                alt_bom: "01".into(),
+                valid_from: None,
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![line("PH-CYC-B", 1, true)],
+            },
+        )?;
+        MasterStore::create(
+            tx,
+            &BomRecord {
+                id: "BOM-CYC-B".into(),
+                company: co.clone(),
+                plant_id: PlantId::new("P100"),
+                parent_item_id: PartId::new("PH-CYC-B"),
+                revision: Revision::new("A"),
+                alt_bom: "01".into(),
+                valid_from: None,
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![line("PH-CYC-A", 1, true)],
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let admin = Actor::system_admin("planner");
+    let caller = OpsCaller {
+        actor: &admin,
+        is_agent: false,
+    };
+
+    let missing_err = create_work_order(
+        &db,
+        caller,
+        serde_json::from_value(json!({
+            "id": "WO-MISS-PH",
+            "company": "US01",
+            "plant_id": "P100",
+            "item_id": "ASM-MISSING-PH",
+            "qty_ordered": "1",
+            "start_date": "2026-12-14",
+            "due_date": "2026-12-20",
+            "auto_release": false
+        }))
+        .unwrap(),
+    )
+    .expect_err("missing phantom BOM must reject WO creation");
+    assert!(
+        missing_err.to_string().contains("no effective BOM"),
+        "{missing_err}"
+    );
+
+    let cyc_err = create_work_order(
+        &db,
+        caller,
+        serde_json::from_value(json!({
+            "id": "WO-CYC-PH",
+            "company": "US01",
+            "plant_id": "P100",
+            "item_id": "ASM-CYC",
+            "qty_ordered": "1",
+            "start_date": "2026-12-14",
+            "due_date": "2026-12-20",
+            "auto_release": false
+        }))
+        .unwrap(),
+    )
+    .expect_err("cyclic phantom BOM must reject WO creation");
+    assert!(
+        cyc_err.to_string().contains("Cyclic phantom BOM"),
+        "{cyc_err}"
+    );
+    let _ = std::fs::remove_dir_all(&td);
+}

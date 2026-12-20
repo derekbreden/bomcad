@@ -189,6 +189,7 @@ impl MigrationEngine {
             actor_id: actor.id.clone(),
             as_of_date,
             expected_tb,
+            ..Default::default()
         };
 
         let mut merged_files = req.files.clone();

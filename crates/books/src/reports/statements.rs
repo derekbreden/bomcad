@@ -169,7 +169,12 @@ pub fn financial_statements(
             || (lower_name.contains("stripe") && lower_name.contains("fee"))
             || (!is_ag_farm
                 && code.as_str() == small_biz_accounts::PROCESSOR_FEES
-                && !lower_name.contains("insurance"));
+                && (lower_name.is_empty()
+                    || lower_name.contains("fee")
+                    || lower_name.contains("merchant")
+                    || lower_name.contains("card")
+                    || lower_name.contains("processor")
+                    || lower_name.contains("processing")));
         if is_processor_fee_acct {
             processor_fees += *amt;
         }
@@ -180,8 +185,12 @@ pub fn financial_statements(
             || lower_name.contains("bank service")
             || (!is_ag_farm
                 && code.as_str() == small_biz_accounts::BANK_FEES
-                && !lower_name.contains("interest")
-                && !lower_name.contains("mortgage"));
+                && (lower_name.is_empty()
+                    || lower_name.contains("fee")
+                    || lower_name.contains("bank")
+                    || lower_name.contains("wire")
+                    || lower_name.contains("service")
+                    || lower_name.contains("charge")));
         if is_bank_fee_acct {
             bank_fees += *amt;
         }

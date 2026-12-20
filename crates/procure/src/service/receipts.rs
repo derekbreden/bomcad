@@ -58,6 +58,8 @@ pub struct ReceivePoRequest {
     #[serde(default)]
     pub delivery_note: Option<String>,
     #[serde(default)]
+    pub fx_rate_to_functional: Option<String>,
+    #[serde(default)]
     pub force_direct_expense: bool,
     pub lines: Vec<ReceivePoLineInput>,
 }
@@ -195,13 +197,25 @@ pub fn receive_po(
             ..Default::default()
         })?
         .len() as u64;
+    let receipt_fx_rate = parse_decimal_opt(
+        req.fx_rate_to_functional.as_deref(),
+        "fx_rate_to_functional",
+    )?;
+    if let Some(r) = receipt_fx_rate
+        && r <= Decimal::ZERO
+    {
+        return Err(ProcureServiceError::Validation(
+            "fx_rate_to_functional must be positive".into(),
+        ));
+    }
+    let effective_fx_rate = receipt_fx_rate.unwrap_or(po.fx_rate_to_functional);
     let staging = bomcad_erp_core::StagingEventStore::new(db);
     let (receipt, po_je) = po.receive_goods(
         GoodsReceiptRequest {
             gr_id: gr_id.clone(),
             receipt_date,
             delivery_note: req.delivery_note,
-            fx_rate_to_functional: None,
+            fx_rate_to_functional: receipt_fx_rate,
             lines: gr_lines,
         },
         caller.actor,
@@ -396,7 +410,7 @@ pub fn receive_po(
             dest_bucket: None,
             unit_cost: Some(gl.unit_price),
             currency: Some(po.currency),
-            fx_rate: Some(po.fx_rate_to_functional),
+            fx_rate: Some(effective_fx_rate),
             lot_id: gl.lot_id.clone(),
             serial_no: None,
             reference: format!("GR:{gr_id}"),

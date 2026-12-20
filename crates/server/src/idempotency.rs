@@ -242,6 +242,7 @@ async fn recover_committed_response(
         .map(ToString::to_string);
     let _ = db.finish_http_idempotency(
         scope,
+        None,
         parts.status.as_u16(),
         content_type.as_deref(),
         &bytes,
@@ -297,6 +298,7 @@ pub(crate) fn extract_idempotency_key(headers: &HeaderMap) -> Result<Option<Stri
 struct InFlightGuard {
     db: Arc<TenantDb>,
     scope: HttpIdempotencyScope,
+    attempt_id: String,
     active: bool,
 }
 
@@ -309,7 +311,7 @@ impl InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = self.db.abort_http_idempotency(&self.scope);
+            let _ = self.db.abort_http_idempotency(&self.scope, &self.attempt_id);
         }
     }
 }
@@ -394,6 +396,7 @@ where
     let mut guard = InFlightGuard {
         db: Arc::clone(&db),
         scope: scope.clone(),
+        attempt_id: attempt_id.clone(),
         active: true,
     };
 
@@ -402,13 +405,13 @@ where
         inner: invoke(rebuilt_req),
         active: ActiveHttpIdempotency {
             scope: scope.clone(),
-            attempt_id,
+            attempt_id: attempt_id.clone(),
         },
     }
     .await;
     let status = response.status();
     if status.is_server_error() {
-        let _ = db.abort_http_idempotency(&scope);
+        let _ = db.abort_http_idempotency(&scope, &attempt_id);
         guard.defuse();
         return response;
     }
@@ -417,7 +420,7 @@ where
     let resp_bytes = match to_bytes(resp_body, MAX_BUFFERED_BODY_BYTES).await {
         Ok(b) => b,
         Err(_) => {
-            let _ = db.abort_http_idempotency(&scope);
+            let _ = db.abort_http_idempotency(&scope, &attempt_id);
             guard.defuse();
             return ApiError::internal("failed to buffer idempotent response").into_response();
         }
@@ -430,11 +433,12 @@ where
 
     if let Err(err) = db.finish_http_idempotency(
         &scope,
+        Some(&attempt_id),
         status.as_u16(),
         content_type.as_deref(),
         &resp_bytes,
     ) {
-        let _ = db.abort_http_idempotency(&scope);
+        let _ = db.abort_http_idempotency(&scope, &attempt_id);
         guard.defuse();
         return ApiError::from(err).into_response();
     }

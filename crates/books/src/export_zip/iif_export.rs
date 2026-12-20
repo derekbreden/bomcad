@@ -296,33 +296,46 @@ fn build_stock_layers_csv(
     let items_by_id: BTreeMap<String, bomcad_master::ItemRecord> = ws
         .store()
         .with_reader(|conn| {
-            let has_items: bool = conn
+            let has_entities: bool = conn
                 .query_row(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'master_items' LIMIT 1",
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'master_entities' LIMIT 1",
                     [],
                     |_| Ok(true),
                 )
                 .unwrap_or(false);
-            if !has_items {
+            if !has_entities {
                 return Ok(Vec::new());
             }
-            let page = bomcad_master::MasterStore::list::<bomcad_master::ItemRecord>(
-                conn,
-                &bomcad_master::ListQuery {
-                    company: Some(ws.company().as_str().to_string()),
-                    include_archived: true,
-                    limit: None,
-                    ..Default::default()
-                },
-            )?;
-            Ok(page.items.into_iter().map(|s| s.data).collect())
-        })
-        .unwrap_or_default()
+            let mut all_items = Vec::new();
+            let mut offset = 0usize;
+            const PAGE_SIZE: usize = 500;
+            loop {
+                let page = bomcad_master::MasterStore::list::<bomcad_master::ItemRecord>(
+                    conn,
+                    &bomcad_master::ListQuery {
+                        company: Some(ws.company().as_str().to_string()),
+                        include_archived: true,
+                        limit: Some(PAGE_SIZE),
+                        offset,
+                        ..Default::default()
+                    },
+                )?;
+                let fetched = page.items.len();
+                all_items.extend(page.items.into_iter().map(|s| s.data));
+                offset += fetched;
+                if fetched == 0 || (offset as u64) >= page.total {
+                    break;
+                }
+            }
+            Ok(all_items)
+        })?
         .into_iter()
         .map(|it| (it.id.as_str().to_string(), it))
         .collect();
 
-    let mut rows: Vec<(String, String, String, NaiveDate, String, [String; 15])> = Vec::new();
+    let mut rows: Vec<(String, String, String, NaiveDate, String, [String; 16])> = Vec::new();
+    let mut exported_part_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut open_layer_count = 0usize;
     for pos in ledger.positions() {
         let item = items_by_id.get(pos.key.part_id.as_str());
         let sku = item
@@ -347,6 +360,8 @@ fn build_stock_layers_csv(
             if layer.remaining_qty <= Decimal::ZERO {
                 continue;
             }
+            exported_part_ids.insert(pos.key.part_id.as_str().to_string());
+            open_layer_count += 1;
             let inv_class = match layer.inventory_class.unwrap_or(pos.inventory_class) {
                 bomcad_ledger::InventoryClass::Raw => "raw",
                 bomcad_ledger::InventoryClass::Wip => "wip",
@@ -360,6 +375,7 @@ fn build_stock_layers_csv(
                 rec_date,
                 layer.layer_id.clone(),
                 [
+                    layer.layer_id.clone(),
                     pos.key.part_id.as_str().to_string(),
                     sku.clone(),
                     name.clone(),
@@ -389,6 +405,44 @@ fn build_stock_layers_csv(
             ));
         }
     }
+    // Also preserve catalog metadata (name, SKU, standard cost, selling price) for sold-out items.
+    let fallback_date = as_of.unwrap_or_else(|| chrono::Utc::now().date_naive());
+    for (part_id, item) in &items_by_id {
+        if exported_part_ids.contains(part_id) {
+            continue;
+        }
+        let unit_str = serde_json::to_value(item.base_unit)
+            .ok()
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "ea".to_string());
+        rows.push((
+            part_id.clone(),
+            String::new(),
+            String::new(),
+            fallback_date,
+            format!("CATALOG-{part_id}"),
+            [
+                format!("CATALOG-{part_id}"),
+                part_id.clone(),
+                item.sku.clone(),
+                item.name.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                fallback_date.to_string(),
+                unit_str,
+                "0".to_string(),
+                item.standard_unit_cost_6dp.normalize().to_string(),
+                "0.00".to_string(),
+                item.valuation_method
+                    .clone()
+                    .unwrap_or_else(|| "fifo".to_string()),
+                "raw".to_string(),
+                fmt_money_2(item.default_sell_price),
+            ],
+        ));
+    }
     if rows.is_empty() {
         return Ok((0, None));
     }
@@ -401,6 +455,7 @@ fn build_stock_layers_csv(
     });
     let mut wtr = csv::Writer::from_writer(Vec::new());
     wtr.write_record([
+        "layer_id",
         "part_id",
         "sku",
         "name",
@@ -418,7 +473,6 @@ fn build_stock_layers_csv(
         "default_sell_price",
     ])
     .map_err(|e| ErpError::Storage(format!("stock layers csv header error: {e}")))?;
-    let count = rows.len();
     for (_, _, _, _, _, rec) in rows {
         wtr.write_record(&rec)
             .map_err(|e| ErpError::Storage(format!("stock layers csv row error: {e}")))?;
@@ -428,7 +482,7 @@ fn build_stock_layers_csv(
         .map_err(|e| ErpError::Storage(format!("stock layers csv flush error: {e}")))?;
     let text = String::from_utf8(bytes)
         .map_err(|e| ErpError::Storage(format!("stock layers csv utf8 error: {e}")))?;
-    Ok((count, Some(text)))
+    Ok((open_layer_count, Some(text)))
 }
 
 fn sanitize_iif_field(raw: &str) -> String {

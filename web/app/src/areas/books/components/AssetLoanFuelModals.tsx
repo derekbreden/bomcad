@@ -89,8 +89,11 @@ export function RegisterFixedAssetModal({
   const [name, setName] = useState("");
   const [category, setCategory] = useState("equipment");
   const [inServiceDate, setInServiceDate] = useState(todayIsoDate);
+  const [acquisitionDate, setAcquisitionDate] = useState("");
   const [costBasis, setCostBasis] = useState("45000.00");
   const [salvageValue, setSalvageValue] = useState("0.00");
+  const [openingAccumDepr, setOpeningAccumDepr] = useState("");
+  const [openingDeprThroughYear, setOpeningDeprThroughYear] = useState("");
   const [method, setMethod] = useState("macrs7");
   const [decliningBalancePct, setDecliningBalancePct] = useState<150 | 200>(() =>
     defaultDecliningBalancePct("macrs7", todayIsoDate(), isAgFarm),
@@ -114,6 +117,9 @@ export function RegisterFixedAssetModal({
     if (!open) return;
     const today = todayIsoDate();
     setAssetId(`FA-${today.replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
+    setAcquisitionDate("");
+    setOpeningAccumDepr("");
+    setOpeningDeprThroughYear("");
     setAssetAccountTouched(false);
     setDbPctTouched(false);
     setAssetAccount(resolveDefaultAssetAccount(category));
@@ -173,8 +179,15 @@ export function RegisterFixedAssetModal({
       name: name.trim(),
       category,
       in_service_date: inServiceDate,
+      ...(acquisitionDate.trim() ? { acquisition_date: acquisitionDate.trim() } : {}),
       cost_basis: basisNum.toFixed(2),
       salvage_value: parseDecimal(salvageValue).toFixed(2),
+      ...(openingAccumDepr.trim()
+        ? { opening_accumulated_depreciation: parseDecimal(openingAccumDepr).toFixed(2) }
+        : {}),
+      ...(openingDeprThroughYear.trim() && Number.isFinite(Number(openingDeprThroughYear))
+        ? { opening_depreciated_through_year: Math.trunc(Number(openingDeprThroughYear)) }
+        : {}),
       method,
       ...(supportsDecliningBalanceRate
         ? { declining_balance_pct: is15Or20Yr ? 150 : decliningBalancePct }
@@ -408,6 +421,45 @@ export function RegisterFixedAssetModal({
               className="input mono"
               value={serialOrVin}
               onChange={(e) => setSerialOrVin(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="fa-acq-date">Acquisition Date (Optional)</label>
+            <input
+              id="fa-acq-date"
+              type="date"
+              className="input mono"
+              value={acquisitionDate}
+              onChange={(e) => setAcquisitionDate(e.target.value)}
+              data-testid="asset-acquisition-date-input"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fa-open-accum">Prior Accum. Depreciation ($)</label>
+            <input
+              id="fa-open-accum"
+              className="input mono num"
+              placeholder="0.00 (migrated asset)"
+              value={openingAccumDepr}
+              onChange={(e) => setOpeningAccumDepr(e.target.value)}
+              data-testid="asset-opening-accum-input"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="fa-open-thru">Depreciated Through Year</label>
+            <input
+              id="fa-open-thru"
+              type="number"
+              min={1980}
+              max={2100}
+              className="input mono"
+              placeholder="e.g. 2025"
+              value={openingDeprThroughYear}
+              onChange={(e) => setOpeningDeprThroughYear(e.target.value)}
+              data-testid="asset-opening-through-year-input"
             />
           </div>
         </div>

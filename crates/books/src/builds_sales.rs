@@ -2569,7 +2569,52 @@ pub fn record_processor_payout(
     let catalog = load_accounts_catalog(ws)?;
     let bank_acct = require_active_account(&catalog, &req.bank_account)?;
     let proc_acct = require_active_account(&catalog, &req.processor_account)?;
-    let fee_acct = require_active_account(&catalog, &req.fee_account)?;
+    let fee_amt = round_ccy(req.fee_amount.abs(), ccy);
+    let fee_acct = {
+        let is_fee_name = |name: &str| {
+            let l = name.to_ascii_lowercase();
+            l.is_empty()
+                || l.contains("fee")
+                || l.contains("merchant")
+                || l.contains("processing")
+                || l.contains("processor")
+                || l.contains("card")
+                || l.contains("stripe")
+                || l.contains("square")
+                || l.contains("bank")
+                || l.contains("charge")
+        };
+        let requested = req.fee_account.trim();
+        let candidate = require_active_account(&catalog, requested)?;
+        if fee_amt > Decimal::ZERO
+            && requested == small_biz_accounts::PROCESSOR_FEES
+            && !is_fee_name(&candidate.name)
+        {
+            if let Some(found) = catalog.values().find(|a| {
+                a.active
+                    && a.account_type == AccountType::Expense
+                    && !a.name.trim().is_empty()
+                    && {
+                        let l = a.name.to_ascii_lowercase();
+                        l.contains("processing fee")
+                            || l.contains("processor fee")
+                            || l.contains("merchant fee")
+                            || (l.contains("stripe") && l.contains("fee"))
+                            || (l.contains("card") && l.contains("fee"))
+                    }
+            }) {
+                found.clone()
+            } else {
+                return Err(ErpError::Validation(format!(
+                    "Account {} ('{}') is not a payment processing fee account; specify an explicit fee_account or create a Payment Processing Fees expense account before settling card payouts",
+                    candidate.code.as_str(),
+                    candidate.name
+                )));
+            }
+        } else {
+            candidate
+        }
+    };
     let rev_acct = match req
         .direct_revenue_account
         .as_deref()
@@ -2580,7 +2625,6 @@ pub fn record_processor_payout(
         None => AccountCode::from(accounts::PRODUCT_REVENUE),
     };
 
-    let fee_amt = round_ccy(req.fee_amount.abs(), ccy);
     let net_dep = round_ccy(req.net_deposit, ccy);
 
     // Validate and normalize all payout items completely in memory first.

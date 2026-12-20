@@ -341,11 +341,18 @@ pub fn create_po(
         });
     }
 
-    let fx_rate = parse_decimal_opt(
+    let fx_rate = match parse_decimal_opt(
         req.fx_rate_to_functional.as_deref(),
         "fx_rate_to_functional",
-    )?
-    .unwrap_or(Decimal::ONE);
+    )? {
+        Some(r) => r,
+        None if po_currency == functional_currency => Decimal::ONE,
+        None => {
+            return Err(ProcureServiceError::Validation(format!(
+                "fx_rate_to_functional is required when PO currency ({po_currency}) differs from company currency ({functional_currency})"
+            )));
+        }
+    };
     let mut po = PurchaseOrder::draft(
         &po_id,
         company.clone(),
@@ -1773,5 +1780,38 @@ mod tests {
         let ev_po = PurchaseOrder::replay_from_store_for_company(&db, &co, "PO-PULLIN-01")
             .expect("replay PO");
         assert_eq!(ev_po.lines[0].expected_delivery, Some(d(2026, 6, 20)));
+    }
+
+    #[test]
+    fn foreign_currency_po_requires_explicit_fx_rate_and_rejects_defaulting_to_one() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let actor = Actor::system_admin("buyer-1");
+        let caller = ProcureCaller {
+            actor: &actor,
+            display_name: "Buyer One",
+            is_agent: false,
+        };
+        seed_procure_master(&db, &co);
+
+        let mut eur_no_fx = draft_request(None, None);
+        eur_no_fx.id = Some("PO-EUR-NOFX".into());
+        eur_no_fx.currency = Some("EUR".into());
+        eur_no_fx.fx_rate_to_functional = None;
+        let err = create_po(&db, caller, eur_no_fx)
+            .expect_err("foreign currency PO without fx_rate_to_functional must fail closed");
+        assert!(
+            err.to_string().contains("fx_rate_to_functional is required"),
+            "{err}"
+        );
+
+        let mut eur_with_fx = draft_request(None, None);
+        eur_with_fx.id = Some("PO-EUR-OK".into());
+        eur_with_fx.currency = Some("EUR".into());
+        eur_with_fx.fx_rate_to_functional = Some("1.12".into());
+        create_po(&db, caller, eur_with_fx).expect("foreign currency PO with explicit FX succeeds");
+        let ev_po = PurchaseOrder::replay_from_store_for_company(&db, &co, "PO-EUR-OK")
+            .expect("replay EUR PO");
+        assert_eq!(ev_po.fx_rate_to_functional, Decimal::new(112, 2));
     }
 }

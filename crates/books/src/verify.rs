@@ -1136,9 +1136,18 @@ fn check_deposits(
             let mut remaining_total = Decimal::ZERO;
             let mut remaining_by_acct: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
             let mut accounts_to_check: BTreeSet<AccountCode> = BTreeSet::new();
-            accounts_to_check.insert(AccountCode::from(
-                bomcad_erp_core::accounts::DEFERRED_REVENUE,
-            ));
+            let default_dep_code = AccountCode::from(bomcad_erp_core::accounts::DEFERRED_REVENUE);
+            let default_dep_repurposed = accounts.get(&default_dep_code).is_some_and(|acct| {
+                let lower = acct.name.to_ascii_lowercase();
+                (acct.role != AccountRole::DeferredRevenue && acct.role != AccountRole::Other)
+                    || lower.contains("loan")
+                    || lower.contains("note payable")
+                    || lower.contains("mortgage")
+                    || lower.contains("line of credit")
+            });
+            if !default_dep_repurposed {
+                accounts_to_check.insert(default_dep_code);
+            }
             for (code, acct) in accounts {
                 let lower_name = acct.name.to_ascii_lowercase();
                 let is_named_dep = acct.account_type == bomcad_erp_core::AccountType::Liability

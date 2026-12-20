@@ -717,6 +717,7 @@ fn account_number_collisions_preserve_subtypes_due_dates_and_companion_stock_lay
         actor_id: "tester".into(),
         as_of_date: d(2026, 1, 31),
         expected_tb: None,
+        business_profile: None,
     };
 
     // 1. Account number collision (1500 Prepaid Insurance OCASSET, 6520 Spray Chemicals EXP,
@@ -922,4 +923,252 @@ fn account_number_collisions_preserve_subtypes_due_dates_and_companion_stock_lay
     .unwrap();
     assert!(!rep_bad.committed);
     assert!(rep_bad.errors.iter().any(|e| e.contains("differs from imported GL inventory")));
+}
+
+#[test]
+fn iif_export_preserves_over_50_items_sold_out_catalog_and_stock_layers_reimport_is_order_invariant_and_fails_on_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_src = Arc::new(TenantDb::open(dir.path().join("cat_src.sqlite")).unwrap());
+    let src_co = CompanyCode::new("CAT1");
+    db_src
+        .with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::seed_coa_for_profile(tx, src_co.as_str(), BusinessProfile::SmbGeneral)?;
+            let co: bomcad_master::CompanyRecord = serde_json::from_value(serde_json::json!({
+                "company_code": "CAT1",
+                "legal_name": "Maple Spoke 65 Items",
+                "business_profile": "smb_general",
+                "base_currency": "USD"
+            }))
+            .unwrap();
+            MasterStore::create(tx, &co)?;
+            for n in 1..=65 {
+                let id = format!("SKU-{n:03}");
+                let item: ItemRecord = serde_json::from_value(serde_json::json!({
+                    "company": "CAT1",
+                    "id": id,
+                    "sku": format!("BIKE-{n:03}"),
+                    "name": format!("Part Name {n:03}"),
+                    "kind": "purchased",
+                    "base_unit": "ea",
+                    "valuation_method": "fifo",
+                    "standard_unit_cost_6dp": "10.000000",
+                    "default_sell_price": format!("{}.50", 20 + n)
+                }))
+                .unwrap();
+                MasterStore::create(tx, &item)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let admin = bomcad_erp_core::Actor::system_admin("owner");
+    let policy = bomcad_ledger::LedgerPolicy::new(Currency::USD);
+    // Receive stock for 64 of the 65 items (leaving SKU-065 sold-out / 0 on-hand).
+    for n in 1..=64 {
+        let mut req = bomcad_ledger::MovementRequest::goods_receipt_po(
+            src_co.clone(),
+            bomcad_erp_core::PlantId::new("MAIN"),
+            "BIN1",
+            format!("SKU-{n:03}"),
+            bomcad_erp_core::Qty::each(1),
+            dec("10.00"),
+            d(2026, 1, 5),
+            format!("OPEN-{n:03}"),
+        );
+        req.movement_type = bomcad_ledger::MovementType::OpeningStock;
+        bomcad_ledger::LedgerService::post_movement(db_src.as_ref(), &admin, &policy, req).unwrap();
+    }
+
+    let ws_src = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_src),
+        src_co,
+        dir.path().join("cat-att"),
+        Some(BusinessProfile::SmbGeneral),
+    )
+    .unwrap();
+    let exported = export_quickbooks_iif(&ws_src, None, None).unwrap();
+    let csv = exported.stock_layers_csv.as_ref().unwrap();
+    assert!(csv.starts_with("layer_id,part_id,sku,name,"), "missing layer_id column: {csv}");
+    assert!(csv.contains("Part Name 064"), "missing item > 50 in stock-layers export");
+    assert!(csv.contains("Part Name 065"), "missing 0-qty sold-out item in stock-layers export");
+    assert!(csv.contains("85.50"), "missing default_sell_price for item 65");
+
+    let out_iif = dir.path().join("cat.iif");
+    let out_layers = out_iif.with_extension("stock-layers.csv");
+    std::fs::write(&out_iif, &exported.content).unwrap();
+    std::fs::write(&out_layers, csv).unwrap();
+
+    let db_dst = Arc::new(TenantDb::open(dir.path().join("cat_dst.sqlite")).unwrap());
+    let rep = QuickBooksImporter::import_path(
+        &out_iif,
+        &db_dst,
+        &QuickBooksImportOptions {
+            company: CompanyCode::new("CAT2"),
+            commit: true,
+            as_of_date: d(2026, 1, 31),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep.committed, "{rep:#?}");
+    assert_eq!(rep.stock_layers_persisted, 64);
+    let restored_65 = db_dst
+        .with_reader(|c| MasterStore::get::<ItemRecord>(c, "SKU-065"))
+        .unwrap()
+        .expect("sold-out SKU-065 must survive round-trip");
+    assert_eq!(restored_65.data.name, "Part Name 065");
+    assert_eq!(restored_65.data.sku, "BIKE-065");
+    assert_eq!(restored_65.data.default_sell_price, dec("85.50"));
+
+    // Standalone multi-date stock-layers CSV:
+    // 1) Per-date opening GL journals tie out at an intermediate cutoff (2026-01-10) AND have $0 COGS variance.
+    // 2) Re-importing with reversed row order persists 0 new layers (never doubles 15 -> 30).
+    // 3) Mutating 5 x $14 = $70 -> 7 x $10 = $70 fails closed with conflict error.
+    let multi_csv = "\
+part_id,sku,name,plant,storage_location,lot_id,serial_no,received_date,unit,remaining_qty,unit_cost,remaining_value,valuation_method,inventory_class,default_sell_price
+PART-M,PM-1,Valve Body,P1,RAW,LOT-1,,2026-01-05,ea,10,10.00,100.00,fifo,raw,25.00
+PART-M,PM-1,Valve Body,P1,RAW,LOT-2,,2026-01-12,ea,5,14.00,70.00,fifo,raw,25.00
+";
+    let multi_path = dir.path().join("multi.stock-layers.csv");
+    std::fs::write(&multi_path, multi_csv).unwrap();
+    let db_m = Arc::new(TenantDb::open(dir.path().join("multi.sqlite")).unwrap());
+    let m_opts = QuickBooksImportOptions {
+        company: CompanyCode::new("MFG1"),
+        commit: true,
+        as_of_date: d(2026, 1, 31),
+        ..Default::default()
+    };
+    let r1 = QuickBooksImporter::import_path(&multi_path, &db_m, &m_opts).unwrap();
+    assert!(r1.committed, "{r1:#?}");
+    assert_eq!(r1.stock_layers_persisted, 2);
+
+    let ws_m = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_m),
+        CompanyCode::new("MFG1"),
+        dir.path().join("m-att"),
+        Some(BusinessProfile::SmbGeneral),
+    )
+    .unwrap();
+    // Intermediate cutoff 2026-01-10 sees only LOT-1 ($100) in both stock ledger and GL.
+    let zip_mid = build_accountant_zip_bytes_extended(
+        &ws_m,
+        d(2026, 1, 1),
+        d(2026, 1, 10),
+        "smb_general",
+        false,
+    )
+    .expect("intermediate cutoff CPA export must pass");
+    assert!(!zip_mid.zip_bytes.is_empty());
+    let zip_m = build_accountant_zip_bytes_extended(
+        &ws_m,
+        d(2026, 1, 1),
+        d(2026, 1, 31),
+        "smb_general",
+        false,
+    )
+    .unwrap();
+    let files = unpack_zip(&zip_m.zip_bytes);
+    let cogs_csv = String::from_utf8(files["06_cogs_inventory_rollforward.csv"].clone()).unwrap();
+    assert!(
+        cogs_csv.contains("Rollforward vs GL Variance,Reconciliation Check,0.00,"),
+        "expected $0.00 COGS rollforward variance, got:\n{cogs_csv}"
+    );
+    assert!(
+        !cogs_csv.contains("-170.00"),
+        "opening stock must not show -$170.00 COGS variance:\n{cogs_csv}"
+    );
+
+    // Reversed row order must persist 0 new layers (idempotent).
+    let reversed_csv = "\
+part_id,sku,name,plant,storage_location,lot_id,serial_no,received_date,unit,remaining_qty,unit_cost,remaining_value,valuation_method,inventory_class,default_sell_price
+PART-M,PM-1,Valve Body,P1,RAW,LOT-2,,2026-01-12,ea,5,14.00,70.00,fifo,raw,25.00
+PART-M,PM-1,Valve Body,P1,RAW,LOT-1,,2026-01-05,ea,10,10.00,100.00,fifo,raw,25.00
+";
+    let rev_path = dir.path().join("multi-rev.stock-layers.csv");
+    std::fs::write(&rev_path, reversed_csv).unwrap();
+    let r2 = QuickBooksImporter::import_path(&rev_path, &db_m, &m_opts).unwrap();
+    assert!(r2.committed, "{r2:#?}");
+    assert_eq!(r2.stock_layers_persisted, 0, "re-sorted layers must not duplicate");
+
+    // Mutating LOT-2 from 5 x $14 = $70 to 7 x $10 = $70 must fail closed!
+    let mutated_csv = "\
+part_id,sku,name,plant,storage_location,lot_id,serial_no,received_date,unit,remaining_qty,unit_cost,remaining_value,valuation_method,inventory_class,default_sell_price
+PART-M,PM-1,Valve Body,P1,RAW,LOT-1,,2026-01-05,ea,10,10.00,100.00,fifo,raw,25.00
+PART-M,PM-1,Valve Body,P1,RAW,LOT-2,,2026-01-12,ea,7,10.00,70.00,fifo,raw,25.00
+";
+    let mut_path = dir.path().join("multi-mut.stock-layers.csv");
+    std::fs::write(&mut_path, mutated_csv).unwrap();
+    let r3 = QuickBooksImporter::import_path(&mut_path, &db_m, &m_opts).unwrap();
+    assert!(!r3.committed, "mutated stock layer must fail closed: {r3:#?}");
+    assert!(
+        r3.errors.iter().any(|e| e.contains("opening stock layer")),
+        "{r3:#?}"
+    );
+}
+
+#[test]
+fn overlapping_iif_renumbered_trnsid_deduplicates_and_mutated_overlap_fails_source_tb() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("overlap.sqlite")).unwrap());
+    let make_iif = |trns_id: &str, doc_num: &str| {
+        format!(
+            "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n\
+ACCNT\tAg Checking\tBANK\t1100\n\
+ACCNT\tGrain Sales\tINC\t4010\n\
+ACCNT\tCrop Inputs\tEXP\t6100\n\
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n\
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n\
+!ENDTRNS\n\
+TRNS\t{trns_id}\tDEPOSIT\t01/15/2026\tAg Checking\tElevator\t1425.75\t{doc_num}\tCorn delivery\n\
+SPL\t{trns_id}1\tDEPOSIT\t01/15/2026\tGrain Sales\tElevator\t-1425.75\t{doc_num}\tCorn delivery\n\
+ENDTRNS\n"
+        )
+    };
+    let tb_csv = "Account,Debit,Credit\n1100 Ag Checking,1425.75,\n4010 Grain Sales,,1425.75\nTotal,1425.75,1425.75\n";
+
+    let opts = QuickBooksImportOptions {
+        company: CompanyCode::new("FARM1"),
+        commit: true,
+        as_of_date: d(2026, 1, 31),
+        ..Default::default()
+    };
+
+    // 1. Initial import succeeds and auto-detects AgFarm profile from Ag Checking / Grain Sales / Crop Inputs.
+    let d1 = dir.path().join("batch1");
+    std::fs::create_dir_all(&d1).unwrap();
+    std::fs::write(d1.join("jan.iif"), make_iif("101", "BATCH-0124")).unwrap();
+    std::fs::write(d1.join("tb.csv"), tb_csv).unwrap();
+    let r1 = QuickBooksImporter::import_path(&d1, &db, &opts).unwrap();
+    assert!(r1.committed, "{r1:#?}");
+    assert!(r1.source_trial_balance_verified);
+    assert_eq!(r1.journals_persisted, 1);
+    let co = db
+        .with_reader(|c| MasterStore::get::<bomcad_master::CompanyRecord>(c, "FARM1"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(co.data.business_profile, BusinessProfile::AgFarm);
+
+    // 2. Overlapping re-import with renumbered TRNSID (901 instead of 101) deduplicates cleanly
+    //    and never doubles sales to $2,851.50.
+    let d2 = dir.path().join("batch2");
+    std::fs::create_dir_all(&d2).unwrap();
+    std::fs::write(d2.join("jan_overlap.iif"), make_iif("901", "BATCH-0124")).unwrap();
+    std::fs::write(d2.join("tb.csv"), tb_csv).unwrap();
+    let r2 = QuickBooksImporter::import_path(&d2, &db, &opts).unwrap();
+    assert!(r2.committed, "{r2:#?}");
+    assert!(r2.source_trial_balance_verified);
+    assert_eq!(r2.journals_persisted, 0, "renumbered duplicate must not double-post");
+    assert!(r2.warnings.iter().any(|w| w.contains("Skipped overlapping journal")));
+
+    // 3. A different deposit (BATCH-0125) imported against the stale $1,425.75 source TB must fail
+    //    closed because the resulting ledger ($2,851.50) disagrees with the source TB ($1,425.75).
+    let d3 = dir.path().join("batch3");
+    std::fs::create_dir_all(&d3).unwrap();
+    std::fs::write(d3.join("dup_new_doc.iif"), make_iif("902", "BATCH-0125")).unwrap();
+    std::fs::write(d3.join("tb.csv"), tb_csv).unwrap();
+    let r3 = QuickBooksImporter::import_path(&d3, &db, &opts).unwrap();
+    assert!(!r3.committed, "resulting ledger mismatch must fail closed: {r3:#?}");
+    assert!(!r3.source_trial_balance_verified);
+    assert_eq!(r3.source_tie_out_status, "source_trial_balance_mismatch");
 }

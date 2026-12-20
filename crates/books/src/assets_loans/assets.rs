@@ -912,12 +912,31 @@ pub fn preview_depreciation(
             .map(|p| p.accumulated_depreciation)
             .sum();
         let hist = prior_depr_by_asset.get(&asset.asset_id);
-        let is_depreciable = as_of_cost > Decimal::ZERO
+        let opening_accum = asset.opening_accumulated_depreciation.unwrap_or(Decimal::ZERO);
+        let prior_accum = norm_ccy(
+            (opening_accum
+                + hist
+                    .map(|h| h.prior_total_depreciation)
+                    .unwrap_or(Decimal::ZERO)
+                - cleared_partial_accum_as_of)
+                .max(Decimal::ZERO),
+            ccy,
+        );
+        let depreciable_basis = match asset.method {
+            DepreciationMethod::StraightLine => {
+                norm_ccy((as_of_cost - asset.salvage_value).max(Decimal::ZERO), ccy)
+            }
+            _ => as_of_cost,
+        };
+        let is_depreciable = depreciable_basis > Decimal::ZERO
             && !matches!(
                 asset.livestock_class,
                 LivestockClass::RaisedBreeding | LivestockClass::FeederResale
             );
-        if is_depreciable && req.tax_year > asset.in_service_date.year() {
+        if is_depreciable
+            && prior_accum < depreciable_basis
+            && req.tax_year > asset.in_service_date.year()
+        {
             let missing_years: Vec<i32> = (asset.in_service_date.year()..req.tax_year)
                 .filter(|yr| {
                     let covered_by_opening = asset.opening_accumulated_depreciation.is_some()
@@ -935,16 +954,6 @@ pub fn preview_depreciation(
                 )));
             }
         }
-        let opening_accum = asset.opening_accumulated_depreciation.unwrap_or(Decimal::ZERO);
-        let prior_accum = norm_ccy(
-            (opening_accum
-                + hist
-                    .map(|h| h.prior_total_depreciation)
-                    .unwrap_or(Decimal::ZERO)
-                - cleared_partial_accum_as_of)
-                .max(Decimal::ZERO),
-            ccy,
-        );
         let mut as_of_asset = asset.clone();
         as_of_asset.cost_basis = as_of_cost;
         as_of_asset.accumulated_depreciation = prior_accum;

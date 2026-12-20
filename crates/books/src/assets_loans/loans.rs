@@ -1090,7 +1090,13 @@ pub(super) fn scheduled_rows(loan: &LoanRecord, limit: u32) -> ErpResult<Vec<Amo
     let n = loan
         .term_periods
         .filter(|&t| t > 0)
-        .unwrap_or_else(|| total_months.div_ceil(months_per_period).max(1));
+        .unwrap_or_else(|| {
+            let mut periods = total_months.div_ceil(months_per_period).max(1);
+            if add_months(loan.origination_date, periods * months_per_period) < loan.maturity_date {
+                periods += 1;
+            }
+            periods
+        });
 
     let ppy = Decimal::from(loan.payment_frequency.periods_per_year());
     let periodic_rate = loan.apr_percent / Decimal::from(100) / ppy;
@@ -1123,14 +1129,29 @@ pub(super) fn scheduled_rows(loan: &LoanRecord, limit: u32) -> ErpResult<Vec<Amo
     let mut rows = Vec::new();
     let mut balance = round_ccy(principal, Currency::USD);
     let mut cum_interest = Decimal::ZERO;
+    let mut prev_date = loan.origination_date;
 
     for period in 1..=n.min(limit) {
         if balance <= Decimal::ZERO {
             break;
         }
-        let due_date = add_months(loan.origination_date, period * months_per_period);
-        let interest = round_ccy(balance * periodic_rate, Currency::USD);
-        let (principal_part, sched_pmt) = if period == n {
+        let raw_due_date = add_months(loan.origination_date, period * months_per_period);
+        let clamped_to_maturity = raw_due_date > loan.maturity_date;
+        let due_date = if clamped_to_maturity {
+            loan.maturity_date
+        } else {
+            raw_due_date
+        };
+        let is_final = period == n || due_date >= loan.maturity_date;
+        let period_rate = if clamped_to_maturity {
+            let full_days = (raw_due_date - prev_date).num_days().max(1);
+            let actual_days = (due_date - prev_date).num_days().max(0);
+            periodic_rate * Decimal::from(actual_days) / Decimal::from(full_days)
+        } else {
+            periodic_rate
+        };
+        let interest = round_ccy(balance * period_rate, Currency::USD);
+        let (principal_part, sched_pmt) = if is_final {
             (balance, round_ccy(balance + interest, Currency::USD))
         } else {
             let p = (level_payment - interest).max(Decimal::ZERO).min(balance);
@@ -1150,6 +1171,10 @@ pub(super) fn scheduled_rows(loan: &LoanRecord, limit: u32) -> ErpResult<Vec<Amo
             cumulative_interest: cum_interest,
         });
         balance = ending;
+        prev_date = due_date;
+        if is_final {
+            break;
+        }
     }
 
     Ok(rows)

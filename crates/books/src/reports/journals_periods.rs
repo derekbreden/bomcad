@@ -598,6 +598,7 @@ impl JournalHumanizer {
 pub(super) fn is_opening_balance_entry(entry: &JournalEntry) -> bool {
     entry.id.starts_with("OPEN-")
         || entry.id.starts_with("JE-OPEN-")
+        || entry.id.starts_with("MIG-OPEN-STOCK-")
         || entry.reference.starts_with("OPEN:")
         || entry.reference.starts_with("OPEN-")
 }

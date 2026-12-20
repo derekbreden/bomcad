@@ -125,6 +125,9 @@ pub struct QuickBooksImportOptions {
     pub as_of_date: NaiveDate,
     /// Optional explicit source Trial Balance totals / per-account balances to verify to `$0.00`.
     pub expected_tb: Option<ExpectedTrialBalance>,
+    /// Optional target business profile (`AgFarm`, `SmbGeneral`, etc.). When `None`,
+    /// auto-detects `AgFarm` when farm/Schedule F accounts are present, else `SmbGeneral`.
+    pub business_profile: Option<BusinessProfile>,
 }
 
 impl Default for QuickBooksImportOptions {
@@ -137,6 +140,7 @@ impl Default for QuickBooksImportOptions {
             actor_id: "migration".to_string(),
             as_of_date: Utc::now().date_naive(),
             expected_tb: None,
+            business_profile: None,
         }
     }
 }
@@ -356,7 +360,7 @@ struct StagedPendingPayment {
 
 #[derive(Debug, Clone)]
 struct StagedStockLayer {
-    row_no: usize,
+    explicit_layer_id: Option<String>,
     part_id: String,
     sku: String,
     plant: PlantId,
@@ -456,7 +460,7 @@ impl StagedMigration {
             (AccountType::Liability, Some("operating_loc")) => 2310,
             (AccountType::Liability, Some("deferred_revenue")) => 2400,
             (AccountType::Liability, Some("term_loan")) => 2500,
-            (AccountType::Liability, _) => 2400,
+            (AccountType::Liability, _) => 2410,
             (AccountType::Clearing, _) => 2110,
             (AccountType::Equity, _) => 3000,
             (AccountType::Revenue, _) => 4000,
@@ -6034,6 +6038,67 @@ fn journal_financial_fingerprint(
     (je.posting_date, je.reference.trim().to_string(), lines)
 }
 
+type StockLayerFingerprint = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    NaiveDate,
+    Decimal,
+    Decimal,
+    Decimal,
+);
+
+fn stock_layer_fingerprint(payload: &StockEventPayload) -> Option<(String, StockLayerFingerprint)> {
+    let delta = payload.layer_deltas.first()?;
+    Some((
+        delta.layer_id.clone(),
+        (
+            delta.stock_key.part_id.as_str().to_string(),
+            delta.stock_key.plant.as_str().to_string(),
+            delta.stock_key.storage_location.as_str().to_string(),
+            delta.stock_key.lot_id.as_ref().map(|l| l.as_str().to_string()),
+            delta.stock_key.serial_no.as_ref().map(|s| s.as_str().to_string()),
+            payload.posting_date,
+            delta.qty_delta.round_dp(6).normalize(),
+            delta.unit_cost.round_dp(6).normalize(),
+            delta.value_delta.round_dp(2),
+        ),
+    ))
+}
+
+fn infer_business_profile_from_accounts(accounts: &[StagedAccount]) -> BusinessProfile {
+    let mut ag_hits = 0usize;
+    for acct in accounts {
+        let low = acct.name.to_ascii_lowercase();
+        if low.contains("schedule f")
+            || low.contains("grain sales")
+            || low.contains("crop inputs")
+            || low.contains("livestock")
+            || low.contains("custom hire")
+            || low.contains("ag checking")
+            || low.contains("ag loc")
+            || low.contains("farm ")
+            || low.ends_with(" farm")
+            || low.contains("seed &")
+            || low.contains("fertilizer")
+            || low.contains("herbicides")
+            || low.contains("chemicals")
+            || low.contains("tractor")
+            || low.contains("combine")
+            || low.contains("elevator")
+        {
+            ag_hits += 1;
+        }
+    }
+    if ag_hits >= 2 {
+        BusinessProfile::AgFarm
+    } else {
+        BusinessProfile::SmbGeneral
+    }
+}
+
 fn finalize_and_maybe_commit(
     mut staged: StagedMigration,
     db: &TenantDb,
@@ -6069,6 +6134,70 @@ fn finalize_and_maybe_commit(
         .map(|a| (a.code.clone(), a))
         .collect();
 
+    // Load existing journals first so overlapping imports with renumbered TRNSIDs are deduplicated,
+    // modified re-imports fail closed, and supplied source Trial Balances verify the resulting ledger.
+    let existing_journals: BTreeMap<String, JournalEntry> = db
+        .query(&EventFilter {
+            company: Some(options.company.clone()),
+            aggregate_type: Some("journal".to_string()),
+            event_type: Some("journal.posted".to_string()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .filter_map(|ev| {
+            serde_json::from_value::<JournalEntry>(ev.payload)
+                .ok()
+                .map(|je| (ev.aggregate_id, je))
+        })
+        .collect();
+
+    let mut tied_out_to_source = true;
+    let mut exact_id_matches: BTreeSet<String> = BTreeSet::new();
+    let mut already_imported_je_ids: BTreeSet<String> = BTreeSet::new();
+    let mut skipped_duplicate_je_ids: BTreeSet<String> = BTreeSet::new();
+
+    for je in &staged.journals {
+        if let Some(existing) = existing_journals.get(&je.id) {
+            exact_id_matches.insert(je.id.clone());
+            if journal_financial_fingerprint(existing) != journal_financial_fingerprint(je) {
+                tied_out_to_source = false;
+                staged.errors.push(format!(
+                    "Re-import conflict: journal '{}' already exists in company '{}' with different date, document reference, payee/memo, accounts, or amounts; refusing silent skip",
+                    je.id, options.company
+                ));
+            } else {
+                already_imported_je_ids.insert(je.id.clone());
+            }
+        }
+    }
+
+    let mut remaining_existing_by_fp: BTreeMap<_, Vec<String>> = BTreeMap::new();
+    for (eid, eje) in &existing_journals {
+        if !exact_id_matches.contains(eid) {
+            remaining_existing_by_fp
+                .entry(journal_financial_fingerprint(eje))
+                .or_default()
+                .push(eid.clone());
+        }
+    }
+    for je in &staged.journals {
+        if exact_id_matches.contains(&je.id) {
+            continue;
+        }
+        let fp = journal_financial_fingerprint(je);
+        if let Some(matches) = remaining_existing_by_fp.get_mut(&fp)
+            && !matches.is_empty()
+        {
+            let matched_id = matches.remove(0);
+            already_imported_je_ids.insert(je.id.clone());
+            skipped_duplicate_je_ids.insert(je.id.clone());
+            staged.warnings.push(format!(
+                "Skipped overlapping journal '{}' (matches existing journal '{}' by posting date, reference, memo, accounts, and amounts)",
+                je.id, matched_id
+            ));
+        }
+    }
+
     let mut per_account: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
     let mut total_debits = Decimal::ZERO;
     let mut total_credits = Decimal::ZERO;
@@ -6098,24 +6227,94 @@ fn finalize_and_maybe_commit(
             total_net_credits += -net;
         }
     }
-    let mut tied_out_to_source = true;
+
+    let has_source_tb_early = !staged.source_account_nets.is_empty()
+        || staged.source_tb_debits.is_some()
+        || staged.source_tb_credits.is_some();
+    let mut resulting_per_account: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
+    let mut resulting_total_debits = Decimal::ZERO;
+    let mut resulting_total_credits = Decimal::ZERO;
+    if !existing_journals.is_empty() {
+        for je in existing_journals.values() {
+            for line in &je.lines {
+                resulting_total_debits += line.functional_debit;
+                resulting_total_credits += line.functional_credit;
+                let entry = resulting_per_account
+                    .entry(line.account.as_str().to_string())
+                    .or_insert((Decimal::ZERO, Decimal::ZERO));
+                entry.0 += line.functional_debit;
+                entry.1 += line.functional_credit;
+            }
+        }
+        for je in &staged.journals {
+            if already_imported_je_ids.contains(&je.id) {
+                continue;
+            }
+            for line in &je.lines {
+                resulting_total_debits += line.functional_debit;
+                resulting_total_credits += line.functional_credit;
+                let entry = resulting_per_account
+                    .entry(line.account.as_str().to_string())
+                    .or_insert((Decimal::ZERO, Decimal::ZERO));
+                entry.0 += line.functional_debit;
+                entry.1 += line.functional_credit;
+            }
+        }
+    }
+    let mut resulting_net_debits = Decimal::ZERO;
+    let mut resulting_net_credits = Decimal::ZERO;
+    for (dr, cr) in resulting_per_account.values() {
+        let net = (*dr - *cr).round_dp(2);
+        if net > Decimal::ZERO {
+            resulting_net_debits += net;
+        } else if net < Decimal::ZERO {
+            resulting_net_credits += -net;
+        }
+    }
+
+    let check_against_resulting = has_source_tb_early && !existing_journals.is_empty();
+    let tb_per_account = if check_against_resulting {
+        &resulting_per_account
+    } else {
+        &per_account
+    };
+    let tb_gross_dr = if check_against_resulting {
+        resulting_total_debits
+    } else {
+        total_debits
+    };
+    let tb_gross_cr = if check_against_resulting {
+        resulting_total_credits
+    } else {
+        total_credits
+    };
+    let tb_net_dr = if check_against_resulting {
+        resulting_net_debits
+    } else {
+        total_net_debits
+    };
+    let tb_net_cr = if check_against_resulting {
+        resulting_net_credits
+    } else {
+        total_net_credits
+    };
 
     if let Some(exp_dr) = staged.source_tb_debits
-        && exp_dr != total_debits.round_dp(2)
-        && exp_dr != total_net_debits.round_dp(2)
+        && exp_dr != tb_gross_dr.round_dp(2)
+        && exp_dr != tb_net_dr.round_dp(2)
     {
         tied_out_to_source = false;
         staged.errors.push(format!(
-            "Trial Balance total debits (gross {total_debits}, net {total_net_debits}) do not match source Trial Balance debits ({exp_dr})"
+            "Trial Balance total debits (gross {tb_gross_dr}, net {tb_net_dr}) do not match source Trial Balance debits ({exp_dr})"
         ));
     }
     if let Some(exp_cr) = staged.source_tb_credits
-        && exp_cr != total_credits.round_dp(2)
-        && exp_cr != total_net_credits.round_dp(2)
+        && exp_cr != tb_gross_cr.round_dp(2)
+        && exp_cr != tb_net_cr.round_dp(2)
     {
         tied_out_to_source = false;
         staged.errors.push(format!(
-            "Trial Balance total credits (gross {total_credits}, net {total_net_credits}) do not match source Trial Balance credits ({exp_cr})"
+            "Trial Balance total credits (gross {tb_gross_cr}, net {tb_net_cr}) do not match source Trial Balance credits ({exp_cr})"
         ));
     }
 
@@ -6183,33 +6382,6 @@ fn finalize_and_maybe_commit(
             tied_out_to_source = false;
             staged.errors.push(format!(
                 "AP subledger open balance ({staged_ap_open}) does not tie out to GL Accounts Payable ({gl_ap_net})"
-            ));
-        }
-    }
-
-    // Check existing journals in this tenant so modified re-imports fail closed instead of silently skipping.
-    let existing_journals: BTreeMap<String, JournalEntry> = db
-        .query(&EventFilter {
-            company: Some(options.company.clone()),
-            aggregate_type: Some("journal".to_string()),
-            event_type: Some("journal.posted".to_string()),
-            ..Default::default()
-        })?
-        .into_iter()
-        .filter_map(|ev| {
-            serde_json::from_value::<JournalEntry>(ev.payload)
-                .ok()
-                .map(|je| (ev.aggregate_id, je))
-        })
-        .collect();
-    for je in &staged.journals {
-        if let Some(existing) = existing_journals.get(&je.id)
-            && journal_financial_fingerprint(existing) != journal_financial_fingerprint(je)
-        {
-            tied_out_to_source = false;
-            staged.errors.push(format!(
-                "Re-import conflict: journal '{}' already exists in company '{}' with different date, document reference, payee/memo, accounts, or amounts; refusing silent skip",
-                je.id, options.company
             ));
         }
     }
@@ -6348,6 +6520,37 @@ fn finalize_and_maybe_commit(
         ));
     }
     let mut stock_layers_need_opening_gl = false;
+    let is_inv_code = |code: &str| match acct_meta.get(code) {
+        Some(a) => match a.role.as_deref() {
+            Some(role) => role == "inventory" || role == "subcontractor_inventory",
+            None => matches!(
+                code,
+                accounts::INVENTORY_RAW
+                    | accounts::INVENTORY_WIP
+                    | accounts::INVENTORY_FG
+                    | accounts::INVENTORY_Q_STOCK
+                    | accounts::INVENTORY_QUARANTINE
+                    | accounts::INVENTORY_AT_SUBCONTRACTOR
+            ),
+        },
+        None => matches!(
+            code,
+            accounts::INVENTORY_RAW
+                | accounts::INVENTORY_WIP
+                | accounts::INVENTORY_FG
+                | accounts::INVENTORY_Q_STOCK
+                | accounts::INVENTORY_QUARANTINE
+                | accounts::INVENTORY_AT_SUBCONTRACTOR
+        ),
+    };
+    let existing_non_open_stock_inv_net: Decimal = existing_journals
+        .iter()
+        .filter(|(id, _)| !id.starts_with("MIG-OPEN-STOCK-"))
+        .flat_map(|(_, je)| je.lines.iter())
+        .filter(|line| is_inv_code(line.account.as_str()))
+        .map(|line| line.functional_debit - line.functional_credit)
+        .sum::<Decimal>()
+        .round_dp(2);
     if !staged.stock_layers.is_empty() {
         let layers_total: Decimal = staged
             .stock_layers
@@ -6363,8 +6566,65 @@ fn finalize_and_maybe_commit(
                     "Companion stock-layers CSV total ({layers_total}) differs from imported GL inventory balance ({gl_inv_net}) by {inv_diff}; reconcile inventory layers before committing"
                 ));
             }
-        } else if layers_total > Decimal::ZERO {
+        } else if layers_total > Decimal::ZERO && existing_non_open_stock_inv_net.is_zero() {
             stock_layers_need_opening_gl = true;
+        }
+    }
+
+    let (stock_layer_envelopes, stock_gl_journals) = build_stock_layer_envelopes(
+        &staged.stock_layers,
+        options,
+        stock_layers_need_opening_gl,
+    )?;
+    if !stock_layer_envelopes.is_empty() {
+        let mut existing_stock_by_ev: BTreeMap<EventId, (String, StockLayerFingerprint)> =
+            BTreeMap::new();
+        let mut existing_stock_by_layer: BTreeMap<String, (EventId, StockLayerFingerprint)> =
+            BTreeMap::new();
+        for ev in db.query(&EventFilter {
+            company: Some(options.company.clone()),
+            aggregate_type: Some("stock".to_string()),
+            event_type: Some("stock.received".to_string()),
+            ..Default::default()
+        })? {
+            if let Ok(payload) = serde_json::from_value::<StockEventPayload>(ev.payload)
+                && let Some((layer_id, fp)) = stock_layer_fingerprint(&payload)
+            {
+                existing_stock_by_ev.insert(ev.id, (layer_id.clone(), fp.clone()));
+                existing_stock_by_layer.insert(layer_id, (ev.id, fp));
+            }
+        }
+        for ev in &stock_layer_envelopes {
+            if let Ok(payload) = serde_json::from_value::<StockEventPayload>(ev.payload.clone())
+                && let Some((layer_id, fp)) = stock_layer_fingerprint(&payload)
+            {
+                let conflict = existing_stock_by_ev
+                    .get(&ev.id)
+                    .map(|(_, efp)| efp != &fp)
+                    .unwrap_or(false)
+                    || existing_stock_by_layer
+                        .get(&layer_id)
+                        .map(|(_, efp)| efp != &fp)
+                        .unwrap_or(false);
+                if conflict {
+                    tied_out_to_source = false;
+                    staged.errors.push(format!(
+                        "Re-import conflict: opening stock layer '{}' (part '{}', received {}) already exists in company '{}' with different quantity, unit cost, value, or location; refusing silent skip",
+                        layer_id, fp.0, fp.5, options.company
+                    ));
+                }
+            }
+        }
+        for (open_je, _) in &stock_gl_journals {
+            if let Some(existing) = existing_journals.get(&open_je.id)
+                && journal_financial_fingerprint(existing) != journal_financial_fingerprint(open_je)
+            {
+                tied_out_to_source = false;
+                staged.errors.push(format!(
+                    "Re-import conflict: opening stock journal '{}' already exists in company '{}' with different inventory totals; refusing silent skip",
+                    open_je.id, options.company
+                ));
+            }
         }
     }
     let gl_dep_net: Decimal = per_account
@@ -6385,7 +6645,7 @@ fn finalize_and_maybe_commit(
         ));
     }
 
-    let mut all_tb_codes: BTreeSet<String> = per_account.keys().cloned().collect();
+    let mut all_tb_codes: BTreeSet<String> = tb_per_account.keys().cloned().collect();
     for k in staged.source_account_nets.keys() {
         all_tb_codes.insert(k.clone());
     }
@@ -6393,7 +6653,7 @@ fn finalize_and_maybe_commit(
     let has_source_tb_lines = !staged.source_account_nets.is_empty();
     let mut tb_lines = Vec::with_capacity(all_tb_codes.len());
     for code in all_tb_codes {
-        let (dr, cr) = per_account
+        let (dr, cr) = tb_per_account
             .get(&code)
             .copied()
             .unwrap_or((Decimal::ZERO, Decimal::ZERO));
@@ -6495,7 +6755,7 @@ fn finalize_and_maybe_commit(
     let ordered_accounts = sort_accounts_parents_first(&staged.accounts);
     let mut journal_envelopes = Vec::new();
     for je in &staged.journals {
-        if existing_journals.contains_key(&je.id) {
+        if already_imported_je_ids.contains(&je.id) {
             continue;
         }
         je.validate_balanced()?;
@@ -6520,26 +6780,34 @@ fn finalize_and_maybe_commit(
     }
     let appended_journals = journal_envelopes.len();
 
-    let (subledger_envelopes, sub_counts) =
-        build_books_subledger_envelopes(db, &staged, &ordered_accounts, options)?;
-    let stock_envelopes = build_stock_layer_envelopes(
-        &staged.stock_layers,
+    let (subledger_envelopes, sub_counts) = build_books_subledger_envelopes(
+        db,
+        &staged,
+        &ordered_accounts,
+        &skipped_duplicate_je_ids,
         options,
-        stock_layers_need_opening_gl,
     )?;
 
     let mut all_envelopes = Vec::with_capacity(
-        journal_envelopes.len() + subledger_envelopes.len() + stock_envelopes.len(),
+        journal_envelopes.len()
+            + subledger_envelopes.len()
+            + stock_layer_envelopes.len()
+            + stock_gl_journals.len(),
     );
     all_envelopes.extend(journal_envelopes);
     all_envelopes.extend(subledger_envelopes);
-    all_envelopes.extend(stock_envelopes);
+    all_envelopes.extend(stock_layer_envelopes.iter().cloned());
+    all_envelopes.extend(stock_gl_journals.iter().map(|(_, ev)| ev.clone()));
+
+    let inferred_profile = options
+        .business_profile
+        .unwrap_or_else(|| infer_business_profile_from_accounts(&staged.accounts));
 
     // Persist Chart of Accounts, counterparties, items, journals, stock layers, and subledgers in ONE atomic
     // SQLite transaction so any failure rolls back the entire migration cleanly.
     let (accts_n, custs_n, vends_n, items_n, persisted_journals, persisted_layers) = db.with_writer_tx(|tx| {
         // Re-check existing journals inside the serialized writer transaction so two concurrent
-        // imports with conflicting amounts under the same ID cannot both report success.
+        // imports with conflicting amounts under the same ID or overlapping fingerprints cannot corrupt state.
         let mut tx_existing_journals: BTreeMap<String, JournalEntry> = BTreeMap::new();
         {
             let mut stmt = tx.prepare(
@@ -6556,40 +6824,135 @@ fn finalize_and_maybe_commit(
                 }
             }
         }
+        let mut tx_exact_ids: BTreeSet<String> = BTreeSet::new();
         for je in &staged.journals {
-            if let Some(existing) = tx_existing_journals.get(&je.id)
-                && journal_financial_fingerprint(existing) != journal_financial_fingerprint(je)
+            if let Some(existing) = tx_existing_journals.get(&je.id) {
+                tx_exact_ids.insert(je.id.clone());
+                if journal_financial_fingerprint(existing) != journal_financial_fingerprint(je) {
+                    return Err(ErpError::Validation(format!(
+                        "Concurrent re-import conflict: journal '{}' already exists in company '{}' with different date, reference, accounts, or amounts",
+                        je.id, options.company
+                    )));
+                }
+            }
+        }
+        let mut tx_remaining_fp: BTreeMap<_, Vec<String>> = BTreeMap::new();
+        for (eid, eje) in &tx_existing_journals {
+            if !tx_exact_ids.contains(eid) {
+                tx_remaining_fp
+                    .entry(journal_financial_fingerprint(eje))
+                    .or_default()
+                    .push(eid.clone());
+            }
+        }
+        let mut tx_skip_je_ids: BTreeSet<String> = BTreeSet::new();
+        for je in &staged.journals {
+            if tx_exact_ids.contains(&je.id) || already_imported_je_ids.contains(&je.id) {
+                continue;
+            }
+            let fp = journal_financial_fingerprint(je);
+            if let Some(matches) = tx_remaining_fp.get_mut(&fp)
+                && !matches.is_empty()
+            {
+                matches.remove(0);
+                tx_skip_je_ids.insert(je.id.clone());
+            }
+        }
+        for (open_je, _) in &stock_gl_journals {
+            if let Some(existing) = tx_existing_journals.get(&open_je.id)
+                && journal_financial_fingerprint(existing) != journal_financial_fingerprint(open_je)
             {
                 return Err(ErpError::Validation(format!(
-                    "Concurrent re-import conflict: journal '{}' already exists in company '{}' with different date, reference, accounts, or amounts",
-                    je.id, options.company
+                    "Concurrent re-import conflict: opening stock journal '{}' already exists in company '{}' with different inventory totals",
+                    open_je.id, options.company
                 )));
             }
         }
 
+        // Re-check existing opening stock layers inside the serialized writer transaction.
+        let mut tx_existing_layer_ids: BTreeSet<String> = BTreeSet::new();
+        if !stock_layer_envelopes.is_empty() {
+            let mut tx_stock_by_ev: BTreeMap<String, StockLayerFingerprint> = BTreeMap::new();
+            let mut tx_stock_by_layer: BTreeMap<String, StockLayerFingerprint> = BTreeMap::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT event_id, payload_json FROM events
+                     WHERE company = ?1 AND aggregate_type = 'stock' AND event_type = 'stock.received'",
+                )?;
+                let rows = stmt.query_map([options.company.as_str()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (ev_id_str, payload_json) = row?;
+                    if let Ok(payload) = serde_json::from_str::<StockEventPayload>(&payload_json)
+                        && let Some((layer_id, fp)) = stock_layer_fingerprint(&payload)
+                    {
+                        tx_stock_by_ev.insert(ev_id_str, fp.clone());
+                        tx_stock_by_layer.insert(layer_id, fp);
+                    }
+                }
+            }
+            for ev in &stock_layer_envelopes {
+                if let Ok(payload) = serde_json::from_value::<StockEventPayload>(ev.payload.clone())
+                    && let Some((layer_id, fp)) = stock_layer_fingerprint(&payload)
+                {
+                    let ev_id_str = ev.id.to_string();
+                    if let Some(efp) = tx_stock_by_ev.get(&ev_id_str) {
+                        if efp != &fp {
+                            return Err(ErpError::Validation(format!(
+                                "Concurrent re-import conflict: opening stock layer '{}' already exists in company '{}' with different payload",
+                                layer_id, options.company
+                            )));
+                        }
+                        tx_existing_layer_ids.insert(layer_id.clone());
+                    }
+                    if let Some(efp) = tx_stock_by_layer.get(&layer_id) {
+                        if efp != &fp {
+                            return Err(ErpError::Validation(format!(
+                                "Concurrent re-import conflict: opening stock layer '{}' already exists in company '{}' with different payload",
+                                layer_id, options.company
+                            )));
+                        }
+                        tx_existing_layer_ids.insert(layer_id);
+                    }
+                }
+            }
+        }
+
         MasterStore::init_schema(tx)?;
-        if MasterStore::get::<CompanyRecord>(tx, options.company.as_str())?.is_none() {
-            let co = CompanyRecord {
-                company_code: options.company.clone(),
-                legal_name: options.company.as_str().to_string(),
-                business_profile: BusinessProfile::SmbGeneral,
-                base_currency: options.currency,
-                fiscal_year_start_month: 1,
-                tax_id: String::new(),
-                street: String::new(),
-                city: String::new(),
-                state: String::new(),
-                postal_code: String::new(),
-                country_iso2: "US".to_string(),
-                phone: None,
-                email: None,
-                website: None,
-                remit_to_note: None,
-                logo_base64: None,
-                show_barcode: false,
-                multi_entity_group_id: None,
-            };
-            MasterStore::create(tx, &co)?;
+        match MasterStore::get::<CompanyRecord>(tx, options.company.as_str())? {
+            None => {
+                let co = CompanyRecord {
+                    company_code: options.company.clone(),
+                    legal_name: options.company.as_str().to_string(),
+                    business_profile: inferred_profile,
+                    base_currency: options.currency,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".to_string(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                };
+                MasterStore::create(tx, &co)?;
+            }
+            Some(existing_co) => {
+                if let Some(explicit_profile) = options.business_profile
+                    && existing_co.data.business_profile != explicit_profile
+                {
+                    let mut updated = existing_co.data;
+                    updated.business_profile = explicit_profile;
+                    MasterStore::update(tx, &updated, existing_co.version)?;
+                }
+            }
         }
 
         macro_rules! upsert_master {
@@ -6667,6 +7030,27 @@ fn finalize_and_maybe_commit(
 
         let mut new_envelopes = Vec::with_capacity(all_envelopes.len());
         for ev in &all_envelopes {
+            if ev.event_type == "journal.posted" && tx_skip_je_ids.contains(&ev.aggregate_id) {
+                continue;
+            }
+            if let Some(je_ref) = ev.payload.get("journal_entry_id").and_then(|v| v.as_str())
+                && tx_skip_je_ids.contains(je_ref)
+            {
+                continue;
+            }
+            if ev.aggregate_type == "stock"
+                && ev.event_type == "stock.received"
+                && let Some(layer_id) = ev
+                    .payload
+                    .get("layer_deltas")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|d| d.get("layer_id"))
+                    .and_then(|v| v.as_str())
+                && tx_existing_layer_ids.contains(layer_id)
+            {
+                continue;
+            }
             let exists: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM events WHERE event_id = ?1)",
@@ -6777,6 +7161,7 @@ fn build_books_subledger_envelopes(
     db: &TenantDb,
     staged: &StagedMigration,
     ordered_accounts: &[StagedAccount],
+    skipped_duplicate_je_ids: &BTreeSet<String>,
     options: &QuickBooksImportOptions,
 ) -> ErpResult<(Vec<EventEnvelope>, SubledgerHydrationCounts)> {
     let company = &options.company;
@@ -6918,6 +7303,9 @@ fn build_books_subledger_envelopes(
             source_bill_to_internal
                 .insert(sid.clone(), (bill.internal_bill_id.clone(), bill.amount));
         }
+        if skipped_duplicate_je_ids.contains(&bill.journal_entry_id) {
+            continue;
+        }
         let occurred = Utc.from_utc_datetime(
             &bill
                 .date
@@ -7003,6 +7391,9 @@ fn build_books_subledger_envelopes(
         .map(|(id, amt)| (id.clone(), *amt))
         .collect();
     for bp in &staged.bill_payments {
+        if skipped_duplicate_je_ids.contains(&bp.journal_entry_id) {
+            continue;
+        }
         let Some((internal_bill_id, _)) = source_bill_to_internal.get(&bp.target_source_bill_id)
         else {
             continue;
@@ -7059,6 +7450,9 @@ fn build_books_subledger_envelopes(
     for inv in &staged.invoices {
         if let Some(ref sid) = inv.source_id {
             source_inv_to_id.insert(sid.clone(), (inv.invoice_id.clone(), inv.grand_total));
+        }
+        if skipped_duplicate_je_ids.contains(&inv.journal_entry_id) {
+            continue;
         }
         let occurred = Utc.from_utc_datetime(
             &inv.date
@@ -7151,6 +7545,9 @@ fn build_books_subledger_envelopes(
         .map(|(id, amt)| (id.clone(), *amt))
         .collect();
     for ip in &staged.invoice_payments {
+        if skipped_duplicate_je_ids.contains(&ip.journal_entry_id) {
+            continue;
+        }
         let Some((invoice_id, _)) = source_inv_to_id.get(&ip.target_source_invoice_id) else {
             continue;
         };
@@ -7203,6 +7600,9 @@ fn build_books_subledger_envelopes(
 
     // 7. AR CreditMemos & AP VendorCredits -> `ar.invoice_posted` / `ap.invoice_posted` (CreditNote)
     for cn in &staged.credit_notes {
+        if skipped_duplicate_je_ids.contains(&cn.journal_entry_id) {
+            continue;
+        }
         let (agg, ev_type, ns, existing_set) = if cn.is_ar {
             ("ar", "ar.invoice_posted", "qb-ar-cn", &existing_ar)
         } else {
@@ -7250,6 +7650,9 @@ fn build_books_subledger_envelopes(
 
     // 8. Checks -> `books_check` (`books.check_written`)
     for chk in &staged.checks {
+        if skipped_duplicate_je_ids.contains(&chk.journal_entry_id) {
+            continue;
+        }
         let ev_id = deterministic_event_id("qb-books-check", company.as_str(), &chk.check_id);
         if existing_checks.contains(&ev_id) || existing_check_jes.contains(&chk.journal_entry_id) {
             continue;
@@ -7836,6 +8239,7 @@ fn parse_stock_layers_csv(
             .trim()
     }
 
+    let idx_layer_id = col_idx(&["layer_id", "layer id"]);
     let idx_part = col_idx(&["part_id", "part id"]);
     let idx_sku = col_idx(&["sku"]);
     let idx_name = col_idx(&["name", "description"]);
@@ -7857,6 +8261,10 @@ fn parse_stock_layers_csv(
         if row.iter().all(|c| c.trim().is_empty()) {
             continue;
         }
+        let explicit_layer_id = {
+            let l = get(row, idx_layer_id);
+            (!l.is_empty()).then(|| l.to_string())
+        };
         let part_id = get(row, idx_part).to_string();
         if part_id.is_empty() {
             staged.errors.push(format!(
@@ -7911,31 +8319,46 @@ fn parse_stock_layers_csv(
             }
         };
         let qty_raw = get(row, idx_qty);
-        let Some(remaining_qty) = parse_decimal_opt(qty_raw).filter(|q| *q > Decimal::ZERO) else {
+        let Some(remaining_qty) = parse_decimal_opt(qty_raw).filter(|q| *q >= Decimal::ZERO) else {
             staged.errors.push(format!(
-                "Stock layers CSV '{file_name}' row {row_no}: remaining_qty must be positive (got '{qty_raw}')"
+                "Stock layers CSV '{file_name}' row {row_no}: remaining_qty must be non-negative (got '{qty_raw}')"
             ));
             continue;
         };
         let cost_opt = parse_decimal_opt(get(row, idx_cost));
         let val_opt = parse_decimal_opt(get(row, idx_val));
-        let (unit_cost, remaining_value) = match (cost_opt, val_opt) {
-            (Some(c), Some(v)) if c >= Decimal::ZERO && v >= Decimal::ZERO => {
-                (c.round_dp(6), v.round_dp(options.currency.minor_units()))
-            }
-            (Some(c), None) if c >= Decimal::ZERO => (
-                c.round_dp(6),
-                (c * remaining_qty).round_dp(options.currency.minor_units()),
-            ),
-            (None, Some(v)) if v >= Decimal::ZERO => (
-                (v / remaining_qty).round_dp(6),
-                v.round_dp(options.currency.minor_units()),
-            ),
-            _ => {
+        let (unit_cost, remaining_value) = if remaining_qty.is_zero() {
+            let v = val_opt.unwrap_or(Decimal::ZERO);
+            if !v.is_zero() {
                 staged.errors.push(format!(
-                    "Stock layers CSV '{file_name}' row {row_no}: provide non-negative unit_cost or remaining_value"
+                    "Stock layers CSV '{file_name}' row {row_no}: remaining_value must be 0 when remaining_qty is 0 (got '{v}')"
                 ));
                 continue;
+            }
+            let c = cost_opt
+                .filter(|c| *c >= Decimal::ZERO)
+                .map(|c| c.round_dp(6))
+                .unwrap_or(Decimal::ZERO);
+            (c, Decimal::ZERO)
+        } else {
+            match (cost_opt, val_opt) {
+                (Some(c), Some(v)) if c >= Decimal::ZERO && v >= Decimal::ZERO => {
+                    (c.round_dp(6), v.round_dp(options.currency.minor_units()))
+                }
+                (Some(c), None) if c >= Decimal::ZERO => (
+                    c.round_dp(6),
+                    (c * remaining_qty).round_dp(options.currency.minor_units()),
+                ),
+                (None, Some(v)) if v >= Decimal::ZERO => (
+                    (v / remaining_qty).round_dp(6),
+                    v.round_dp(options.currency.minor_units()),
+                ),
+                _ => {
+                    staged.errors.push(format!(
+                        "Stock layers CSV '{file_name}' row {row_no}: provide non-negative unit_cost or remaining_value"
+                    ));
+                    continue;
+                }
             }
         };
         let valuation_method = match get(row, idx_val_method).to_ascii_lowercase().as_str() {
@@ -7959,6 +8382,13 @@ fn parse_stock_layers_csv(
             .items
             .entry(part_id.clone())
             .and_modify(|it| {
+                if it.name == part_id && name != part_id {
+                    it.name = name.clone();
+                    it.description = name.clone();
+                }
+                if it.sku == part_id && sku != part_id {
+                    it.sku = sku.clone();
+                }
                 if it.default_sell_price.is_zero() && default_sell_price > Decimal::ZERO {
                     it.default_sell_price = default_sell_price;
                 }
@@ -7998,8 +8428,12 @@ fn parse_stock_layers_csv(
             procurement_type: None,
         });
 
+        if remaining_qty.is_zero() {
+            continue;
+        }
+
         staged.stock_layers.push(StagedStockLayer {
-            row_no,
+            explicit_layer_id,
             part_id,
             sku,
             plant,
@@ -8021,33 +8455,118 @@ fn build_stock_layer_envelopes(
     layers: &[StagedStockLayer],
     options: &QuickBooksImportOptions,
     post_opening_gl: bool,
-) -> ErpResult<Vec<EventEnvelope>> {
+) -> ErpResult<(Vec<EventEnvelope>, Vec<(JournalEntry, EventEnvelope)>)> {
     if layers.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
-    let mut envelopes = Vec::with_capacity(layers.len() + usize::from(post_opening_gl));
-    let mut gl_by_account: BTreeMap<&'static str, Decimal> = BTreeMap::new();
-    let mut latest_date = layers[0].received_date;
+    let mut sorted: Vec<StagedStockLayer> = layers.to_vec();
+    sorted.sort_by(|a, b| {
+        (
+            a.explicit_layer_id.as_deref().unwrap_or(""),
+            a.part_id.as_str(),
+            a.plant.as_str(),
+            a.storage_location.as_str(),
+            a.lot_id.as_ref().map(LotId::as_str).unwrap_or(""),
+            a.serial_no.as_ref().map(SerialNo::as_str).unwrap_or(""),
+            a.received_date,
+            a.unit_cost,
+            a.remaining_qty,
+            a.remaining_value,
+        )
+            .cmp(&(
+                b.explicit_layer_id.as_deref().unwrap_or(""),
+                b.part_id.as_str(),
+                b.plant.as_str(),
+                b.storage_location.as_str(),
+                b.lot_id.as_ref().map(LotId::as_str).unwrap_or(""),
+                b.serial_no.as_ref().map(SerialNo::as_str).unwrap_or(""),
+                b.received_date,
+                b.unit_cost,
+                b.remaining_qty,
+                b.remaining_value,
+            ))
+    });
 
-    for (idx, layer) in layers.iter().enumerate() {
-        if layer.received_date > latest_date {
-            latest_date = layer.received_date;
+    let mut gl_by_date: BTreeMap<NaiveDate, BTreeMap<&'static str, Decimal>> = BTreeMap::new();
+    let mut date_je_ev_ids: BTreeMap<NaiveDate, EventId> = BTreeMap::new();
+    if post_opening_gl {
+        for layer in &sorted {
+            let inv_acct = match layer.inventory_class {
+                InventoryClass::Raw => accounts::INVENTORY_RAW,
+                InventoryClass::Wip => accounts::INVENTORY_WIP,
+                InventoryClass::FinishedGoods => accounts::INVENTORY_FG,
+            };
+            *gl_by_date
+                .entry(layer.received_date)
+                .or_default()
+                .entry(inv_acct)
+                .or_insert(Decimal::ZERO) += layer.remaining_value;
         }
-        let unique_key = format!(
-            "{}:{}:{}:{}:{}:{}:{}",
-            layer.part_id,
-            layer.plant.as_str(),
-            layer.storage_location.as_str(),
-            layer.received_date,
-            layer.row_no,
-            idx,
-            layer.remaining_value
-        );
+        for (&date, acct_map) in &gl_by_date {
+            let total: Decimal = acct_map.values().copied().sum::<Decimal>().round_dp(2);
+            if total > Decimal::ZERO {
+                let je_id = format!("MIG-OPEN-STOCK-{date}");
+                date_je_ev_ids.insert(
+                    date,
+                    deterministic_event_id("qb-open-stock-je", options.company.as_str(), &je_id),
+                );
+            }
+        }
+    }
+
+    let mut layer_envelopes = Vec::with_capacity(sorted.len());
+    let mut first_layer_ev_by_date: BTreeMap<NaiveDate, EventId> = BTreeMap::new();
+    let mut nat_occ: BTreeMap<(String, String, String, String, String, NaiveDate), usize> =
+        BTreeMap::new();
+
+    for (sorted_idx, layer) in sorted.iter().enumerate() {
+        let (unique_key, layer_id) = if let Some(ref explicit_id) = layer.explicit_layer_id {
+            (format!("id:{explicit_id}"), explicit_id.clone())
+        } else {
+            let lot = layer
+                .lot_id
+                .as_ref()
+                .map(LotId::as_str)
+                .unwrap_or("")
+                .to_string();
+            let serial = layer
+                .serial_no
+                .as_ref()
+                .map(SerialNo::as_str)
+                .unwrap_or("")
+                .to_string();
+            let nat_key = (
+                layer.part_id.clone(),
+                layer.plant.as_str().to_string(),
+                layer.storage_location.as_str().to_string(),
+                lot.clone(),
+                serial.clone(),
+                layer.received_date,
+            );
+            let occ = nat_occ.entry(nat_key).or_insert(0);
+            *occ += 1;
+            let occ_n = *occ;
+            (
+                format!(
+                    "nat:{}:{}:{}:{}:{}:{}:{occ_n}",
+                    layer.part_id,
+                    layer.plant.as_str(),
+                    layer.storage_location.as_str(),
+                    lot,
+                    serial,
+                    layer.received_date
+                ),
+                format!("MIG-{}-{}-{occ_n:03}", layer.part_id, layer.received_date),
+            )
+        };
         let ev_id = deterministic_event_id("qb-stock-layer", options.company.as_str(), &unique_key);
+        first_layer_ev_by_date
+            .entry(layer.received_date)
+            .or_insert(ev_id);
         let occurred = Utc.from_utc_datetime(
             &layer
                 .received_date
-                .and_hms_milli_opt(12, 0, 0, (idx as u32) % 1000)
+                .and_hms_milli_opt(12, 0, 0, (sorted_idx as u32) % 1000)
                 .expect("valid timestamp"),
         );
         let stock_key = StockKey::new(
@@ -8059,7 +8578,6 @@ fn build_stock_layer_envelopes(
             layer.lot_id.clone(),
             layer.serial_no.clone(),
         );
-        let layer_id = format!("MIG-{}-{}-{:04}", layer.part_id, layer.received_date, idx + 1);
         let payload = StockEventPayload {
             movement_type: MovementType::OpeningStock,
             sap_code: "561".to_string(),
@@ -8097,7 +8615,7 @@ fn build_stock_layer_envelopes(
                 valuation_method: layer.valuation_method,
             }],
             reservation_deltas: Vec::new(),
-            journal_event_id: None,
+            journal_event_id: date_je_ev_ids.get(&layer.received_date).copied(),
             paired_event_id: None,
             reason: Some("Migrated opening FIFO stock layer".to_string()),
         };
@@ -8107,27 +8625,29 @@ fn build_stock_layer_envelopes(
             &options.actor_id,
             MIGRATION_WRITER_ID,
             "stock",
-            format!("{}:{}:{}", layer.plant.as_str(), layer.storage_location.as_str(), layer.part_id),
+            format!(
+                "{}:{}:{}",
+                layer.plant.as_str(),
+                layer.storage_location.as_str(),
+                layer.part_id
+            ),
             "stock.received",
             serde_json::to_value(&payload)?,
         );
         ev.id = ev_id;
         ev.occurred_at = occurred;
-        envelopes.push(ev);
-
-        let inv_acct = match layer.inventory_class {
-            InventoryClass::Raw => accounts::INVENTORY_RAW,
-            InventoryClass::Wip => accounts::INVENTORY_WIP,
-            InventoryClass::FinishedGoods => accounts::INVENTORY_FG,
-        };
-        *gl_by_account.entry(inv_acct).or_insert(Decimal::ZERO) += layer.remaining_value;
+        layer_envelopes.push(ev);
     }
 
+    let mut gl_journals = Vec::new();
     if post_opening_gl {
-        let total: Decimal = gl_by_account.values().copied().sum::<Decimal>().round_dp(2);
-        if total > Decimal::ZERO {
+        for (date, acct_map) in gl_by_date {
+            let total: Decimal = acct_map.values().copied().sum::<Decimal>().round_dp(2);
+            if total <= Decimal::ZERO {
+                continue;
+            }
             let mut je_lines = Vec::new();
-            for (acct, amt) in gl_by_account {
+            for (acct, amt) in acct_map {
                 let rounded = amt.round_dp(2);
                 if rounded > Decimal::ZERO {
                     je_lines.push(JournalLine::debit(
@@ -8144,15 +8664,15 @@ fn build_stock_layer_envelopes(
                 options.currency,
                 "Migrated opening inventory offset",
             ));
-            let je_id = format!("MIG-OPEN-STOCK-{latest_date}");
+            let je_id = format!("MIG-OPEN-STOCK-{date}");
             let je = JournalEntry {
                 id: je_id.clone(),
                 company: options.company.clone(),
-                posting_date: latest_date,
-                document_date: latest_date,
-                period: FiscalPeriod::from_date(latest_date),
-                reference: "Migrated opening stock layers".to_string(),
-                source_event_id: None,
+                posting_date: date,
+                document_date: date,
+                period: FiscalPeriod::from_date(date),
+                reference: format!("OPEN: Migrated opening stock layers ({date})"),
+                source_event_id: first_layer_ev_by_date.get(&date).copied(),
                 reverses_entry_id: None,
                 lines: je_lines,
                 posted_by: options.actor_id.clone(),
@@ -8168,17 +8688,15 @@ fn build_stock_layer_envelopes(
                 "journal.posted",
                 serde_json::to_value(&je)?,
             );
-            je_ev.id = deterministic_event_id("qb-open-stock-je", options.company.as_str(), &je_id);
+            je_ev.id = date_je_ev_ids[&date];
             je_ev.occurred_at = Utc.from_utc_datetime(
-                &latest_date
-                    .and_hms_opt(12, 0, 0)
-                    .expect("noon is valid time"),
+                &date.and_hms_opt(12, 0, 0).expect("noon is valid time"),
             );
-            envelopes.push(je_ev);
+            gl_journals.push((je, je_ev));
         }
     }
 
-    Ok(envelopes)
+    Ok((layer_envelopes, gl_journals))
 }
 
 fn parse_terms_days_opt(raw: &str) -> Option<u16> {
@@ -8293,9 +8811,17 @@ ENDTRNS
                 total_credits: Some(Decimal::from_str("483691.25").unwrap()),
                 account_net_balances: BTreeMap::from([
                     ("1100".to_string(), Decimal::from_str("121759.50").unwrap()),
+                    ("1200".to_string(), Decimal::from_str("97000.00").unwrap()),
+                    ("1500".to_string(), Decimal::from_str("240000.00").unwrap()),
+                    ("2100".to_string(), Decimal::from_str("-18450.75").unwrap()),
+                    ("2310".to_string(), Decimal::from_str("-65000.00").unwrap()),
+                    ("3000".to_string(), Decimal::from_str("-300000.00").unwrap()),
                     ("4010".to_string(), Decimal::from_str("-97000.00").unwrap()),
+                    ("6110".to_string(), Decimal::from_str("18450.75").unwrap()),
+                    ("6400".to_string(), Decimal::from_str("3240.50").unwrap()),
                 ]),
             }),
+            business_profile: None,
         };
 
         // 1. Dry-run preview must NOT persist anything.

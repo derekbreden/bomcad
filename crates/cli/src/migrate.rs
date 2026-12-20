@@ -14,7 +14,7 @@ use bomcad_integrations::migrate::{
     MigrationTieOutReport, QuickBooksFormat, QuickBooksImportOptions, QuickBooksImporter,
     SapCutoverImporter, SapCutoverOptions, SapCutoverReport,
 };
-use bomcad_master::{CompanyRecord, ListQuery, MasterStore};
+use bomcad_master::{BusinessProfile, CompanyRecord, ListQuery, MasterStore};
 use bomcad_platform_db::{TenantDb, TenantRegistry, validate_tenant_slug};
 use clap::{Args, Subcommand};
 use serde_json::json;
@@ -52,6 +52,9 @@ pub enum MigrateCommand {
         /// Optional companion stock-layers CSV (auto-discovered at `<path>.stock-layers.csv` if present).
         #[arg(long)]
         stock_layers: Option<PathBuf>,
+        /// Business profile (`auto`, `smb_general`, `ag_farm`, `local_service`, `hardware_d2c`, `cnc_job_shop`, `enterprise_mfg`).
+        #[arg(long, default_value = "auto")]
+        profile: String,
         /// Persist migrated accounts, master entities, and balanced journals (omit for dry-run preview).
         #[arg(long)]
         commit: bool,
@@ -115,6 +118,7 @@ pub fn run_migrate(
             as_of,
             actor,
             stock_layers,
+            profile,
             commit,
         } => {
             validate_tenant_slug(&tenant).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -122,6 +126,12 @@ pub fn run_migrate(
             let stock_layers_resolved = stock_layers.as_deref().map(|p| resolve_path(cwd, p));
             let fmt = QuickBooksFormat::from_str(&format).map_err(|e| anyhow::anyhow!("{e}"))?;
             let ccy = Currency::new(&currency).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let profile_clean = profile.trim().to_ascii_lowercase();
+            let business_profile = if profile_clean.is_empty() || profile_clean == "auto" {
+                None
+            } else {
+                Some(BusinessProfile::from_str(&profile_clean).map_err(|e| anyhow::anyhow!("{e}"))?)
+            };
 
             let (db, resolved_company) =
                 open_migration_target(&data_dir, &tenant, company.as_deref(), commit)?;
@@ -132,6 +142,7 @@ pub fn run_migrate(
                 format: fmt,
                 commit,
                 actor_id: actor,
+                business_profile,
                 ..Default::default()
             };
             if let Some(ref iso) = as_of {

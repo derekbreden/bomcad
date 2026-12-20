@@ -2,16 +2,18 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use bomcad_books::{
-    AccountRole, ActionSignOff, BooksWorkspace, CloseMonthRequest, CreateAccountV2Request,
-    CreateFromLineRequest, ImportStatementOptionsRequest, LoanKind, OpeningBalanceLine,
-    OpeningBalanceRequest, PaymentFrequency, PayrollLineV2Input, PayrollRegisterImportV2Request,
-    PostDepreciationRunV2Request, RecordCustomerDepositRequest, RecordLoanPaymentRequest,
+    AccountRole, AccountingBasis, ActionSignOff, BooksWorkspace, CloseMonthRequest,
+    CreateAccountV2Request, CreateFromLineRequest, ImportStatementOptionsRequest, LoanKind,
+    OpeningBalanceLine, OpeningBalanceRequest, PaymentFrequency, PayrollLineV2Input,
+    PayrollRegisterImportV2Request, PostDepreciationRunV2Request, PostManualJournalV2Request,
+    ProcessorPayoutRequest, RecordCustomerDepositRequest, RecordLoanPaymentRequest,
     RegisterFixedAssetRequest, RegisterFixedAssetV2Request, RegisterLoanRequest, StatementFormat,
-    build_accountant_zip_bytes, close_month, create_account, create_and_match_from_statement,
+    amortization_schedule, build_accountant_zip_bytes, close_month, create_account,
+    create_and_match_from_statement, export_quickbooks_iif, financial_statements,
     import_payroll_register, import_statement_with_options, list_accounts, list_statement_lines,
-    post_depreciation_run, preview_depreciation, record_customer_deposit, record_loan_payment,
-    record_opening_balances, register_fixed_asset, register_loan, verify_all_companies_in_db,
-    verify_tenant_db, verify_workspace,
+    post_depreciation_run, post_manual_journal, preview_depreciation, record_customer_deposit,
+    record_loan_payment, record_opening_balances, record_processor_payout, register_fixed_asset,
+    register_loan, verify_all_companies_in_db, verify_tenant_db, verify_workspace,
 };
 use bomcad_books::finance_service::{FinanceCaller, execute_books_op};
 use bomcad_erp_core::{AccountType, Actor, CompanyCode, PlantId, Qty, Role, accounts};
@@ -1224,4 +1226,342 @@ fn payroll_refuses_sales_tax_account_on_2230_and_loan_retry_rejects_changed_bank
     let mut changed_conv = base_pay;
     changed_conv.use_actual_365_interest = true;
     assert!(record_loan_payment(&ws, changed_conv).is_err());
+}
+
+#[test]
+fn repurposed_6200_shop_rent_and_2400_tractor_loan_never_misclassify_fees_or_block_exports() {
+    let dir = TempDir::new().unwrap();
+    let (db, ws) = open_ws(&dir, BusinessProfile::SmbGeneral);
+
+    // Repurpose 6200 as "Shop Rent" and 2400 as "Tractor Loan" (just like Maple Spoke / farm IIFs).
+    db.with_writer_tx(|tx| {
+        MasterStore::upsert_account(
+            tx,
+            &bomcad_master::UpsertAccountInput {
+                code: bomcad_erp_core::AccountCode::new("6200"),
+                company: CompanyCode::new("US01"),
+                name: "Shop Rent".into(),
+                account_type: AccountType::Expense,
+                parent_code: None,
+                role: Some("expense".into()),
+                tax_line_hint: None,
+                is_control: false,
+                is_active: true,
+            },
+        )?;
+        MasterStore::upsert_account(
+            tx,
+            &bomcad_master::UpsertAccountInput {
+                code: bomcad_erp_core::AccountCode::new("2400"),
+                company: CompanyCode::new("US01"),
+                name: "Tractor Loan".into(),
+                account_type: AccountType::Liability,
+                parent_code: None,
+                role: Some("term_loan".into()),
+                tax_line_hint: None,
+                is_control: false,
+                is_active: true,
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    record_opening_balances(
+        &ws,
+        OpeningBalanceRequest {
+            entry_id: "OPEN-BIKE-FARM".into(),
+            date: d(2026, 1, 5),
+            memo: "Opening cash, card clearing, and tractor loan".into(),
+            lines: vec![
+                OpeningBalanceLine {
+                    account: "1100".into(),
+                    amount: dec("30000.00"),
+                    side: Some("debit".into()),
+                },
+                OpeningBalanceLine {
+                    account: "1150".into(),
+                    amount: dec("10.00"),
+                    side: Some("debit".into()),
+                },
+                OpeningBalanceLine {
+                    account: "2400".into(),
+                    amount: dec("25000.00"),
+                    side: Some("credit".into()),
+                },
+                OpeningBalanceLine {
+                    account: "3000".into(),
+                    amount: dec("5010.00"),
+                    side: Some("credit".into()),
+                },
+            ],
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+
+    post_manual_journal(
+        &ws,
+        from_value::<PostManualJournalV2Request>(json!({
+            "entry_id": "RENT-JAN",
+            "date": "2026-01-06",
+            "reference": "January Shop Rent",
+            "lines": [
+                { "account": "6200", "debit": "1850.00", "credit": "0.00", "memo": "Shop Rent" },
+                { "account": "1100", "debit": "0.00", "credit": "1850.00", "memo": "Checking" }
+            ],
+            "sign_off": owner()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. 6200 Shop Rent is excluded from processor_fees.
+    let stmts = financial_statements(&ws, d(2026, 1, 1), d(2026, 1, 31), AccountingBasis::Accrual)
+        .unwrap();
+    assert_eq!(stmts.processor_fees, Decimal::ZERO);
+
+    // 2. Settling a card payout without a merchant-fee account fails closed rather than
+    //    posting fees into 6200 Shop Rent.
+    let payout_err = record_processor_payout(
+        &ws,
+        ProcessorPayoutRequest {
+            payout_id: "PAYOUT-RENT-GUARD".into(),
+            date: d(2026, 1, 10),
+            bank_account: "1100".into(),
+            processor_account: "1150".into(),
+            fee_account: "6200".into(),
+            gross_collected: Some(dec("10.00")),
+            items: vec![],
+            direct_revenue_account: None,
+            fee_amount: dec("0.30"),
+            net_deposit: dec("9.70"),
+            reference: "Card payout".into(),
+            sign_off: owner(),
+        },
+    )
+    .expect_err("must refuse posting card fees to 6200 Shop Rent");
+    assert!(payout_err.to_string().contains("Shop Rent"), "{payout_err}");
+
+    // 3. Adding a dedicated Card Processing Fees account lets default routing succeed cleanly.
+    create_account(
+        &ws,
+        CreateAccountV2Request {
+            code: "6220".into(),
+            name: "Card Processing Fees".into(),
+            account_type: AccountType::Expense,
+            role: AccountRole::Other,
+            parent_code: None,
+            tax_line_hint: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    record_processor_payout(
+        &ws,
+        ProcessorPayoutRequest {
+            payout_id: "PAYOUT-OK".into(),
+            date: d(2026, 1, 10),
+            bank_account: "1100".into(),
+            processor_account: "1150".into(),
+            fee_account: "6200".into(),
+            gross_collected: Some(dec("10.00")),
+            items: vec![],
+            direct_revenue_account: None,
+            fee_amount: dec("0.30"),
+            net_deposit: dec("9.70"),
+            reference: "Card payout".into(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    let stmts_after =
+        financial_statements(&ws, d(2026, 1, 1), d(2026, 1, 31), AccountingBasis::Accrual)
+            .unwrap();
+    assert_eq!(stmts_after.processor_fees, dec("0.30"));
+
+    // 4. 2400 Tractor Loan (LoanPayable) passes deposit verification and CPA/IIF exports.
+    let ver = verify_workspace(&ws).unwrap();
+    assert!(ver.passed, "2400 Tractor Loan should not trigger deposit error: {ver:#?}");
+    let zip = build_accountant_zip_bytes(&ws, d(2026, 1, 1), d(2026, 1, 31), "smb_general").unwrap();
+    assert!(!zip.zip_bytes.is_empty());
+    let iif = export_quickbooks_iif(&ws, None, None).unwrap();
+    assert!(!iif.content.is_empty());
+}
+
+#[test]
+fn fully_expensed_sec179_asset_allows_later_runs_and_short_stub_loan_clamps_to_maturity() {
+    let dir = TempDir::new().unwrap();
+    let (_db, ws) = open_ws(&dir, BusinessProfile::AgFarm);
+    record_opening_balances(
+        &ws,
+        OpeningBalanceRequest {
+            entry_id: "OPEN-CASH".into(),
+            date: d(2026, 1, 1),
+            memo: "Opening cash".into(),
+            lines: vec![
+                OpeningBalanceLine {
+                    account: "1100".into(),
+                    amount: dec("100000.00"),
+                    side: Some("debit".into()),
+                },
+                OpeningBalanceLine {
+                    account: "3000".into(),
+                    amount: dec("100000.00"),
+                    side: Some("credit".into()),
+                },
+            ],
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+
+    // Register a 2026 asset fully expensed via Section 179.
+    register_fixed_asset(
+        &ws,
+        RegisterFixedAssetV2Request {
+            asset_id: "SEC179-FULL".into(),
+            name: "Grain Auger".into(),
+            category: "machinery".into(),
+            in_service_date: d(2026, 5, 1),
+            acquisition_date: None,
+            cost_basis: dec("25000.00"),
+            salvage_value: Decimal::ZERO,
+            method: bomcad_books::DepreciationMethod::Section179,
+            useful_life_months: Some(60),
+            section_179_election: Some(dec("25000.00")),
+            bonus_depreciation_elected: false,
+            bonus_depreciation_rate_override: None,
+            is_real_property: false,
+            head_count: None,
+            livestock_class: bomcad_books::LivestockClass::None,
+            asset_account: "1500".into(),
+            funding_account: Some("1100".into()),
+            enterprise_tag: None,
+            serial_or_vin: None,
+            declining_balance_pct: None,
+            tax_regime: None,
+            opening_accumulated_depreciation: None,
+            opening_depreciated_through_year: None,
+            opening_section_179_carryforward: None,
+            notes: String::new(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    let run_2026 = post_depreciation_run(
+        &ws,
+        PostDepreciationRunV2Request {
+            run_id: "DEPR-2026".into(),
+            tax_year: 2026,
+            posting_date: d(2026, 12, 31),
+            asset_ids: vec![],
+            business_income_limit: None,
+            tax_regime: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(run_2026.total_depreciation, dec("25000.00"));
+
+    // Register a 2027 5-year MACRS asset and post 2027 (SEC179-FULL has $0 so no 2027 line).
+    register_fixed_asset(
+        &ws,
+        RegisterFixedAssetV2Request {
+            asset_id: "MOWER-2027".into(),
+            name: "Disc Mower".into(),
+            category: "machinery".into(),
+            in_service_date: d(2027, 4, 1),
+            acquisition_date: None,
+            cost_basis: dec("10000.00"),
+            salvage_value: Decimal::ZERO,
+            method: bomcad_books::DepreciationMethod::Macrs5,
+            useful_life_months: Some(60),
+            section_179_election: None,
+            bonus_depreciation_elected: false,
+            bonus_depreciation_rate_override: None,
+            is_real_property: false,
+            head_count: None,
+            livestock_class: bomcad_books::LivestockClass::None,
+            asset_account: "1500".into(),
+            funding_account: Some("1100".into()),
+            enterprise_tag: None,
+            serial_or_vin: None,
+            declining_balance_pct: Some(200),
+            tax_regime: None,
+            opening_accumulated_depreciation: None,
+            opening_depreciated_through_year: None,
+            opening_section_179_carryforward: None,
+            notes: String::new(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    let run_2027 = post_depreciation_run(
+        &ws,
+        PostDepreciationRunV2Request {
+            run_id: "DEPR-2027".into(),
+            tax_year: 2027,
+            posting_date: d(2027, 12, 31),
+            asset_ids: vec![],
+            business_income_limit: None,
+            tax_regime: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(run_2027.total_depreciation, dec("2000.00"));
+
+    // 2028 run MUST succeed without blocking on SEC179-FULL's omitted $0 2027 line.
+    let preview_2028 = preview_depreciation(
+        &ws,
+        &PostDepreciationRunV2Request {
+            run_id: "DEPR-2028".into(),
+            tax_year: 2028,
+            posting_date: d(2028, 12, 31),
+            asset_ids: vec![],
+            business_income_limit: None,
+            tax_regime: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(preview_2028.total_depreciation, dec("3200.00"));
+
+    // Quarterly loan from Jan 15 to Nov 15 (10 months) must clamp its 4th payment to Nov 15
+    // with prorated stub interest rather than projecting to Jan 15 of the following year.
+    let stub_loan = register_loan(
+        &ws,
+        RegisterLoanRequest {
+            loan_id: "LN-STUB".into(),
+            lender_name: "Ag Operating Bank".into(),
+            loan_kind: LoanKind::TermLoan,
+            origination_date: d(2026, 1, 15),
+            maturity_date: d(2026, 11, 15),
+            original_principal: dec("10000.00"),
+            credit_limit: None,
+            apr_percent: dec("6.00"),
+            payment_frequency: PaymentFrequency::Quarterly,
+            term_periods: None,
+            liability_account: None,
+            proceeds_account: Some("1100".into()),
+            is_mortgage: Some(false),
+            enterprise_tag: None,
+            notes: String::new(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    let sched = amortization_schedule(&stub_loan).unwrap();
+    assert_eq!(sched.len(), 4);
+    let last = sched.last().unwrap();
+    assert_eq!(last.due_date, d(2026, 11, 15));
+    assert_eq!(last.ending_balance, Decimal::ZERO);
+    // Full quarterly rate is 1.5%; 31/92 days stub must yield strictly less interest than full quarter.
+    let full_qtr_interest = (last.beginning_balance * dec("0.015")).round_dp(2);
+    assert!(
+        last.interest_amount < full_qtr_interest,
+        "expected prorated stub interest < {full_qtr_interest}, got {}",
+        last.interest_amount
+    );
 }

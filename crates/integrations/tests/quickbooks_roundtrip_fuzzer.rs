@@ -139,6 +139,7 @@ fn quickbooks_sample_iif_roundtrip_verifies_cash_pnl_tax_hints_conflict_guard_an
         format: QuickBooksFormat::Iif,
         commit: true,
         expected_tb: None,
+        business_profile: None,
     };
 
     // 1. Commit sample IIF: balanced, tied out, INV-201 settled by PMT-201.
@@ -302,6 +303,7 @@ fn multi_file_gl_plus_trial_balance_csv_ties_out_without_double_counting() {
         format: QuickBooksFormat::Auto,
         commit: true,
         expected_tb: None,
+        business_profile: None,
     };
 
     let coa_csv =
@@ -829,6 +831,7 @@ proptest! {
             format: QuickBooksFormat::Iif,
             commit: true,
             expected_tb: None,
+            business_profile: None,
         };
 
         let report = QuickBooksImporter::import_payload(&iif, &db, &opts).unwrap();

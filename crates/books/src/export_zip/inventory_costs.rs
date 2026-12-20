@@ -41,7 +41,7 @@ pub(super) fn rollforward(
     };
 
     let opening_ids = load_opening_journal_ids(ws)?;
-    let initial_stock: BTreeSet<_> = ws
+    let mut initial_stock: BTreeSet<_> = ws
         .store()
         .query(&EventFilter {
             company: Some(ws.company().clone()),
@@ -51,6 +51,21 @@ pub(super) fn rollforward(
         .into_iter()
         .map(|event| event.id)
         .collect();
+    for ev in ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("stock".into()),
+        event_type: Some("stock.received".into()),
+        ..Default::default()
+    })? {
+        if ev
+            .payload
+            .get("movement_type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m.eq_ignore_ascii_case("opening_stock") || m == "OpeningStock")
+        {
+            initial_stock.insert(ev.id);
+        }
+    }
     let openings: BTreeSet<_> = entries
         .iter()
         .filter(|entry| {

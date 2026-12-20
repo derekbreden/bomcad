@@ -758,8 +758,62 @@ pub fn collect_effective_bom_leaves(
     ref_date: NaiveDate,
     parent_qty: Decimal,
 ) -> Vec<ExplodedBomLeaf> {
+    collect_effective_bom_leaves_inner(
+        boms,
+        items,
+        company,
+        plant_id,
+        parent_part_id,
+        order_revision,
+        bom_id,
+        ref_date,
+        parent_qty,
+        false,
+    )
+    .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_effective_bom_leaves_strict(
+    boms: &[BomRecord],
+    items: &[ItemRecord],
+    company: &CompanyCode,
+    plant_id: Option<&PlantId>,
+    parent_part_id: &PartId,
+    order_revision: Option<&Revision>,
+    bom_id: Option<&str>,
+    ref_date: NaiveDate,
+    parent_qty: Decimal,
+) -> OpsServiceResult<Vec<ExplodedBomLeaf>> {
+    collect_effective_bom_leaves_inner(
+        boms,
+        items,
+        company,
+        plant_id,
+        parent_part_id,
+        order_revision,
+        bom_id,
+        ref_date,
+        parent_qty,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_effective_bom_leaves_inner(
+    boms: &[BomRecord],
+    items: &[ItemRecord],
+    company: &CompanyCode,
+    plant_id: Option<&PlantId>,
+    parent_part_id: &PartId,
+    order_revision: Option<&Revision>,
+    bom_id: Option<&str>,
+    ref_date: NaiveDate,
+    parent_qty: Decimal,
+    strict: bool,
+) -> OpsServiceResult<Vec<ExplodedBomLeaf>> {
     if parent_qty <= Decimal::ZERO {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let items_by_id: BTreeMap<&str, &ItemRecord> =
         items.iter().map(|item| (item.id.as_str(), item)).collect();
@@ -782,17 +836,33 @@ pub fn collect_effective_bom_leaves(
         parent_fixed: bool,
         parent_op_seq: Option<u32>,
         depth: usize,
+        strict: bool,
         visited: &mut BTreeSet<String>,
         fixed_lines: &mut BTreeSet<(String, usize)>,
         leaves: &mut Vec<ExplodedBomLeaf>,
         index_by_part: &mut BTreeMap<PartId, usize>,
-    ) {
-        if depth > MAX_BOM_EXPLOSION_DEPTH || parent_qty <= Decimal::ZERO {
-            return;
+    ) -> OpsServiceResult<()> {
+        if parent_qty <= Decimal::ZERO {
+            return Ok(());
+        }
+        if depth > MAX_BOM_EXPLOSION_DEPTH {
+            if strict {
+                return Err(OpsServiceError::Validation(format!(
+                    "BOM explosion for '{}' exceeded max phantom nesting depth ({MAX_BOM_EXPLOSION_DEPTH})",
+                    parent_part_id.as_str()
+                )));
+            }
+            return Ok(());
         }
         let visit_key = parent_part_id.as_str().to_string();
         if !visited.insert(visit_key.clone()) {
-            return;
+            if strict {
+                return Err(OpsServiceError::Validation(format!(
+                    "Cyclic phantom BOM detected at part '{}'",
+                    parent_part_id.as_str()
+                )));
+            }
+            return Ok(());
         }
 
         let item_rev = items_by_id
@@ -813,10 +883,17 @@ pub fn collect_effective_bom_leaves(
             ref_date,
         ) else {
             visited.remove(&visit_key);
-            return;
+            if strict && depth > 0 {
+                return Err(OpsServiceError::Validation(format!(
+                    "Phantom subassembly '{}' has no effective BOM as of {ref_date}",
+                    parent_part_id.as_str()
+                )));
+            }
+            return Ok(());
         };
 
         let effective_plant = plant_id.unwrap_or(&bom.plant_id);
+        let mut active_lines = 0usize;
         for (index, line) in bom.lines.iter().enumerate() {
             if !is_bom_line_in_effectivity_window(line, ref_date)
                 || (line.fixed_qty && !fixed_lines.insert((bom.id.clone(), index)))
@@ -830,6 +907,7 @@ pub fn collect_effective_bom_leaves(
             if line_qty <= Decimal::ZERO {
                 continue;
             }
+            active_lines += 1;
             let fixed = parent_fixed || line.fixed_qty;
             let qty_fixed = if fixed { line_qty } else { Decimal::ZERO };
             let effective_op_seq = line.operation_seq.or(parent_op_seq);
@@ -859,11 +937,12 @@ pub fn collect_effective_bom_leaves(
                     fixed,
                     effective_op_seq,
                     depth + 1,
+                    strict,
                     visited,
                     fixed_lines,
                     leaves,
                     index_by_part,
-                );
+                )?;
             } else if let Some(&idx) = index_by_part.get(&line.component_item_id) {
                 leaves[idx].qty_required += line_qty;
                 leaves[idx].qty_fixed += qty_fixed;
@@ -884,6 +963,13 @@ pub fn collect_effective_bom_leaves(
         }
 
         visited.remove(&visit_key);
+        if strict && depth > 0 && active_lines == 0 {
+            return Err(OpsServiceError::Validation(format!(
+                "Phantom subassembly '{}' has no effective BOM lines as of {ref_date}",
+                parent_part_id.as_str()
+            )));
+        }
+        Ok(())
     }
 
     explode_level(
@@ -899,20 +985,21 @@ pub fn collect_effective_bom_leaves(
         false,
         None,
         0,
+        strict,
         &mut visited,
         &mut BTreeSet::new(),
         &mut leaves,
         &mut index_by_part,
-    );
+    )?;
 
-    leaves
+    Ok(leaves
         .into_iter()
         .filter_map(|mut leaf| {
             leaf.qty_required = leaf.qty_required.round_dp(4).normalize();
             leaf.qty_fixed = leaf.qty_fixed.round_dp(4).normalize();
             (leaf.qty_required > Decimal::ZERO).then_some(leaf)
         })
-        .collect()
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -928,7 +1015,7 @@ pub fn build_wo_components_from_bom_for_order(
 ) -> OpsServiceResult<Vec<WorkOrderComponentRecord>> {
     let boms = list_all_master::<BomRecord>(db, company)?;
     let items = list_all_master::<ItemRecord>(db, company)?;
-    let leaves = collect_effective_bom_leaves(
+    let leaves = collect_effective_bom_leaves_strict(
         &boms,
         &items,
         company,
@@ -938,7 +1025,7 @@ pub fn build_wo_components_from_bom_for_order(
         bom_id,
         ref_date,
         qty_ordered,
-    );
+    )?;
     if leaves.is_empty() {
         return Ok(Vec::new());
     }
@@ -1007,7 +1094,7 @@ pub fn build_wo_reservations_from_bom_for_order(
 ) -> OpsServiceResult<Vec<ComponentReservation>> {
     let boms = list_all_master::<BomRecord>(db, company)?;
     let items = list_all_master::<ItemRecord>(db, company)?;
-    let leaves = collect_effective_bom_leaves(
+    let leaves = collect_effective_bom_leaves_strict(
         &boms,
         &items,
         company,
@@ -1017,7 +1104,7 @@ pub fn build_wo_reservations_from_bom_for_order(
         bom_id,
         ref_date,
         qty_ordered,
-    );
+    )?;
     if leaves.is_empty() {
         return Ok(Vec::new());
     }
