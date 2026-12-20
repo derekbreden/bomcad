@@ -5925,6 +5925,57 @@ fn text_contains_doc_token(haystack: &str, needle: &str) -> bool {
     })
 }
 
+fn extract_explicit_doc_refs(memo: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let bytes = memo.as_bytes();
+    let upper = memo.to_ascii_uppercase();
+    let prefixes = ["INVOICE", "INV", "BILL"];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let boundary_before = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary_before {
+            let mut matched = false;
+            for pref in prefixes {
+                if upper[i..].starts_with(pref) {
+                    let after_pref = i + pref.len();
+                    if after_pref < bytes.len() {
+                        let sep = bytes[after_pref];
+                        if sep == b'-' || sep == b'#' || sep == b' ' {
+                            let mut j = after_pref;
+                            while j < bytes.len()
+                                && (bytes[j] == b'-' || bytes[j] == b'#' || bytes[j] == b' ')
+                            {
+                                j += 1;
+                            }
+                            let start_tok = j;
+                            while j < bytes.len()
+                                && (bytes[j].is_ascii_alphanumeric()
+                                    || bytes[j] == b'-'
+                                    || bytes[j] == b'_')
+                            {
+                                j += 1;
+                            }
+                            if j > start_tok
+                                && bytes[start_tok..j].iter().any(|b| b.is_ascii_digit())
+                            {
+                                found.push(memo[i..j].trim().to_string());
+                                i = j;
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
 fn resolve_pending_iif_payments(staged: &mut StagedMigration) {
     if staged.pending_payments.is_empty() {
         return;
@@ -6034,6 +6085,13 @@ fn resolve_pending_iif_payments(staged: &mut StagedMigration) {
         }
 
         let selected: Option<Vec<usize>> = if !ref_idxs.is_empty() {
+            if let Some(&future_idx) = ref_idxs.iter().find(|&&i| docs[i].date > pay.date) {
+                staged.errors.push(format!(
+                    "IIF {label} '{}' on {} predates referenced document '{}' ({}); record pre-invoice advances as a customer deposit / vendor prepayment or correct the dates before import",
+                    pay.settlement_id, pay.date, docs[future_idx].display_id, docs[future_idx].date
+                ));
+                continue;
+            }
             let total_avail: Decimal = ref_idxs.iter().map(|&i| docs[i].remaining).sum();
             if total_avail >= amount {
                 Some(ref_idxs)
@@ -6041,6 +6099,18 @@ fn resolve_pending_iif_payments(staged: &mut StagedMigration) {
                 None
             }
         } else {
+            let unknown_refs = extract_explicit_doc_refs(&pay.memo);
+            if !unknown_refs.is_empty() {
+                staged.errors.push(format!(
+                    "Unmatched document reference(s) [{}] on IIF {label} '{}' ({} on {} for '{}'): refusing to match an unrelated open document by amount",
+                    unknown_refs.join(", "),
+                    pay.settlement_id,
+                    amount,
+                    pay.date,
+                    pay.counterparty_name
+                ));
+                continue;
+            }
             // 2. Same counterparty open documents on or before payment date (never auto-match future docs).
             let party_idxs: Vec<usize> = docs
                 .iter()
@@ -6975,25 +7045,65 @@ fn finalize_and_maybe_commit(
 
     // Build all journal and subledger event envelopes before opening the single commit transaction.
     let ordered_accounts = sort_accounts_parents_first(&staged.accounts);
+    let mut opening_stock_ev_by_date: BTreeMap<NaiveDate, EventId> = BTreeMap::new();
+    if !stock_layers_need_opening_gl {
+        for ev in &stock_layer_envelopes {
+            opening_stock_ev_by_date
+                .entry(ev.occurred_at.date_naive())
+                .or_insert(ev.id);
+        }
+    }
+    let acct_type_map: BTreeMap<AccountCode, AccountType> = ordered_accounts
+        .iter()
+        .map(|a| (AccountCode::from(a.code.as_str()), a.account_type))
+        .collect();
     let mut journal_envelopes = Vec::new();
     for je in &staged.journals {
         if already_imported_je_ids.contains(&je.id) {
             continue;
         }
         je.validate_balanced()?;
+        let mut je_to_store = je.clone();
+        if je_to_store.source_event_id.is_none() && !opening_stock_ev_by_date.is_empty() {
+            let ref_up = je_to_store.reference.to_ascii_uppercase();
+            let has_open_ref = ref_up.starts_with("OPEN-")
+                || ref_up.starts_with("OPEN:")
+                || ref_up.contains("#OPEN-")
+                || ref_up.contains("#OPEN:");
+            let debits_inv = je_to_store.lines.iter().any(|l| {
+                l.functional_debit > Decimal::ZERO && is_inv_code(l.account.as_str())
+            });
+            let credits_equity = je_to_store.lines.iter().any(|l| {
+                l.functional_credit > Decimal::ZERO
+                    && acct_type_map
+                        .get(&l.account)
+                        .is_some_and(|t| *t == AccountType::Equity)
+            });
+            if debits_inv && (has_open_ref || credits_equity) {
+                let linked_ev = opening_stock_ev_by_date
+                    .get(&je_to_store.posting_date)
+                    .copied()
+                    .or_else(|| {
+                        (opening_stock_ev_by_date.len() == 1)
+                            .then(|| *opening_stock_ev_by_date.values().next().unwrap())
+                    });
+                je_to_store.source_event_id = linked_ev;
+            }
+        }
         let mut ev = EventEnvelope::new(
             options.company.clone(),
             None,
             &options.actor_id,
             MIGRATION_WRITER_ID,
             "journal",
-            je.id.clone(),
+            je_to_store.id.clone(),
             "journal.posted",
-            serde_json::to_value(je)?,
+            serde_json::to_value(&je_to_store)?,
         );
-        ev.id = deterministic_event_id("qb-journal", options.company.as_str(), &je.id);
+        ev.id = deterministic_event_id("qb-journal", options.company.as_str(), &je_to_store.id);
         let occurred = Utc.from_utc_datetime(
-            &je.posting_date
+            &je_to_store
+                .posting_date
                 .and_hms_opt(12, 0, 0)
                 .expect("noon is valid time"),
         );
@@ -7251,6 +7361,7 @@ fn finalize_and_maybe_commit(
         }
 
         let mut new_envelopes = Vec::with_capacity(all_envelopes.len());
+        let mut seen_batch_event_ids: BTreeSet<EventId> = BTreeSet::new();
         for ev in &all_envelopes {
             if ev.event_type == "journal.posted" && tx_skip_je_ids.contains(&ev.aggregate_id) {
                 continue;
@@ -7272,6 +7383,12 @@ fn finalize_and_maybe_commit(
                 && tx_existing_layer_ids.contains(layer_id)
             {
                 continue;
+            }
+            if !seen_batch_event_ids.insert(ev.id) {
+                return Err(ErpError::Validation(format!(
+                    "Duplicate event identity '{}' within migration batch ({}/{})",
+                    ev.id, ev.aggregate_type, ev.aggregate_id
+                )));
             }
             let exists: bool = tx
                 .query_row(
@@ -8597,8 +8714,9 @@ fn parse_stock_layers_csv(
             let n = get(row, idx_name);
             if n.is_empty() { raw_part_id.clone() } else { n.to_string() }
         };
-        // Crosswalk layer part_id against already-staged IIF INVITEM records by id, prefixed
-        // ITEM-<sku>, sku, or name so one physical SKU is never split into duplicate items.
+        // Crosswalk layer part_id against already-staged IIF INVITEM records by exact id,
+        // IIF-prefixed ITEM-<id>, or SKU on an IIF stub — never by description/name alone so
+        // distinct SKUs sharing a shop description never collapse into one part.
         let part_id = if staged.items.contains_key(&raw_part_id) {
             raw_part_id.clone()
         } else {
@@ -8608,9 +8726,9 @@ fn parse_stock_layers_csv(
                 .iter()
                 .filter(|(k, it)| {
                     k.eq_ignore_ascii_case(&prefixed_id)
-                        || it.sku.eq_ignore_ascii_case(&raw_part_id)
-                        || (!sku.is_empty() && it.sku.eq_ignore_ascii_case(&sku))
-                        || (name != raw_part_id && it.name.eq_ignore_ascii_case(&name))
+                        || (k.starts_with("ITEM-")
+                            && (it.sku.eq_ignore_ascii_case(&raw_part_id)
+                                || (!sku.is_empty() && it.sku.eq_ignore_ascii_case(&sku))))
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
@@ -8689,17 +8807,27 @@ fn parse_stock_layers_csv(
                 .unwrap_or(Decimal::ZERO);
             (c, Decimal::ZERO)
         } else {
+            let minor = options.currency.minor_units();
+            let tol = Decimal::new(1, minor);
             match (cost_opt, val_opt) {
                 (Some(c), Some(v)) if c >= Decimal::ZERO && v >= Decimal::ZERO => {
-                    (c.round_dp(6), v.round_dp(options.currency.minor_units()))
+                    let expected_v = (c * remaining_qty).round_dp(minor);
+                    let rounded_v = v.round_dp(minor);
+                    if (expected_v - rounded_v).abs() > tol {
+                        staged.errors.push(format!(
+                            "Stock layers CSV '{file_name}' row {row_no}: remaining_qty ({remaining_qty}) * unit_cost ({c}) = {expected_v} contradicts remaining_value ({rounded_v}); supply consistent values or omit one to derive it"
+                        ));
+                        continue;
+                    }
+                    (c.round_dp(6), rounded_v)
                 }
                 (Some(c), None) if c >= Decimal::ZERO => (
                     c.round_dp(6),
-                    (c * remaining_qty).round_dp(options.currency.minor_units()),
+                    (c * remaining_qty).round_dp(minor),
                 ),
                 (None, Some(v)) if v >= Decimal::ZERO => (
                     (v / remaining_qty).round_dp(6),
-                    v.round_dp(options.currency.minor_units()),
+                    v.round_dp(minor),
                 ),
                 _ => {
                     staged.errors.push(format!(
@@ -8887,9 +9015,17 @@ fn build_stock_layer_envelopes(
     let mut first_layer_ev_by_date: BTreeMap<NaiveDate, EventId> = BTreeMap::new();
     let mut nat_occ: BTreeMap<(String, String, String, String, String, NaiveDate), usize> =
         BTreeMap::new();
+    let mut used_layer_ids: BTreeSet<String> = BTreeSet::new();
+    let mut explicit_seen: BTreeSet<String> = BTreeSet::new();
 
     for (sorted_idx, layer) in sorted.iter().enumerate() {
         let (unique_key, layer_id) = if let Some(ref explicit_id) = layer.explicit_layer_id {
+            if !explicit_seen.insert(explicit_id.clone()) {
+                return Err(ErpError::Validation(format!(
+                    "Duplicate explicit layer_id '{explicit_id}' in stock layers CSV; every inventory layer must have a unique layer_id"
+                )));
+            }
+            used_layer_ids.insert(explicit_id.clone());
             (format!("id:{explicit_id}"), explicit_id.clone())
         } else {
             let lot = layer
@@ -8915,6 +9051,40 @@ fn build_stock_layer_envelopes(
             let occ = nat_occ.entry(nat_key).or_insert(0);
             *occ += 1;
             let occ_n = *occ;
+            let sanitize_token = |raw: &str| -> String {
+                raw.chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                    .collect()
+            };
+            let mut qualifiers: Vec<String> = Vec::new();
+            if !layer.plant.as_str().eq_ignore_ascii_case("MAIN") {
+                qualifiers.push(sanitize_token(layer.plant.as_str()));
+            }
+            if !layer.storage_location.as_str().eq_ignore_ascii_case("MAIN") {
+                qualifiers.push(sanitize_token(layer.storage_location.as_str()));
+            }
+            if !lot.is_empty() {
+                qualifiers.push(format!("LOT-{}", sanitize_token(&lot)));
+            }
+            if !serial.is_empty() {
+                qualifiers.push(format!("SN-{}", sanitize_token(&serial)));
+            }
+            let qual_suffix = if qualifiers.is_empty() {
+                String::new()
+            } else {
+                format!("-{}", qualifiers.join("-"))
+            };
+            let mut seq = occ_n;
+            let gen_id = loop {
+                let candidate = format!(
+                    "MIG-{}-{}{qual_suffix}-{seq:03}",
+                    layer.part_id, layer.received_date
+                );
+                if used_layer_ids.insert(candidate.clone()) {
+                    break candidate;
+                }
+                seq += 1;
+            };
             (
                 format!(
                     "nat:{}:{}:{}:{}:{}:{}:{occ_n}",
@@ -8925,7 +9095,7 @@ fn build_stock_layer_envelopes(
                     serial,
                     layer.received_date
                 ),
-                format!("MIG-{}-{}-{occ_n:03}", layer.part_id, layer.received_date),
+                gen_id,
             )
         };
         let ev_id = deterministic_event_id("qb-stock-layer", options.company.as_str(), &unique_key);

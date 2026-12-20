@@ -11,7 +11,6 @@ use chrono::{NaiveDate, Utc};
 use rusqlite::{OptionalExtension, params};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use bomcad_erp_core::{
     AccountCode, CompanyCode, ErpResult, EventEnvelope, EventFilter, EventId, EventStore,
@@ -29,7 +28,7 @@ use crate::purchasing::list_vendor_bills;
 use crate::types::fmt_money_2;
 use crate::workspace::{BooksWorkspace, sha256_hex};
 
-fn fmt_money_grouped(amount: Decimal) -> String {
+pub(crate) fn fmt_money_grouped(amount: Decimal) -> String {
     let raw = fmt_money_2(amount);
     let (sign, rest) = match raw.strip_prefix('-') {
         Some(stripped) => ("-", stripped),
@@ -83,11 +82,11 @@ pub struct WorkspaceVerificationReport {
 }
 
 #[derive(Debug)]
-struct StoredCheckpointRow {
-    period_year: i32,
-    period_num: u8,
+pub(crate) struct StoredCheckpointRow {
+    pub(crate) period_year: i32,
+    pub(crate) period_num: u8,
     cutoff_event_id: String,
-    state_hash: String,
+    pub(crate) state_hash: String,
     state_json: String,
 }
 
@@ -170,19 +169,22 @@ pub fn verify_workspace(ws: &BooksWorkspace) -> ErpResult<WorkspaceVerificationR
     ];
     let passed = checks.iter().all(|c| c.passed);
 
-    let audit_digest_sha256 = compute_audit_digest(&DigestInput {
-        company_code: company.as_str(),
-        currency: &currency,
-        event_count,
-        latest_seq,
-        chain_head: &chain_head,
-        closed_periods: &closed_periods,
-        accounts: &accounts,
-        events: &events,
-        checkpoints: &checkpoints,
-        checks: &checks,
-        attachments: &verified_attachments,
-    });
+    let catalog_items = crate::verify_digest::load_catalog_items_for_digest(ws)?;
+    let audit_digest_sha256 =
+        crate::verify_digest::compute_audit_digest(&crate::verify_digest::DigestInput {
+            company_code: company.as_str(),
+            currency: &currency,
+            event_count,
+            latest_seq,
+            chain_head: &chain_head,
+            closed_periods: &closed_periods,
+            accounts: &accounts,
+            catalog_items: &catalog_items,
+            events: &events,
+            checkpoints: &checkpoints,
+            checks: &checks,
+            attachments: &verified_attachments,
+        });
 
     Ok(WorkspaceVerificationReport {
         passed,
@@ -681,7 +683,7 @@ fn check_closed_periods(
     )
 }
 
-fn event_effective_date(ev: &EventEnvelope) -> NaiveDate {
+pub(crate) fn event_effective_date(ev: &EventEnvelope) -> NaiveDate {
     let parse_iso = |v: Option<&serde_json::Value>| -> Option<NaiveDate> {
         let s = v?.as_str()?.trim();
         NaiveDate::parse_from_str(s.get(..10).unwrap_or(s), "%Y-%m-%d").ok()
@@ -736,6 +738,11 @@ pub(crate) fn check_period_cutoff_controls(
             fmt_money_grouped(ap.total_open_bills),
             fmt_money_grouped(ap.gl_ap_balance)
         ));
+    }
+    let mut grir_issues = Vec::new();
+    crate::verify_digest::check_grir_clearing(ws, cutoff, &currency, &mut grir_issues);
+    for issue in grir_issues {
+        failures.push(format!("GR/IR clearing (as of {cutoff}): {issue}"));
     }
     Ok(failures)
 }
@@ -911,8 +918,12 @@ fn check_inventory(
     if let Err(err) = ops.replay_orders_from_store_as_of(ws.store(), Some(company), cutoff)
     {
         issues.push(format!("Work-order replay failed: {err}"));
-    } else if cutoff == NaiveDate::MAX && !ops.work_orders().is_empty() {
-        let reversed_ids: BTreeSet<EventId> = events.iter().filter_map(|e| e.reverses).collect();
+    } else if !ops.work_orders().is_empty() {
+        let reversed_ids: BTreeSet<EventId> = events
+            .iter()
+            .filter(|e| cutoff == NaiveDate::MAX || event_effective_date(e) <= cutoff)
+            .filter_map(|e| e.reverses)
+            .collect();
         let mut stock_issue_qty: BTreeMap<(String, PartId), Decimal> = BTreeMap::new();
         let mut stock_issue_unit_match: BTreeMap<(String, PartId), bool> = BTreeMap::new();
         let mut stock_issue_reserved_val: BTreeMap<String, Decimal> = BTreeMap::new();
@@ -924,6 +935,7 @@ fn check_inventory(
             if !ev.event_type.starts_with("stock.")
                 || ev.reverses.is_some()
                 || reversed_ids.contains(&ev.id)
+                || (cutoff != NaiveDate::MAX && event_effective_date(ev) > cutoff)
             {
                 continue;
             }
@@ -973,10 +985,13 @@ fn check_inventory(
         let mut gl_wip_1310 = Decimal::ZERO;
         let mut has_gl_wip_postings = false;
         for ev in events {
-            if ev.event_type != "journal.posted" {
+            if ev.event_type != "journal.posted" && ev.event_type != "journal.reversed" {
                 continue;
             }
             if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload.clone()) {
+                if cutoff != NaiveDate::MAX && je.posting_date > cutoff {
+                    continue;
+                }
                 for line in &je.lines {
                     if line.account.as_str() == accounts::INVENTORY_WIP {
                         has_gl_wip_postings = true;
@@ -1316,57 +1331,10 @@ fn check_subledgers(ws: &BooksWorkspace, currency: &str) -> VerificationCheck {
         }
     }
 
-    match bomcad_procure::received_goods(ws.store(), ws.company()) {
-        Ok(receipts) if !receipts.is_empty() => {
-            if let Ok(bills_report) = list_vendor_bills(ws, NaiveDate::MAX) {
-                let cent = Decimal::new(1, 2);
-                for rec in &receipts {
-                    let mut billed_fn = Decimal::ZERO;
-                    for bill in bills_report
-                        .bills
-                        .iter()
-                        .filter(|b| b.receipt_id.as_deref() == Some(rec.receipt.gr_id.as_str()))
-                    {
-                        if let Ok(Some(posted)) =
-                            crate::accounts::find_existing_journal(ws, &bill.journal_entry_id)
-                        {
-                            for line in &posted.entry.lines {
-                                if line.account.as_str() == accounts::GR_IR_CLEARING {
-                                    billed_fn += line.functional_debit - line.functional_credit;
-                                }
-                            }
-                        }
-                    }
-                    if billed_fn > rec.clearing + cent {
-                        issues.push(format!(
-                            "Goods receipt '{}' is over-cleared in GR/IR (2110): billed clearing {} exceeds receipt accrual {} by {}",
-                            rec.receipt.gr_id,
-                            fmt_money_grouped(billed_fn),
-                            fmt_money_grouped(rec.clearing),
-                            fmt_money_grouped(billed_fn - rec.clearing)
-                        ));
-                    }
-                }
-            }
-            if let Ok(engine) = build_finance_engine(ws)
-                && let Ok(tb) = engine.trial_balance(ws.store(), ws.company(), NaiveDate::MAX)
-            {
-                let gl_grir_credit = -tb.account_debit_minus_credit(accounts::GR_IR_CLEARING);
-                if gl_grir_credit < -Decimal::new(1, 2) {
-                    issues.push(format!(
-                        "GR/IR clearing (2110) has a negative liability balance ({} {currency}); check over-cleared or mismatched goods receipts",
-                        fmt_money_grouped(gl_grir_credit)
-                    ));
-                }
-            }
-        }
-        Ok(_) => {}
-        Err(err) => {
-            issues.push(format!("Goods receipt GR/IR replay failed: {err}"));
-        }
-    }
-    if let Ok(fa_issues) = crate::assets_loans::verify_depreciation_register_parity(ws) {
-        issues.extend(fa_issues);
+    crate::verify_digest::check_grir_clearing(ws, NaiveDate::MAX, currency, &mut issues);
+    match crate::assets_loans::verify_depreciation_register_parity(ws) {
+        Ok(fa_issues) => issues.extend(fa_issues),
+        Err(err) => issues.push(format!("Fixed-asset depreciation parity check failed: {err}")),
     }
 
     match crate::checks::list_checks(ws) {
@@ -1418,20 +1386,6 @@ fn check_subledgers(ws: &BooksWorkspace, currency: &str) -> VerificationCheck {
         count,
         issues,
     }
-}
-
-struct DigestInput<'a> {
-    company_code: &'a str,
-    currency: &'a str,
-    event_count: u64,
-    latest_seq: u64,
-    chain_head: &'a str,
-    closed_periods: &'a [String],
-    accounts: &'a BTreeMap<AccountCode, crate::accounts::BooksAccount>,
-    events: &'a [EventEnvelope],
-    checkpoints: &'a [StoredCheckpointRow],
-    checks: &'a [VerificationCheck],
-    attachments: &'a [(String, String)],
 }
 
 fn collect_attachment_ids_from_json(value: &serde_json::Value, out: &mut BTreeSet<String>) {
@@ -1509,90 +1463,6 @@ fn check_attachments(
         },
         verified,
     )
-}
-
-fn compute_audit_digest(input: &DigestInput<'_>) -> String {
-    let mut hasher = Sha256::new();
-    let feed = |h: &mut Sha256, label: &str, bytes: &[u8]| {
-        h.update(label.as_bytes());
-        h.update(b":");
-        h.update((bytes.len() as u64).to_be_bytes());
-        h.update(bytes);
-        h.update(b"\n");
-    };
-
-    feed(&mut hasher, "company", input.company_code.as_bytes());
-    feed(&mut hasher, "currency", input.currency.as_bytes());
-    feed(&mut hasher, "event_count", &input.event_count.to_be_bytes());
-    feed(&mut hasher, "latest_seq", &input.latest_seq.to_be_bytes());
-    feed(&mut hasher, "chain_head", input.chain_head.as_bytes());
-    for period in input.closed_periods {
-        feed(&mut hasher, "closed_period", period.as_bytes());
-    }
-    for (code, acct) in input.accounts {
-        feed(&mut hasher, "acct_code", code.as_str().as_bytes());
-        feed(&mut hasher, "acct_name", acct.name.as_bytes());
-        feed(
-            &mut hasher,
-            "acct_type",
-            format!("{:?}", acct.account_type).as_bytes(),
-        );
-        feed(&mut hasher, "acct_role", format!("{:?}", acct.role).as_bytes());
-        feed(&mut hasher, "acct_active", &[u8::from(acct.active)]);
-        feed(
-            &mut hasher,
-            "acct_parent",
-            acct.parent_code.as_ref().map_or("", AccountCode::as_str).as_bytes(),
-        );
-        feed(
-            &mut hasher,
-            "acct_tax_line",
-            acct.tax_line_hint.as_deref().unwrap_or("").as_bytes(),
-        );
-    }
-    for ev in input.events {
-        let seq = ev.seq.unwrap_or(0);
-        feed(&mut hasher, "ev_seq", &seq.to_be_bytes());
-        feed(&mut hasher, "ev_id", ev.id.to_string().as_bytes());
-        feed(&mut hasher, "ev_actor", ev.actor_id.as_bytes());
-        feed(&mut hasher, "ev_writer", ev.writer_id.as_bytes());
-        feed(
-            &mut hasher,
-            "ev_occurred_at",
-            ev.occurred_at.to_rfc3339().as_bytes(),
-        );
-        feed(&mut hasher, "ev_type", ev.event_type.as_bytes());
-        feed(&mut hasher, "ev_agg", ev.aggregate_id.as_bytes());
-        if let Ok(payload_bytes) = serde_json::to_vec(&ev.payload) {
-            feed(&mut hasher, "ev_payload", &payload_bytes);
-        }
-    }
-    for cp in input.checkpoints {
-        let key = format!("{:04}-{:02}", cp.period_year, cp.period_num);
-        feed(&mut hasher, "cp_period", key.as_bytes());
-        feed(&mut hasher, "cp_hash", cp.state_hash.as_bytes());
-    }
-    for check in input.checks {
-        feed(&mut hasher, "check_id", check.id.as_bytes());
-        feed(&mut hasher, "check_ok", &[u8::from(check.passed)]);
-        feed(&mut hasher, "check_count", &(check.count as u64).to_be_bytes());
-        feed(&mut hasher, "check_summary", check.summary.as_bytes());
-        for issue in &check.issues {
-            feed(&mut hasher, "check_issue", issue.as_bytes());
-        }
-    }
-    for (att_id, att_sha) in input.attachments {
-        feed(&mut hasher, "att_id", att_id.as_bytes());
-        feed(&mut hasher, "att_sha256", att_sha.as_bytes());
-    }
-
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 #[cfg(test)]

@@ -512,7 +512,7 @@ pub(super) fn build_cogs_rollforward_csv(
     coa: &bomcad_finance::ChartOfAccounts,
     statements: &crate::reports::BooksFinancialStatements,
     entries: &[JournalEntry],
-) -> ErpResult<String> {
+) -> ErpResult<(String, Decimal)> {
     let costs = inventory_costs::rollforward(ws, catalog, coa, statements, entries)?;
     let goods_available = costs.opening + costs.purchases + costs.labor + costs.other + costs.direct;
     let calculated_cogs = goods_available - costs.ending;
@@ -591,6 +591,7 @@ pub(super) fn build_cogs_rollforward_csv(
             .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
 
+    let mut residual_variance = variance;
     if !costs.variance_bridge.is_empty() {
         let mut bridged_total = Decimal::ZERO;
         for (code, amt) in &costs.variance_bridge {
@@ -607,16 +608,17 @@ pub(super) fn build_cogs_rollforward_csv(
             ])
             .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
         }
+        residual_variance = variance - bridged_total;
         wtr.write_record([
             "Unexplained Rollforward Variance After P&L Bridge",
             "Reconciliation Check",
-            &fmt_money_2(variance - bridged_total),
+            &fmt_money_2(residual_variance),
             "Residual difference not accounted for by P&L production or scrap variance accounts",
         ])
         .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
 
-    csv_into_string(wtr)
+    Ok((csv_into_string(wtr)?, residual_variance.round_dp(2)))
 }
 
 pub(super) fn build_schedule_f_csv(

@@ -7,6 +7,7 @@ fn macrs_tables_sum_to_exact_100_percent() {
         MACRS_5_HY,
         MACRS_7_HY,
         MACRS_10_HY,
+        MACRS_10_SL_HY,
         MACRS_15_HY,
         MACRS_20_HY,
     ] {
@@ -18,6 +19,7 @@ fn macrs_tables_sum_to_exact_100_percent() {
         MACRS_5_MQ,
         MACRS_7_MQ,
         MACRS_10_MQ,
+        MACRS_10_SL_MQ,
         MACRS_15_MQ,
         MACRS_20_MQ,
     ] {

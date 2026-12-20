@@ -6,7 +6,14 @@ import { DrawerModal } from "../../../components/DrawerModal";
 import { rememberAnnualPosting } from "../reportPeriod";
 import { LoadErrorBanner } from "./LoadErrorBanner";
 import { bomcadApi, formatApiError } from "../../../api/client";
-import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
+import {
+  formatMoney,
+  formatShortDate,
+  parseDecimal,
+  parseStrictDecimal,
+  parseStrictDecimalString,
+  todayIsoDate,
+} from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
 
 export interface RegisterFixedAssetModalProps {
@@ -26,7 +33,8 @@ const MACRS_OPTIONS = [
   { value: "macrs3", label: "MACRS 3-Year (Breeding hogs, specialty tools)" },
   { value: "macrs5", label: "MACRS 5-Year (New farm machinery & equipment [post-2017], trucks, breeding cattle)" },
   { value: "macrs7", label: "MACRS 7-Year (Used farm machinery & equipment, grain bins, CNC mills)" },
-  { value: "macrs10", label: "MACRS 10-Year (Single-purpose ag structures, fruit/nut trees & vines)" },
+  { value: "macrs10", label: "MACRS 10-Year (Single-purpose ag structures)" },
+  { value: "macrs10_sl", label: "MACRS 10-Year Straight-Line (Fruit & nut bearing trees, vines — IRC §168(b)(3)(E))" },
   { value: "macrs15", label: "MACRS 15-Year (Land improvements, drainage tile, wells)" },
   { value: "macrs20", label: "MACRS 20-Year (Farm buildings, machine sheds)" },
   { value: "macrs27_5", label: "MACRS 27.5-Year (Residential rental real property)" },
@@ -195,8 +203,35 @@ export function RegisterFixedAssetModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const basisNum = livestockClass === "raised_breeding" ? 0 : parseDecimal(costBasis);
-    const sec179Num = parseDecimal(sec179Election);
+    let basisStr = "0.00";
+    let basisNum = 0;
+    if (livestockClass !== "raised_breeding") {
+      const parsedBasis = parseStrictDecimalString(costBasis, 2);
+      if (parsedBasis === null || Number(parsedBasis) < 0) {
+        pushToast({ tone: "warn", title: "Enter a valid cost basis", detail: "Use standard US decimal format (e.g. 45000.00)." });
+        return;
+      }
+      basisStr = parsedBasis;
+      basisNum = Number(parsedBasis);
+    }
+    const salvageStr = salvageValue.trim() ? parseStrictDecimalString(salvageValue, 2) : "0.00";
+    if (salvageStr === null || Number(salvageStr) < 0) {
+      pushToast({ tone: "warn", title: "Enter a valid salvage value", detail: "Use standard US decimal format (e.g. 0.00)." });
+      return;
+    }
+    const sec179Str = sec179Election.trim() ? parseStrictDecimalString(sec179Election, 2) : "0.00";
+    if (sec179Str === null || Number(sec179Str) < 0) {
+      pushToast({ tone: "warn", title: "Enter a valid Section 179 election", detail: "Use standard US decimal format (e.g. 10000.00)." });
+      return;
+    }
+    const sec179Num = Number(sec179Str);
+    const openingAccumStr = openingAccumDepr.trim()
+      ? parseStrictDecimalString(openingAccumDepr, 2)
+      : null;
+    if (openingAccumDepr.trim() && (openingAccumStr === null || Number(openingAccumStr) < 0)) {
+      pushToast({ tone: "warn", title: "Enter a valid opening depreciation amount", detail: "Use standard US decimal format (e.g. 15000.00)." });
+      return;
+    }
     const methodLabel = MACRS_OPTIONS.find((o) => o.value === method)?.label ?? method;
     const payload: Record<string, unknown> = {
       asset_id: assetId.trim(),
@@ -204,10 +239,10 @@ export function RegisterFixedAssetModal({
       category,
       in_service_date: inServiceDate,
       ...(acquisitionDate.trim() ? { acquisition_date: acquisitionDate.trim() } : {}),
-      cost_basis: basisNum.toFixed(2),
-      salvage_value: parseDecimal(salvageValue).toFixed(2),
-      ...(openingAccumDepr.trim()
-        ? { opening_accumulated_depreciation: parseDecimal(openingAccumDepr).toFixed(2) }
+      cost_basis: basisStr,
+      salvage_value: salvageStr,
+      ...(openingAccumStr !== null
+        ? { opening_accumulated_depreciation: openingAccumStr }
         : {}),
       ...(openingDeprThroughYear.trim() && Number.isFinite(Number(openingDeprThroughYear))
         ? { opening_depreciated_through_year: Math.trunc(Number(openingDeprThroughYear)) }
@@ -216,7 +251,7 @@ export function RegisterFixedAssetModal({
       ...(supportsDecliningBalanceRate
         ? { declining_balance_pct: is15Or20Yr ? 150 : decliningBalancePct }
         : {}),
-      ...(sec179Num > 0 ? { section_179_election: sec179Num.toFixed(2) } : {}),
+      ...(sec179Num > 0 ? { section_179_election: sec179Str } : {}),
       bonus_depreciation_elected: bonusElected,
       ...(bonusElected || sec179Num > 0 ? { tax_regime: taxRegime } : {}),
       livestock_class: livestockClass,
@@ -1139,21 +1174,27 @@ export function RegisterLoanModal({ open, onClose, onRegistered }: RegisterLoanM
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const principalNum = parseDecimal(originalPrincipal);
-    if (loanKind === "term_loan" && (!originalPrincipal.trim() || principalNum <= 0)) {
-      pushToast({ tone: "warn", title: "Enter a starting principal amount", detail: "Provide a principal balance greater than $0.00 before registering." });
+    const principalStr = originalPrincipal.trim()
+      ? parseStrictDecimalString(originalPrincipal, 2)
+      : "0.00";
+    const principalNum = principalStr !== null ? Number(principalStr) : NaN;
+    if (loanKind === "term_loan" && (!originalPrincipal.trim() || principalStr === null || principalNum <= 0)) {
+      pushToast({ tone: "warn", title: "Enter a starting principal amount", detail: "Provide a valid principal balance greater than $0.00 (e.g. 50000.00)." });
       return;
     }
-    if (loanKind === "operating_loc" && originalPrincipal.trim() && principalNum < 0) {
-      pushToast({ tone: "warn", title: "Starting principal cannot be negative" });
+    if (loanKind === "operating_loc" && originalPrincipal.trim() && (principalStr === null || principalNum < 0)) {
+      pushToast({ tone: "warn", title: "Enter a valid starting principal", detail: "Use standard US decimal format and a non-negative balance." });
       return;
     }
-    if (loanKind === "operating_loc" && (!creditLimit.trim() || parseDecimal(creditLimit) <= 0)) {
-      pushToast({ tone: "warn", title: "Enter an LOC credit limit greater than $0.00" });
+    const creditLimitStr = loanKind === "operating_loc" ? parseStrictDecimalString(creditLimit, 2) : null;
+    if (loanKind === "operating_loc" && (!creditLimit.trim() || creditLimitStr === null || Number(creditLimitStr) <= 0)) {
+      pushToast({ tone: "warn", title: "Enter an LOC credit limit greater than $0.00", detail: "Use standard US decimal format (e.g. 250000.00)." });
       return;
     }
-    if (!aprPercent.trim() || parseDecimal(aprPercent) < 0) {
-      pushToast({ tone: "warn", title: "Enter an APR percentage", detail: "Provide the loan interest rate (e.g. 6.75) before registering." });
+    const aprStr = parseStrictDecimalString(aprPercent, 3, { allowPercent: true });
+    const aprNum = parseStrictDecimal(aprPercent, { allowPercent: true });
+    if (!aprPercent.trim() || aprStr === null || aprNum === null || aprNum < 0 || aprNum > 100) {
+      pushToast({ tone: "warn", title: "Enter a valid APR percentage", detail: "Provide the loan interest rate in US decimal format (e.g. 6.75 or 6.75%)." });
       return;
     }
     const payload: Record<string, unknown> = {
@@ -1162,9 +1203,9 @@ export function RegisterLoanModal({ open, onClose, onRegistered }: RegisterLoanM
       loan_kind: loanKind,
       lender_name: lenderName.trim(),
       liability_account: liabilityAccount.trim(),
-      original_principal: principalNum.toFixed(2),
-      ...(loanKind === "operating_loc" ? { credit_limit: parseDecimal(creditLimit).toFixed(2) } : {}),
-      apr_percent: parseDecimal(aprPercent).toFixed(3),
+      original_principal: principalStr ?? "0.00",
+      ...(loanKind === "operating_loc" && creditLimitStr !== null ? { credit_limit: creditLimitStr } : {}),
+      apr_percent: aprStr,
       origination_date: originationDate,
       maturity_date: maturityDate,
       payment_frequency: paymentFrequency,

@@ -1809,3 +1809,156 @@ ENDTRNS
     assert!(!rep_spl.committed, "conflicting SPL date must fail closed: {rep_spl:#?}");
     assert_eq!(rep_spl.journals_persisted, 0);
 }
+
+#[test]
+fn opening_inv_cogs_rollforward_distinct_skus_multi_lot_cost_check_and_pre_invoice_guard() {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    // 1. IIF GENERAL JOURNAL #OPEN-INV + stock layers produces $0 variance on 06_cogs_inventory_rollforward.csv.
+    let shop_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tChecking\tBANK\t1100
+ACCNT\tInventory Asset\tOCASSET\t1300
+ACCNT\tOwner Equity\tEQUITY\t3000
+ACCNT\tParts Sales\tINC\t4000
+ACCNT\tCost of Goods Sold\tCOGS\t5000
+!INVITEM\tNAME\tINVITEMTYPE\tDESC\tACCNT\tASSETACCNT\tCOGSACCNT\tPRICE\tCOST
+INVITEM\tSKU000\tINVENTORY\t700x28 Tube\tParts Sales\tInventory Asset\tCost of Goods Sold\t9.99\t4.00
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t1011\tGENERAL JOURNAL\t01/02/2026\tInventory Asset\t\t40.00\tOPEN-INV\tOpening stock
+SPL\t1012\tGENERAL JOURNAL\t01/02/2026\tOwner Equity\t\t-40.00\tOPEN-INV\tOpening stock
+ENDTRNS
+";
+    let shop_layers = "\
+part_id,sku,name,received_date,remaining_qty,unit_cost,remaining_value
+SKU000,SKU000,700x28 Tube,2026-01-02,10,4.00,40.00
+";
+    let shop_iif_path = dir.path().join("shop_open.iif");
+    std::fs::write(&shop_iif_path, shop_iif).unwrap();
+    std::fs::write(shop_iif_path.with_extension("stock-layers.csv"), shop_layers).unwrap();
+    let db_shop = Arc::new(TenantDb::open(dir.path().join("shop_open.sqlite")).unwrap());
+    let rep_shop = QuickBooksImporter::import_path(
+        &shop_iif_path,
+        &db_shop,
+        &QuickBooksImportOptions {
+            company: CompanyCode::new("SHOP"),
+            commit: true,
+            as_of_date: d(2026, 1, 31),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_shop.committed, "{rep_shop:#?}");
+    let ws_shop = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_shop),
+        CompanyCode::new("SHOP"),
+        dir.path().join("att_shop"),
+        Some(BusinessProfile::SmbGeneral),
+    )
+    .unwrap();
+    let zip = bomcad_books::build_accountant_zip_bytes(&ws_shop, d(2026, 1, 1), d(2026, 12, 31), "smb_general").unwrap();
+    let mut zarch = zip::ZipArchive::new(std::io::Cursor::new(zip.zip_bytes)).unwrap();
+    let mut cogs_csv = String::new();
+    std::io::Read::read_to_string(&mut zarch.by_name("06_cogs_inventory_rollforward.csv").unwrap(), &mut cogs_csv).unwrap();
+    assert!(cogs_csv.contains("Beginning Inventory,Form 1125-A Line 1 / Schedule C Line 35,40.00"), "{cogs_csv}");
+    assert!(cogs_csv.contains("Rollforward vs GL Variance,Reconciliation Check,0.00"), "{cogs_csv}");
+
+    // 2. Distinct SKUs sharing a name stay separate AND two lots on the same date survive round-trip.
+    let mfg_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tInventory Asset\tOCASSET\t1300
+ACCNT\tOwner Equity\tEQUITY\t3000
+";
+    let mfg_layers = "\
+part_id,sku,name,lot_id,received_date,remaining_qty,unit_cost,remaining_value
+PART-M,PM-1,Valve Body,LOT-1,2026-01-05,10,10.00,100.00
+PART-M,PM-1,Valve Body,LOT-2,2026-01-05,7,10.00,70.00
+PART-SS,SS-2,Valve Body,LOT-3,2026-01-05,5,20.00,100.00
+";
+    let mfg_path = dir.path().join("mfg_lots.iif");
+    std::fs::write(&mfg_path, mfg_iif).unwrap();
+    std::fs::write(mfg_path.with_extension("stock-layers.csv"), mfg_layers).unwrap();
+    let db_mfg = Arc::new(TenantDb::open(dir.path().join("mfg_lots.sqlite")).unwrap());
+    let rep_mfg = QuickBooksImporter::import_path(
+        &mfg_path,
+        &db_mfg,
+        &QuickBooksImportOptions {
+            company: CompanyCode::new("MFG"),
+            commit: true,
+            as_of_date: d(2026, 1, 31),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_mfg.committed && rep_mfg.stock_layers_persisted == 3, "{rep_mfg:#?}");
+    let mfg_items = db_mfg
+        .with_reader(|c| MasterStore::list::<ItemRecord>(c, &ListQuery { company: Some("MFG".into()), ..Default::default() }))
+        .unwrap();
+    assert_eq!(mfg_items.items.len(), 2, "distinct SKUs with shared name must not merge");
+    let ws_mfg = BooksWorkspace::open_on_tenant_db(Arc::clone(&db_mfg), CompanyCode::new("MFG"), dir.path().join("att_mfg"), Some(BusinessProfile::EnterpriseMfg)).unwrap();
+    let exp_mfg = export_quickbooks_iif(&ws_mfg, None, None).unwrap();
+    let re_mfg_path = dir.path().join("mfg_re.iif");
+    std::fs::write(&re_mfg_path, &exp_mfg.content).unwrap();
+    std::fs::write(re_mfg_path.with_extension("stock-layers.csv"), exp_mfg.stock_layers_csv.as_ref().unwrap()).unwrap();
+    let db_mfg2 = Arc::new(TenantDb::open(dir.path().join("mfg_re.sqlite")).unwrap());
+    let rep_mfg2 = QuickBooksImporter::import_path(
+        &re_mfg_path,
+        &db_mfg2,
+        &QuickBooksImportOptions { company: CompanyCode::new("MFG2"), commit: true, as_of_date: d(2026, 1, 31), ..Default::default() },
+    )
+    .unwrap();
+    assert!(rep_mfg2.committed && rep_mfg2.stock_layers_persisted == 3, "{rep_mfg2:#?}");
+    let ws_mfg2 = BooksWorkspace::open_on_tenant_db(Arc::clone(&db_mfg2), CompanyCode::new("MFG2"), dir.path().join("att_mfg2"), Some(BusinessProfile::EnterpriseMfg)).unwrap();
+    assert!(verify_workspace(&ws_mfg2).unwrap().passed);
+
+    // 3. Contradictory qty * unit_cost != remaining_value fails closed.
+    let bad_cost_path = dir.path().join("bad_cost.iif");
+    std::fs::write(&bad_cost_path, mfg_iif).unwrap();
+    std::fs::write(
+        bad_cost_path.with_extension("stock-layers.csv"),
+        "part_id,received_date,remaining_qty,unit_cost,remaining_value\nPART-M,2026-01-05,5,15.00,70.00\n",
+    )
+    .unwrap();
+    let db_bc = Arc::new(TenantDb::open(dir.path().join("bad_cost.sqlite")).unwrap());
+    let rep_bc = QuickBooksImporter::import_path(
+        &bad_cost_path,
+        &db_bc,
+        &QuickBooksImportOptions { company: CompanyCode::new("BC"), commit: true, as_of_date: d(2026, 1, 31), ..Default::default() },
+    )
+    .unwrap();
+    assert!(!rep_bc.committed && rep_bc.errors.iter().any(|e| e.contains("contradicts")), "{rep_bc:#?}");
+
+    // 4. Pre-invoice payment (2026-12-31 paying 2027-01-02 invoice) & stale memo ref (INV-999) fail closed.
+    for (name, pmt_date, memo, expected_err) in [
+        ("pre_inv", "12/31/2026", "Payment for INV-201", "predates referenced document"),
+        ("stale_ref", "01/15/2027", "Payment for INV-999", "Unmatched document reference"),
+    ] {
+        let iif = format!(
+            "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n\
+             ACCNT\tChecking\tBANK\t1100\n\
+             ACCNT\tAccounts Receivable\tAR\t1200\n\
+             ACCNT\tSales\tINC\t4000\n\
+             !TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n\
+             !SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n\
+             !ENDTRNS\n\
+             TRNS\t1\tINVOICE\t01/02/2027\tAccounts Receivable\tAcme\t640.00\tINV-201\tSpraying\n\
+             SPL\t2\tINVOICE\t01/02/2027\tSales\tAcme\t-640.00\tINV-201\tSpraying\n\
+             ENDTRNS\n\
+             TRNS\t3\tPAYMENT\t{pmt_date}\tChecking\tAcme\t640.00\tPMT-201\t{memo}\n\
+             SPL\t4\tPAYMENT\t{pmt_date}\tAccounts Receivable\tAcme\t-640.00\tPMT-201\t{memo}\n\
+             ENDTRNS\n"
+        );
+        let p = dir.path().join(format!("{name}.iif"));
+        std::fs::write(&p, iif).unwrap();
+        let db_p = Arc::new(TenantDb::open(dir.path().join(format!("{name}.sqlite"))).unwrap());
+        let rep_p = QuickBooksImporter::import_path(
+            &p,
+            &db_p,
+            &QuickBooksImportOptions { company: CompanyCode::new(name), commit: true, as_of_date: d(2027, 1, 31), ..Default::default() },
+        )
+        .unwrap();
+        assert!(!rep_p.committed && rep_p.errors.iter().any(|e| e.contains(expected_err)), "{name}: {rep_p:#?}");
+    }
+}

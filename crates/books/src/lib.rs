@@ -24,6 +24,7 @@ pub mod reports;
 pub mod tax_payroll;
 pub mod types;
 pub mod verify;
+mod verify_digest;
 pub mod workspace;
 
 pub use accounts::*;

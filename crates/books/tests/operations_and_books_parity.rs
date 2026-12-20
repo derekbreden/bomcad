@@ -1723,3 +1723,181 @@ fn bank_csv_rejects_comma_decimal_schedule_f_routes_spraying_repairs_and_migrate
     .expect_err("migrated asset with opening depreciation must reject funding_account");
     assert!(mig_err.to_string().contains("Register Only"), "{mig_err}");
 }
+
+#[test]
+fn catalog_price_tamper_changes_audit_digest_unsupported_grir_fails_and_fruit_tree_uses_macrs10_sl() {
+    // 1. Direct SQLite edit of ItemRecord.default_sell_price changes audit_digest_sha256.
+    let tmp = TempDir::new().unwrap();
+    let (db, ws) = setup_bike_shop(&tmp, "price_digest");
+    let before = verify_workspace(&ws).unwrap();
+    assert!(before.passed, "{before:#?}");
+    db.with_writer_tx(|tx| {
+        tx.execute(
+            "UPDATE master_entities SET payload_json = replace(payload_json, '\"default_sell_price\":\"9.00\"', '\"default_sell_price\":\"8.00\"') WHERE id = 'T0'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let after = verify_workspace(&ws).unwrap();
+    assert_ne!(
+        before.audit_digest_sha256, after.audit_digest_sha256,
+        "mutating catalog sell price in master_entities must change audit_digest_sha256"
+    );
+
+    // 2. Unsupported $5,000 credit to GR/IR Clearing 2110 without goods receipts fails verify & CPA export.
+    bomcad_books::create_account(
+        &ws,
+        bomcad_books::CreateAccountRequest {
+            code: "2110".into(),
+            name: "GR/IR Clearing".into(),
+            account_type: bomcad_erp_core::AccountType::Liability,
+            role: bomcad_books::AccountRole::ReceiptClearing,
+            tax_line_hint: None,
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    bomcad_books::post_manual_journal(
+        &ws,
+        bomcad_books::PostManualJournalRequest {
+            entry_id: "JE-UNBACKED-GRIR".into(),
+            date: d(2026, 2, 1),
+            reference: "ACCR-2110".into(),
+            memo: "Manual GR/IR accrual without goods receipt".into(),
+            period_13_adjustment: false,
+            lines: vec![
+                bomcad_books::ManualJournalLineInput {
+                    account: "6300".into(),
+                    debit: Some(dec("5000.00")),
+                    credit: None,
+                    memo: String::new(),
+                    dimensions: None,
+                    cost_center: None,
+                    wbs: None,
+                },
+                bomcad_books::ManualJournalLineInput {
+                    account: "2110".into(),
+                    debit: None,
+                    credit: Some(dec("5000.00")),
+                    memo: String::new(),
+                    dimensions: None,
+                    cost_center: None,
+                    wbs: None,
+                },
+            ],
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    let bad_grir = verify_workspace(&ws).unwrap();
+    assert!(!bad_grir.passed, "unbacked GR/IR 2110 must fail verify: {bad_grir:#?}");
+    assert!(
+        bad_grir
+            .checks
+            .iter()
+            .flat_map(|c| c.issues.iter())
+            .any(|i| i.contains("GR/IR clearing (2110)")),
+        "{bad_grir:#?}"
+    );
+    assert!(
+        build_accountant_zip_bytes(&ws, d(2026, 1, 1), d(2026, 12, 31), "smb_general").is_err(),
+        "CPA export must fail closed on unbacked GR/IR 2110"
+    );
+
+    // 3. Bearing fruit trees reject 10-yr DB and use 10-yr MACRS Straight-Line (5% yr 1 = $2,500 on $50k).
+    let fdb = Arc::new(TenantDb::open(tmp.path().join("orchard.sqlite")).unwrap());
+    fdb.with_writer_tx(|tx| {
+        MasterStore::init_schema(tx)?;
+        let co: CompanyRecord = from_value(json!({
+            "company_code": "ORCH",
+            "legal_name": "Prairie Creek Orchards",
+            "business_profile": BusinessProfile::AgFarm,
+            "base_currency": "USD"
+        }))?;
+        MasterStore::create(tx, &co)?;
+        Ok(())
+    })
+    .unwrap();
+    let fws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&fdb),
+        CompanyCode::new("ORCH"),
+        tmp.path().join("att_orch"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+    let db_err = register_fixed_asset(
+        &fws,
+        bomcad_books::RegisterFixedAssetRequest {
+            asset_id: "FA-APPLE-BAD".into(),
+            name: "Honeycrisp Apple Trees (Block B)".into(),
+            category: "fruit_trees".into(),
+            in_service_date: d(2026, 4, 15),
+            cost_basis: dec("50000.00"),
+            salvage_value: Decimal::ZERO,
+            method: bomcad_books::DepreciationMethod::Macrs10,
+            useful_life_months: None,
+            section_179_election: None,
+            livestock_class: bomcad_books::LivestockClass::None,
+            asset_account: "1500".into(),
+            funding_account: None,
+            enterprise_tag: Some("orchard".into()),
+            serial_or_vin: None,
+            notes: String::new(),
+            sign_off: owner_sign_off(),
+        },
+    )
+    .expect_err("fruit trees must reject 10-yr declining balance");
+    assert!(db_err.to_string().contains("macrs10_sl"), "{db_err}");
+
+    register_fixed_asset(
+        &fws,
+        bomcad_books::RegisterFixedAssetRequest {
+            asset_id: "FA-APPLE-OK".into(),
+            name: "Honeycrisp Apple Trees (Block B)".into(),
+            category: "fruit_trees".into(),
+            in_service_date: d(2026, 4, 15),
+            cost_basis: dec("50000.00"),
+            salvage_value: Decimal::ZERO,
+            method: bomcad_books::DepreciationMethod::Macrs10Sl,
+            useful_life_months: None,
+            section_179_election: None,
+            livestock_class: bomcad_books::LivestockClass::None,
+            asset_account: "1500".into(),
+            funding_account: None,
+            enterprise_tag: Some("orchard".into()),
+            serial_or_vin: None,
+            notes: String::new(),
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    let run_2026 = post_depreciation_run(
+        &fws,
+        PostDepreciationRunV2Request {
+            run_id: "DEPR-ORCH-2026".into(),
+            tax_year: 2026,
+            posting_date: d(2026, 12, 31),
+            asset_ids: vec!["FA-APPLE-OK".into()],
+            business_income_limit: None,
+            tax_regime: None,
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    assert_eq!(run_2026.total_depreciation, dec("2500.00"));
+    let prev_2027 = preview_depreciation(
+        &fws,
+        &PostDepreciationRunV2Request {
+            run_id: "DEPR-ORCH-2027".into(),
+            tax_year: 2027,
+            posting_date: d(2027, 12, 31),
+            asset_ids: vec!["FA-APPLE-OK".into()],
+            business_income_limit: None,
+            tax_regime: None,
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    assert_eq!(prev_2027.total_depreciation, dec("5000.00"));
+}

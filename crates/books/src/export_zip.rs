@@ -218,6 +218,7 @@ pub fn build_accountant_zip_bytes_extended(
 
     // 06. Farm profiles export IRS Schedule F (Form 1040); commercial/manufacturing profiles export
     //     Schedule C Part III / Form 1125-A COGS & Inventory Rollforward.
+    let mut cogs_rollforward_variance = Decimal::ZERO;
     if is_ag_farm {
         let sf_csv = build_schedule_f_csv(
             ws,
@@ -229,9 +230,10 @@ pub fn build_accountant_zip_bytes_extended(
         )?;
         ordered_files.push(("06_schedule_f_form_1040.csv".into(), sf_csv.into_bytes()));
     } else {
-        let cogs_csv = build_cogs_rollforward_csv(
+        let (cogs_csv, residual_variance) = build_cogs_rollforward_csv(
             ws, &catalog, engine.coa(), &stmts, &all_entries,
         )?;
+        cogs_rollforward_variance = residual_variance;
         ordered_files.push((
             "06_cogs_inventory_rollforward.csv".into(),
             cogs_csv.into_bytes(),
@@ -338,7 +340,7 @@ pub fn build_accountant_zip_bytes_extended(
 
     // Collect CPA review exceptions (GL balances lacking supporting subledger registers
     // and farm accounts classified onto Schedule F by heuristic rather than explicit tax_line_hint).
-    let review_exceptions = collect_cpa_review_exceptions(
+    let mut review_exceptions = collect_cpa_review_exceptions(
         ws,
         &catalog,
         &stmts.balance_sheet,
@@ -347,6 +349,12 @@ pub fn build_accountant_zip_bytes_extended(
         to,
         is_ag_farm,
     )?;
+    if !is_ag_farm && cogs_rollforward_variance.abs() > Decimal::new(1, 2) {
+        review_exceptions.push(format!(
+            "COGS & Inventory Rollforward (06_cogs_inventory_rollforward.csv) has unexplained variance of {} vs GL COGS; review beginning inventory and manual inventory entries",
+            fmt_money_2(cogs_rollforward_variance)
+        ));
+    }
 
     // Final file: manifest.json — SHA-256 of every file inside the `.zip`.
     let mut files_sha256 = BTreeMap::new();

@@ -87,6 +87,12 @@ const MACRS_10_HY: &[&str] = &[
     "0.1000", "0.1800", "0.1440", "0.1152", "0.0922", "0.0737", "0.0655", "0.0655", "0.0656",
     "0.0655", "0.0328",
 ];
+// Official IRS Publication 946, Appendix A, Table A-8 (10-year GDS Straight-Line Half-Year;
+// mandatory for fruit- and nut-bearing trees and vines under 26 U.S.C. § 168(b)(3)(E) & (e)(3)(D)).
+const MACRS_10_SL_HY: &[&str] = &[
+    "0.0500", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000",
+    "0.1000", "0.0500",
+];
 const MACRS_15_HY: &[&str] = &[
     "0.0500", "0.0950", "0.0855", "0.0770", "0.0693", "0.0623", "0.0590", "0.0590", "0.0591",
     "0.0590", "0.0591", "0.0590", "0.0591", "0.0590", "0.0591", "0.0295",
@@ -121,6 +127,13 @@ const MACRS_10_MQ: [&[&str]; 4] = [
     &["0.1250", "0.1750", "0.1400", "0.1120", "0.0896", "0.0717", "0.0655", "0.0655", "0.0656", "0.0655", "0.0246"],
     &["0.0750", "0.1850", "0.1480", "0.1184", "0.0947", "0.0758", "0.0655", "0.0655", "0.0656", "0.0655", "0.0410"],
     &["0.0250", "0.1950", "0.1560", "0.1248", "0.0998", "0.0799", "0.0655", "0.0655", "0.0656", "0.0655", "0.0574"],
+];
+// Official IRS Publication 946, Appendix A, Tables A-9..A-12 (10-year GDS Straight-Line Mid-Quarter Q1..Q4).
+const MACRS_10_SL_MQ: [&[&str]; 4] = [
+    &["0.0875", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.0125"],
+    &["0.0625", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.0375"],
+    &["0.0375", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.0625"],
+    &["0.0125", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.1000", "0.0875"],
 ];
 const MACRS_15_MQ: [&[&str]; 4] = [
     &["0.0875", "0.0913", "0.0821", "0.0739", "0.0665", "0.0599", "0.0590", "0.0591", "0.0590", "0.0591", "0.0590", "0.0591", "0.0590", "0.0591", "0.0590", "0.0074"],
@@ -382,6 +395,9 @@ pub enum DepreciationMethod {
     /// 10-year 150% Declining Balance MACRS (IRC §168(b)(2)(B) single-purpose ag structures, Table A-14).
     #[serde(alias = "macrs_10_150db", alias = "macrs10_150db", alias = "macrs_10_150", alias = "macrs10_150")]
     Macrs10_150Db,
+    /// 10-year GDS Straight-Line MACRS (IRC §168(b)(3)(E) fruit- & nut-bearing trees and vines, Table A-8).
+    #[serde(alias = "macrs_10_sl", alias = "macrs10_sl", alias = "fruit_tree_10_sl")]
+    Macrs10Sl,
     /// 15-year 150% Declining Balance MACRS (drainage tile, fencing, land improvements, Table A-14).
     #[serde(alias = "macrs_15_150db", alias = "macrs15_150db", alias = "macrs_15_150", alias = "macrs15_150")]
     Macrs15_150Db,
@@ -404,6 +420,7 @@ impl DepreciationMethod {
             Self::Macrs5 => Some(MACRS_5_HY),
             Self::Macrs7 => Some(MACRS_7_HY),
             Self::Macrs10 => Some(MACRS_10_HY),
+            Self::Macrs10Sl => Some(MACRS_10_SL_HY),
             Self::Macrs15 | Self::Macrs15_150Db => Some(MACRS_15_HY),
             Self::Macrs20 | Self::Macrs20_150Db => Some(MACRS_20_HY),
             Self::Macrs3_150Db => Some(MACRS_3_150DB_HY),
@@ -424,6 +441,7 @@ impl DepreciationMethod {
             Self::Macrs5 => Some(MACRS_5_MQ[q]),
             Self::Macrs7 => Some(MACRS_7_MQ[q]),
             Self::Macrs10 => Some(MACRS_10_MQ[q]),
+            Self::Macrs10Sl => Some(MACRS_10_SL_MQ[q]),
             Self::Macrs15 | Self::Macrs15_150Db => Some(MACRS_15_MQ[q]),
             Self::Macrs20 | Self::Macrs20_150Db => Some(MACRS_20_MQ[q]),
             Self::Macrs3_150Db => Some(MACRS_3_150DB_MQ[q]),
@@ -521,6 +539,7 @@ impl DepreciationMethod {
                 | Self::Macrs5
                 | Self::Macrs7
                 | Self::Macrs10
+                | Self::Macrs10Sl
                 | Self::Macrs15
                 | Self::Macrs20
                 | Self::Macrs3_150Db
@@ -539,6 +558,7 @@ impl DepreciationMethod {
             Self::Macrs5 => "5-year MACRS (200% declining balance)",
             Self::Macrs7 => "7-year MACRS (200% declining balance)",
             Self::Macrs10 => "10-year MACRS (200% declining balance)",
+            Self::Macrs10Sl => "10-year MACRS straight-line (fruit/nut trees & vines)",
             Self::Macrs3_150Db => "3-year MACRS (150% declining balance)",
             Self::Macrs5_150Db => "5-year MACRS (150% declining balance)",
             Self::Macrs7_150Db => "7-year MACRS (150% declining balance)",
@@ -1159,7 +1179,9 @@ fn sync_fixed_asset_to_master(ws: &BooksWorkspace, asset: &FixedAsset) {
         DepreciationMethod::Macrs7 | DepreciationMethod::Macrs7_150Db => {
             MasterDepreciationMethod::Macrs7
         }
-        DepreciationMethod::Macrs10 | DepreciationMethod::Macrs10_150Db => {
+        DepreciationMethod::Macrs10
+        | DepreciationMethod::Macrs10_150Db
+        | DepreciationMethod::Macrs10Sl => {
             MasterDepreciationMethod::Macrs10
         }
         DepreciationMethod::Macrs15 | DepreciationMethod::Macrs15_150Db => {

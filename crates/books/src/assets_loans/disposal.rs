@@ -1052,19 +1052,25 @@ pub(crate) fn verify_depreciation_register_parity(ws: &BooksWorkspace) -> ErpRes
     if assets.is_empty() {
         return Ok(Vec::new());
     }
-    let runs: Vec<DepreciationRunResult> = ws
-        .store()
-        .query(&EventFilter {
-            company: Some(ws.company().clone()),
-            aggregate_type: Some("books_depreciation_run".to_string()),
-            event_type: Some("books.depreciation_posted".to_string()),
-            ..Default::default()
-        })?
-        .into_iter()
-        .filter_map(|ev| serde_json::from_value(ev.payload).ok())
-        .collect();
+    let raw_events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_depreciation_run".to_string()),
+        event_type: Some("books.depreciation_posted".to_string()),
+        ..Default::default()
+    })?;
+    let mut runs: Vec<DepreciationRunResult> = Vec::new();
+    let mut malformed_issues: Vec<String> = Vec::new();
+    for ev in raw_events {
+        match serde_json::from_value::<DepreciationRunResult>(ev.payload) {
+            Ok(run) => runs.push(run),
+            Err(err) => malformed_issues.push(format!(
+                "Malformed books.depreciation_posted event '{}' (aggregate '{}'): {err}",
+                ev.id, ev.aggregate_id
+            )),
+        }
+    }
     if runs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(malformed_issues);
     }
 
     let ccy = ws.currency();
@@ -1105,7 +1111,7 @@ pub(crate) fn verify_depreciation_register_parity(ws: &BooksWorkspace) -> ErpRes
         }
     }
 
-    let mut issues = Vec::new();
+    let mut issues = malformed_issues;
     let mut active_runs_total = Decimal::ZERO;
     for run in &runs {
         if let Some(ref je_id) = run.journal_entry_id {

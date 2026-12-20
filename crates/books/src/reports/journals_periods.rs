@@ -597,11 +597,15 @@ impl JournalHumanizer {
 }
 
 pub(super) fn is_opening_balance_entry(entry: &JournalEntry) -> bool {
-    entry.id.starts_with("OPEN-")
-        || entry.id.starts_with("JE-OPEN-")
-        || entry.id.starts_with("MIG-OPEN-STOCK-")
-        || entry.reference.starts_with("OPEN:")
-        || entry.reference.starts_with("OPEN-")
+    let id_up = entry.id.to_ascii_uppercase();
+    let ref_up = entry.reference.to_ascii_uppercase();
+    id_up.starts_with("OPEN-")
+        || id_up.starts_with("JE-OPEN-")
+        || id_up.starts_with("MIG-OPEN-STOCK-")
+        || ref_up.starts_with("OPEN:")
+        || ref_up.starts_with("OPEN-")
+        || ref_up.contains("#OPEN-")
+        || ref_up.contains("#OPEN:")
 }
 
 /// Lists General Ledger journal entries (`books.journal.list`) with optional account register

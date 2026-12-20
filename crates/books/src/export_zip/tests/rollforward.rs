@@ -69,7 +69,8 @@ fn quarter(ws: &BooksWorkspace) -> BTreeMap<String, String> {
     let stmts = financial_statements(ws, from, to, AccountingBasis::Accrual).unwrap();
     let all_entries = engine.load_journal_entries(ws.store(), ws.company()).unwrap();
     let catalog = export_accounts(ws, engine.coa(), &all_entries, to).unwrap();
-    let csv = build_cogs_rollforward_csv(ws, &catalog, engine.coa(), &stmts, &all_entries).unwrap();
+    let (csv, _) =
+        build_cogs_rollforward_csv(ws, &catalog, engine.coa(), &stmts, &all_entries).unwrap();
     parse_schedule(&csv)
 }
 
@@ -269,7 +270,7 @@ fn statements_and_exports_name_stock_accounts_outside_the_manual_chart() {
     let catalog = export_accounts(&ws, engine.coa(), &all_entries, to).unwrap();
     let enrich = build_gl_enrichment(&ws, &all_entries).unwrap();
 
-    let cogs_csv =
+    let (cogs_csv, _) =
         build_cogs_rollforward_csv(&ws, &catalog, engine.coa(), &stmts, &all_entries).unwrap();
     let rows = parse_schedule(&cogs_csv);
     assert_eq!(rows[OPENING], "100.00");

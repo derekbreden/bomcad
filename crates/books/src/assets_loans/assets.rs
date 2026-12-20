@@ -56,6 +56,43 @@ pub fn register_fixed_asset(
         }
     };
 
+    let lower_desc = format!(
+        "{} {}",
+        req.category.to_ascii_lowercase(),
+        req.name.to_ascii_lowercase()
+    );
+    let is_bearing_tree_or_vine = [
+        "fruit tree",
+        "nut tree",
+        "bearing tree",
+        "orchard tree",
+        "vineyard",
+        "grapevine",
+        "grape vine",
+        "apple tree",
+        "peach tree",
+        "cherry tree",
+        "pear tree",
+        "plum tree",
+        "citrus tree",
+        "pecan tree",
+        "almond tree",
+        "walnut tree",
+        "pistachio tree",
+    ]
+    .iter()
+    .any(|kw| lower_desc.contains(kw));
+    if is_bearing_tree_or_vine
+        && matches!(
+            resolved_method,
+            DepreciationMethod::Macrs10 | DepreciationMethod::Macrs10_150Db
+        )
+    {
+        return Err(ErpError::Validation(
+            "Fruit- and nut-bearing trees and vines must use 10-year MACRS Straight-Line (macrs10_sl) under 26 U.S.C. § 168(b)(3)(E), not declining balance".into(),
+        ));
+    }
+
     if let Some(hc) = req.head_count
         && hc == 0
     {
@@ -131,7 +168,9 @@ pub fn register_fixed_asset(
         DepreciationMethod::Macrs3 | DepreciationMethod::Macrs3_150Db => 36,
         DepreciationMethod::Macrs5 | DepreciationMethod::Macrs5_150Db => 60,
         DepreciationMethod::Macrs7 | DepreciationMethod::Macrs7_150Db => 84,
-        DepreciationMethod::Macrs10 | DepreciationMethod::Macrs10_150Db => 120,
+        DepreciationMethod::Macrs10
+        | DepreciationMethod::Macrs10_150Db
+        | DepreciationMethod::Macrs10Sl => 120,
         DepreciationMethod::Macrs15 | DepreciationMethod::Macrs15_150Db => 180,
         DepreciationMethod::Macrs20 | DepreciationMethod::Macrs20_150Db => 240,
         DepreciationMethod::Macrs27_5MidMonth => 330,

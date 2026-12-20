@@ -17,6 +17,61 @@ export function parseDecimal(value: string | number | null | undefined): number 
   return Number.isFinite(n) ? n : 0;
 }
 
+const US_GROUPED_NUMBER_RE = /^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/;
+const PLAIN_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
+
+/**
+ * Strictly parses a user-entered decimal string and formats it to `decimals` fractional digits
+ * using exact integer decimal rounding (no IEEE-754 drift). Rejects ambiguous comma-decimals
+ * (e.g. `"6,75"`) and non-numeric strings by returning `null` instead of silently zeroing.
+ */
+export function parseStrictDecimalString(
+  value: string | number | null | undefined,
+  decimals: number,
+  opts?: { allowPercent?: boolean },
+): string | null {
+  if (value === null || value === undefined) return null;
+  let raw = String(value).trim();
+  if (!raw) return null;
+  if (opts?.allowPercent) {
+    if (raw.endsWith("%")) raw = raw.slice(0, -1).trim();
+  } else if (raw.startsWith("$")) {
+    raw = raw.slice(1).trim();
+  }
+  if (!raw) return null;
+  if (raw.includes(",")) {
+    if (!US_GROUPED_NUMBER_RE.test(raw)) return null;
+    raw = raw.replace(/,/g, "");
+  } else if (!PLAIN_DECIMAL_RE.test(raw)) {
+    return null;
+  }
+  const neg = raw.startsWith("-");
+  const unsigned = raw.startsWith("-") || raw.startsWith("+") ? raw.slice(1) : raw;
+  const [intPartRaw, fracPartRaw = ""] = unsigned.split(".");
+  const intPart = intPartRaw || "0";
+  const paddedFrac = fracPartRaw.padEnd(decimals + 1, "0");
+  const keepFrac = paddedFrac.slice(0, decimals);
+  const roundDigit = Number(paddedFrac[decimals] ?? "0");
+  let scaled = BigInt(intPart + keepFrac);
+  if (roundDigit >= 5) scaled += 1n;
+  if (scaled === 0n) {
+    return decimals > 0 ? `0.${"0".repeat(decimals)}` : "0";
+  }
+  const str = scaled.toString().padStart(decimals + 1, "0");
+  const out = decimals > 0 ? `${str.slice(0, -decimals)}.${str.slice(-decimals)}` : str;
+  return neg ? `-${out}` : out;
+}
+
+export function parseStrictDecimal(
+  value: string | number | null | undefined,
+  opts?: { allowPercent?: boolean },
+): number | null {
+  const formatted = parseStrictDecimalString(value, 6, opts);
+  if (formatted === null) return null;
+  const n = Number(formatted);
+  return Number.isFinite(n) ? n : null;
+}
+
 const ZERO_DECIMAL_CURRENCIES = new Set([
   "JPY",
   "KRW",

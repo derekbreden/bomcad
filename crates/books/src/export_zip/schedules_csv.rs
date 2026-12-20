@@ -713,6 +713,7 @@ pub(super) fn collect_cpa_review_exceptions(
     }
 
     // 5. Receipt-by-receipt unbilled GR/IR clearing balances as of `to`.
+    let mut procure_grir_total = Decimal::ZERO;
     if let Ok(receipts) = bomcad_procure::received_goods(ws.store(), ws.company())
         && !receipts.is_empty()
         && let Ok(bills_report) = crate::purchasing::list_vendor_bills(ws, to)
@@ -735,6 +736,7 @@ pub(super) fn collect_cpa_review_exceptions(
                 }
             }
             let remaining = (rec.clearing - billed_fn).round_dp(2);
+            procure_grir_total += remaining.max(Decimal::ZERO);
             if remaining.abs() > cent {
                 exceptions.push(format!(
                     "Unbilled goods receipt '{}' (PO {}, received {}) has remaining GR/IR clearing balance {} as of {to}",
@@ -745,6 +747,14 @@ pub(super) fn collect_cpa_review_exceptions(
                 ));
             }
         }
+    }
+    let gl_grir_bal = bs.liabilities.get(&AccountCode::from(accounts::GR_IR_CLEARING)).copied().unwrap_or(Decimal::ZERO);
+    if (gl_grir_bal - procure_grir_total).abs() > cent {
+        exceptions.push(format!(
+            "GR/IR clearing (2110) carries {} as of {to} without linked PO goods receipt records ({} backed by PO receipts); confirm opening or standalone receipt accruals",
+            fmt_money_2(gl_grir_bal - procure_grir_total),
+            fmt_money_2(procure_grir_total)
+        ));
     }
 
     Ok(exceptions)
