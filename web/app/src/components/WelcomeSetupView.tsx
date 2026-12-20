@@ -61,7 +61,7 @@ const SAMPLES: Array<{ profile: SampleProfile; detail: string; icon: React.React
 ];
 
 const starts = studios.flatMap(startsFor);
-const firstTasks = ["estimate-billing", "quotes", "billing", "books", "inventory", "cad", "tickets", "bom"]
+const firstTasks = ["estimate-billing", "quotes", "billing", "books", "inventory", "cad", "shop", "tickets", "bom"]
   .flatMap(id => starts.filter(start => start.id === id));
 
 export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
@@ -351,7 +351,10 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     );
   }
 
-  const hostedSample = (first && studioFor(first.page)) ?? studios.find(entry => entry.sample === profile) ?? studios[2];
+  const hostedSample = (first && studioFor(first.page))
+    ?? studios.find(entry => entry.sample === profile)
+    ?? studios.find(entry => entry.id === "books")
+    ?? studios[0];
   const where = teamServer ? "Each company is kept on this server." : "Each company is kept in its own file on this computer.";
   const title = path === "own" ? first?.action ?? "Your company" : path === "sample" ? "Try sample records" : "Start with your own records";
 

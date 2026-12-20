@@ -6,8 +6,8 @@ export const inBrowserSample = import.meta.env.MODE === "sample" ||
   (typeof document !== "undefined" && document.documentElement.hasAttribute("data-sample"));
 
 export const samplePages: DestinationId[] = [
-  "eng.materials", "eng.parts", "books.banking", "books.reports", "books.money-in", "work.jobs", "work.issues",
-  "work.projects", "ops.inventory", "ops.planning", "ops.sales", "ops.quotes",
+  "eng.materials", "eng.parts", "ops.mes", "ops.quality", "books.banking", "books.reports", "books.money-in",
+  "work.jobs", "work.issues", "work.projects", "ops.inventory", "ops.planning", "ops.sales", "ops.quotes",
 ];
 
 export const personalStockCompany = { slug: "personal-stock", code: "US01", name: "Your stock" };
@@ -39,6 +39,10 @@ export function sampleAt(page: DestinationId, tenant?: string | null, project?: 
   if (tenant === sampleCompanies.smb_general.slug &&
       ["ops.inventory", "ops.sales", "ops.quotes", "books.money-in", "books.reports", "work.jobs", "work.issues", "work.projects"].includes(page)) {
     return sampleCompany("smb_general");
+  }
+  if (tenant === sampleCompanies.cnc_job_shop.slug &&
+      ["ops.mes", "ops.quality", "eng.parts", "eng.materials", "ops.inventory", "ops.quotes", "ops.sales", "work.issues"].includes(page)) {
+    return sampleCompany("cnc_job_shop");
   }
   const factory = tenant === sampleCompanies.enterprise_mfg.slug;
   const manufacturer = factory || tenant === sampleCompanies.hardware_d2c.slug;

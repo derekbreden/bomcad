@@ -109,7 +109,7 @@ describe("Business Profile Matrix, T8 HANA Activation Guard & 50-State + DC Tax 
     const cnc = getProfileConfig("cnc_job_shop", { isLive: true, hasHanaSandbox: false });
     expect(cnc.profile).toBe("cnc_job_shop");
     expect(cnc.defaultArea).toBe("operations");
-    expect(cnc.defaultRoute).toBe("ops.overview");
+    expect(cnc.defaultRoute).toBe("ops.mes");
     expect(cnc.cpaZipProfileParam).toBe("cnc_job_shop");
     expect(cnc.defaultCpaProfile).toBe("cnc");
     expect(cnc.showAdditive3dPrintTab).toBe(true);

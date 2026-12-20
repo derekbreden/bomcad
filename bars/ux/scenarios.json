@@ -592,5 +592,21 @@
       "source": "Earlier simulated visit",
       "result": "Shari checked the sample order and returned to SAP for the latest receipt."
     }
+  },
+  {
+    "key": "batch-traveler",
+    "query": "job traveler template transfer batch routing calculator",
+    "expectation": "On desktop, lay out 3 shop operations, slide the send-ahead transfer batch to see overlapped lead time savings, and download a printable QR shop traveler PDF.",
+    "hosting": {
+      "start": "shop",
+      "page": "batch-traveler",
+      "ads": [
+        "Job routing & QR shop traveler",
+        "Compare sequential vs. overlapped transfer-batch lead time"
+      ],
+      "follow": "Bring the saved routing and quoted cost baseline into Bomcad Shop to run today’s bench.",
+      "description": "Build a multi-op job routing, adjust transfer-batch send-ahead size, check bottleneck and cost, and print a QR job traveler PDF. No sign-up."
+    },
+    "question": "Can a shop owner see the exact hours saved by transfer-batch overlap and carry the routing into Bomcad Shop?"
   }
 ]

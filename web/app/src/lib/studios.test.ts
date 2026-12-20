@@ -154,7 +154,7 @@ describe("Studio navigation", () => {
   });
 
   it("opens the requested job with the company whose records it uses", () => {
-    expect(studios.map(item => item.title)).toEqual(["BOM", "CAD", "Books", "Tickets", "Sales"]);
+    expect(studios.map(item => item.title)).toEqual(["BOM", "CAD", "Shop", "Books", "Tickets", "Sales"]);
     for (const studio of studios) {
       for (const start of startsFor(studio)) {
         const query = new URLSearchParams(startQuery(studio.id, start));
@@ -168,6 +168,11 @@ describe("Studio navigation", () => {
     expect(requestedStart(new URLSearchParams("studio=cad&start=inventory"))?.page).toBe("eng.parts");
     expect(sampleAt("ops.inventory").slug).toBe(sampleAt("ops.sales").slug);
     expect(sampleAt("ops.inventory").slug).not.toBe(sampleAt("eng.materials").slug);
+    expect(sampleAt("ops.mes")).toEqual(sampleCompany("cnc_job_shop"));
+    expect(sampleAt("ops.quality", sampleCompany("cnc_job_shop").slug)).toEqual(sampleCompany("cnc_job_shop"));
+    expect(resolveRouteTarget("shop/bench")).toMatchObject({ destination: "ops.mes", navHints: { "bomcad.mes.tab": "bench" } });
+    expect(resolveRouteTarget("shop/stations")).toMatchObject({ destination: "ops.mes", navHints: { "bomcad.mes.tab": "stations" } });
+    expect(resolveRouteTarget("shop/oee")).toMatchObject({ destination: "ops.mes", navHints: { "bomcad.mes.tab": "oee" } });
   });
 
   it("returns to each person's work in each company without storing record details", () => {

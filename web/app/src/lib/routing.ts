@@ -109,7 +109,18 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "purchase-orders": "ops.purchasing",
   "ops.mes": "ops.mes",
   "operations/mes": "ops.mes",
+  "operations/mes/bench": "ops.mes",
+  "operations/mes/orders": "ops.mes",
+  "operations/mes/stations": "ops.mes",
+  "operations/mes/oee": "ops.mes",
   "mes": "ops.mes",
+  "shop": "ops.mes",
+  "manufacturing": "ops.mes",
+  "bench": "ops.mes",
+  "shop/bench": "ops.mes",
+  "shop/work-orders": "ops.mes",
+  "shop/stations": "ops.mes",
+  "shop/oee": "ops.mes",
   "shop-floor": "ops.mes",
   "shop_floor": "ops.mes",
   "ops.quality": "ops.quality",
@@ -217,6 +228,17 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
 
 const ROUTE_NAV_HINTS: Record<string, Record<string, string>> = {
   "configurator": { "bomcad.sales.tab": "configurator" },
+  "shop": { "bomcad.mes.tab": "bench" },
+  "manufacturing": { "bomcad.mes.tab": "bench" },
+  "bench": { "bomcad.mes.tab": "bench" },
+  "shop/bench": { "bomcad.mes.tab": "bench" },
+  "operations/mes/bench": { "bomcad.mes.tab": "bench" },
+  "shop/work-orders": { "bomcad.mes.tab": "orders" },
+  "operations/mes/orders": { "bomcad.mes.tab": "orders" },
+  "shop/stations": { "bomcad.mes.tab": "stations" },
+  "operations/mes/stations": { "bomcad.mes.tab": "stations" },
+  "shop/oee": { "bomcad.mes.tab": "oee" },
+  "operations/mes/oee": { "bomcad.mes.tab": "oee" },
   "ops.purchasing": {},
   "operations/purchasing": {},
   "operations/purchase-orders": {},
@@ -308,7 +330,7 @@ export function bankingRecordPath(kind: "register" | "feed", id: string, account
   return `books/banking/${section}${encodeURIComponent(id)}?account=${encodeURIComponent(account)}`;
 }
 
-const KNOWN_TENANT_FOLLOWERS = new Set(["engineering", "operations", "work", "books", "ecm", "quality"]);
+const KNOWN_TENANT_FOLLOWERS = new Set(["engineering", "operations", "shop", "work", "books", "ecm", "quality"]);
 
 export function normalizeArea(raw?: string | null): BomcadArea | undefined {
   if (!raw) return undefined;
@@ -414,6 +436,10 @@ export function resolveRouteTarget(
         "bomcad.books.moneyOutTab": tab,
         ...(tab === "bills" && queryParams.get("new") === "bill" && { "bomcad.books.newBill": "1" }),
       } };
+  }
+  if (sales === "ops.mes" && tab && ["bench", "orders", "stations", "oee"].includes(tab)) {
+    return { destination: "ops.mes", area: "operations", tenant, recordId: queryRecordId, rawPath: cleaned,
+      navHints: { "bomcad.mes.tab": tab } };
   }
   if (sales === "ops.inventory" && tab === "opening") {
     return { destination: "ops.inventory", area: "operations", tenant, rawPath: cleaned,

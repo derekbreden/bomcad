@@ -95,20 +95,15 @@ export function Sidebar() {
   const attention = useAttentionCounts();
   const studio = studioFor(destination);
   const [choosing, setChoosing] = useState(false);
-  const [more, setMore] = useState(false);
   const switcher = useRef<HTMLButtonElement>(null);
   const company = activeTenantObj?.legal_name || activeTenant || "Company";
   const showStudios = choosing || !studio;
   const shop = inBrowserSample && activeTenantProfile === "smb_general";
   const sampleIncome = shop ? "Counter sales" : "Job invoices";
-  const showShop = !inBrowserSample && studio?.id === "tickets" &&
-    (activeTenantProfile === "local_service" || activeTenantProfile === "ag_farm") &&
-    destination !== "ops.quality" && destination !== "ops.mes";
   const waiting = studios.reduce((n, item) => item === studio ? n :
     item.pages.reduce((count, page) => count + (attention[page] ?? 0), n), 0);
   const open = (id: DestinationId) => {
     setChoosing(false);
-    setMore(false);
     navigate(id);
     if (window.innerWidth <= 780) setSidebarOpen(false);
   };
@@ -182,13 +177,7 @@ export function Sidebar() {
             <ChevronsUpDown size={16} />
           </button>
         )}
-        {!showStudios && studio.pages.map(id =>
-          showShop && !more && (id === "ops.quality" || id === "ops.mes") ? null : pageButton(id))}
-        {!showStudios && showShop && (
-          <button type="button" className="nav-item" aria-expanded={more} onClick={() => setMore(current => !current)}>
-            <ChevronDown />Shop &amp; quality
-          </button>
-        )}
+        {!showStudios && studio.pages.map(id => pageButton(id))}
         {showStudios && (
           <div className="studio-choices">
             {!studio && <div className="nav-section-label">Studios</div>}

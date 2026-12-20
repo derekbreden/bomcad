@@ -273,7 +273,7 @@ describe("first run", () => {
     serve({ auth_mode: "local_single_owner" }, requests);
     renderWelcome("onboarding");
     fireEvent.click(screen.getByTestId("onboarding-choice-sample"));
-    expect(screen.getAllByTestId(/^open-studio-/)).toHaveLength(5);
+    expect(screen.getAllByTestId(/^open-studio-/)).toHaveLength(6);
     fireEvent.click(screen.getByTestId("open-studio-books"));
     await waitFor(() => expect(window.location.hash).toBe("#books/banking"));
     expect(requests.find(r => r.path.endsWith("seed-sample"))?.body).toMatchObject({ sample: "ag_farm" });

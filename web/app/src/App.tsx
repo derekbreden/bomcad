@@ -77,7 +77,7 @@ export function cacheWorkspacePages() {
 const PartsStageView = page(() => import("./areas/engineering/PartsStageView"), "PartsStageView");
 const ChangesEcoView = page(() => import("./areas/engineering/ChangesEcoView"), "ChangesEcoView");
 const PlanningApsView = page(() => import("./areas/operations/PlanningApsView"), "PlanningApsView");
-const ShopFloorMesView = page(() => import("./areas/operations/ShopFloorMesView"), "ShopFloorMesView");
+const ShopView = page(() => import("./areas/operations/shop/ShopView"), "ShopView");
 const QualityCertsView = page(() => import("./areas/operations/QualityCertsView"), "QualityCertsView");
 const SalesCpqView = page(() => import("./areas/operations/SalesCpqView"), "SalesCpqView");
 const MasterDataView = page(() => import("./areas/operations/MasterDataView"), "MasterDataView");
@@ -288,7 +288,7 @@ function WorkspaceShell() {
       case "ops.purchasing":
         return <InventoryRemnantsView key="purchasing" section="purchasing" />;
       case "ops.mes":
-        return <ShopFloorMesView />;
+        return <ShopView />;
       case "ops.quality":
         return <QualityCertsView />;
       case "ops.quotes":

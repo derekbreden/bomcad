@@ -3162,6 +3162,279 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/mes/external/orders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Idempotently upsert an externally owned production order for beside-ERP execution */
+        post: operations["upsert_mes_external_order"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/external/outbox": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List deterministic transactional outbox events for external ERP consumers */
+        get: operations["list_mes_external_outbox"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/external/outbox/{event_id}/ack": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Acknowledge or negatively acknowledge delivery of an external ERP outbox event */
+        post: operations["ack_mes_external_outbox"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/gates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List in-process operation QA gates and active NCR blocks */
+        get: operations["list_mes_gates"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/genealogy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List serial and lot component genealogy bindings and frozen As-Built trees */
+        get: operations["list_mes_genealogy"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/genealogy/bind": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Bind a scanned child component lot or serial to a parent unit */
+        post: operations["bind_mes_genealogy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/genealogy/freeze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Freeze an immutable As-Built genealogy snapshot for a completed serial */
+        post: operations["freeze_mes_genealogy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/machine-events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ingest idempotent edge machine-state telemetry feeding OEE analytics */
+        post: operations["record_mes_machine_event"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/oee": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Compute live Availability, Performance, Quality, OEE, and Six Big Losses Pareto */
+        get: operations["get_mes_oee"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/qa/measure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record station dimensional or attribute QA measurements and lock NCR gates on failure */
+        post: operations["record_mes_qa_measure"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/qa/unlock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Unlock an operation QA gate after an approved MRB disposition */
+        post: operations["unlock_mes_qa_gate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/reasons": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List structured planned downtime, unplanned downtime, and scrap reason taxonomy */
+        get: operations["list_mes_reasons"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/stations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List shop-floor kiosk stations, active sessions, and dispatch queues */
+        get: operations["list_mes_stations"];
+        put?: never;
+        /** Register a shop-floor MES kiosk station linked to a work center */
+        post: operations["create_mes_station"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/stations/{station_id}/dispatch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Dispatch a work-order routing step into a station priority queue */
+        post: operations["dispatch_mes_station_work"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/stations/{station_id}/session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Log an operator in or out of a shop-floor kiosk station */
+        post: operations["record_mes_station_session"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tenants/{tenant}/mes/transfers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Release confirmed good units from one operation to the next after QA gate validation */
+        post: operations["record_mes_transfer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/migrations/pcmars": {
         parameters: {
             query?: never;
@@ -5238,6 +5511,11 @@ export type components = {
     schemas: {
         /** @enum {string} */
         AccountType: "asset" | "liability" | "equity" | "revenue" | "expense" | "contra_asset" | "clearing";
+        AckOutboxRequest: {
+            ack?: boolean;
+            company?: string;
+            error?: string;
+        };
         AddAttachmentRequest: {
             content_base64: string;
             content_type?: string;
@@ -5370,6 +5648,27 @@ export type components = {
             /** Format: double */
             offset_y_mm?: number;
             preprinted_stock?: boolean;
+        };
+        BindGenealogyRequest: {
+            bound_at?: string;
+            calibration_cert?: string;
+            child_lot_or_serial: unknown;
+            company?: string;
+            component_part: string;
+            description?: string;
+            firmware_version?: string;
+            is_wear_part?: boolean;
+            parent_serial: string;
+            qty: unknown;
+            /** Format: uint32 */
+            recommended_service_hours?: number;
+            revision?: string;
+            /** Format: uint32 */
+            routing_step_seq?: number;
+            solid_name: string;
+            station_id?: string;
+            unit?: string;
+            work_order_id: string;
         };
         BlanketLineInput: {
             agreed_qty: string | number;
@@ -5607,8 +5906,10 @@ export type components = {
             company?: string;
             confirmed_at?: string;
             good_qty?: unknown;
+            scrap_category?: string;
             scrap_qty?: unknown;
             scrap_reason?: string;
+            scrap_reason_code?: string;
             /** Format: uint32 */
             seq?: number;
         };
@@ -5990,6 +6291,14 @@ export type components = {
             name: string;
             start_date?: string | null;
         };
+        CreateStationRequest: {
+            company?: string;
+            display_name: string;
+            plant?: string;
+            station_id: string;
+            touch_kiosk_mode?: boolean;
+            work_center_id: string;
+        };
         CreateTenantRequest: {
             accounting_basis?: string | null;
             allowed_companies?: string[];
@@ -6114,6 +6423,16 @@ export type components = {
             start_date?: string;
             work_center_id: string;
             work_order_id?: string;
+        };
+        DispatchStationRequest: {
+            company?: string;
+            fit_overlay_targets?: unknown[];
+            highlight_solids?: string[];
+            priority?: string;
+            /** Format: uint32 */
+            routing_step_seq: number;
+            scene_mesh_filename?: string;
+            work_order_id: string;
         };
         DispositionNcrBody: {
             company?: string;
@@ -6373,6 +6692,16 @@ export type components = {
         FitVerification: {
             baseline: components["schemas"]["FitSnapshot"];
             candidate: components["schemas"]["FitSnapshot"];
+        };
+        FreezeGenealogyRequest: {
+            assembly_description?: string;
+            company?: string;
+            completed_at?: string;
+            parent_lot_id?: string;
+            parent_serial: string;
+            root_node_id?: string;
+            root_solid_names?: string[];
+            work_order_id: string;
         };
         GrantMemberRequest: {
             allowed_companies?: string[];
@@ -6756,12 +7085,30 @@ export type components = {
         };
         MesClockRequest: {
             action: string;
+            category?: string;
             company?: string;
             plant?: string;
+            reason_code?: string;
+            report_breakdown?: boolean;
             /** Format: uint32 */
             routing_step_seq: number;
+            scrap_category?: string;
             scrap_reason?: string;
+            scrap_reason_code?: string;
             station_name?: string;
+            work_order_id: string;
+        };
+        MesTransferRequest: {
+            company?: string;
+            /** Format: uint32 */
+            from_seq: number;
+            lot_id?: string;
+            note?: string;
+            parent_serial?: string;
+            qty: unknown;
+            /** Format: uint32 */
+            to_seq?: number;
+            transferred_at?: string;
             work_order_id: string;
         };
         MintedTokenReply: {
@@ -7237,6 +7584,45 @@ export type components = {
             stamp: string;
             version: string;
         };
+        RecordMachineEventRequest: {
+            alarm_code?: string;
+            alarm_message?: string;
+            company?: string;
+            /** Format: uint64 */
+            cycle_count?: number;
+            /** Format: uint64 */
+            duration_seconds: number;
+            event_key: string;
+            plant?: string;
+            recorded_at?: string;
+            /** Format: uint32 */
+            routing_step_seq?: number;
+            state: string;
+            station_id?: string;
+            work_center_id: string;
+            work_order_id?: string;
+        };
+        RecordQaMeasureRequest: {
+            affected_qty?: unknown;
+            company?: string;
+            digital_checks?: unknown[];
+            fail_severity?: string;
+            git_commit?: string;
+            inspection_id?: string;
+            lot_id?: string;
+            measured_at?: string;
+            measurements?: unknown[];
+            ncr_id_override?: string;
+            /** Format: uint32 */
+            next_step_seq?: number;
+            parent_serial?: string;
+            plan_id: string;
+            /** Format: uint32 */
+            routing_step_seq: number;
+            station_id: string;
+            storage_location?: string;
+            work_order_id: string;
+        };
         RecordReplyRequest: {
             channel: string;
             confirmed: boolean;
@@ -7522,8 +7908,10 @@ export type components = {
             company?: string;
             reason: string;
             replacement_materials?: unknown[];
+            scrap_category?: string;
             scrap_date: string;
             scrap_qty: string;
+            scrap_reason_code?: string;
             /** Format: uint32 */
             seq: number;
             work_order_id: string;
@@ -7688,6 +8076,11 @@ export type components = {
             /** Format: int32 */
             utc_offset_minutes?: number;
         };
+        StationSessionRequest: {
+            action: string;
+            company?: string;
+            timestamp?: string;
+        };
         /** @enum {string} */
         StatusCategory: "todo" | "in_progress" | "done";
         SubmitEcoRequest: {
@@ -7750,6 +8143,15 @@ export type components = {
         TravelerPdfRequest: {
             company?: string;
             page_size_a4?: boolean;
+            work_order_id: string;
+        };
+        UnlockQaGateRequest: {
+            company?: string;
+            ncr_id: string;
+            parent_serial?: string;
+            /** Format: uint32 */
+            routing_step_seq: number;
+            unlocked_at?: string;
             work_order_id: string;
         };
         UpdateCapa8dBody: {
@@ -7964,6 +8366,23 @@ export type components = {
             sla_hours?: number;
             stages?: unknown[];
             workflow_id?: string;
+        };
+        UpsertExternalOrderRequest: {
+            auto_release?: boolean;
+            company?: string;
+            components?: unknown[];
+            due_date?: string;
+            external_order_id: string;
+            item_id: string;
+            operations?: unknown[];
+            plant?: string;
+            qty_ordered: unknown;
+            revision?: string;
+            routing_id?: string;
+            start_date?: string;
+            suppress_local_gl?: boolean;
+            system: string;
+            work_order_id?: string;
         };
         UpsertFitRuleRequest: {
             company?: string;
@@ -16557,6 +16976,638 @@ export interface operations {
         responses: {
             /** @description Success */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    upsert_mes_external_order: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpsertExternalOrderRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_mes_external_outbox: {
+        parameters: {
+            query?: {
+                company?: string;
+                limit?: number;
+                status?: string;
+                system?: string;
+            };
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    ack_mes_external_outbox: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                event_id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["AckOutboxRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_mes_gates: {
+        parameters: {
+            query?: {
+                blocked_only?: boolean;
+                company?: string;
+                work_order_id?: string;
+            };
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_mes_genealogy: {
+        parameters: {
+            query?: {
+                company?: string;
+                parent_serial?: string;
+                work_order_id?: string;
+            };
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    bind_mes_genealogy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BindGenealogyRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    freeze_mes_genealogy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FreezeGenealogyRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    record_mes_machine_event: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordMachineEventRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_mes_oee: {
+        parameters: {
+            query?: {
+                company?: string;
+                from?: string;
+                to?: string;
+                work_center_id?: string;
+            };
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    record_mes_qa_measure: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordQaMeasureRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    unlock_mes_qa_gate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UnlockQaGateRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_mes_reasons: {
+        parameters: {
+            query?: {
+                company?: string;
+            };
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    list_mes_stations: {
+        parameters: {
+            query?: {
+                company?: string;
+                plant?: string;
+                work_center_id?: string;
+            };
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    create_mes_station: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateStationRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    dispatch_mes_station_work: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                station_id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DispatchStationRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    record_mes_station_session: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                station_id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StationSessionRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: unknown;
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    record_mes_transfer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MesTransferRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };

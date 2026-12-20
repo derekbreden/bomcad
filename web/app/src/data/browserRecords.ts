@@ -10,6 +10,7 @@ import { personalStockCompany } from "../lib/browserSample";
 import { todayIsoDate } from "../lib/format";
 import sunpulse from "./sunpulse.json";
 import midwest from "./midwest.json";
+import { loadRedstoneShopSample } from "./redstoneShopSample";
 
 export function loadBrowserRecords(client: QueryClient) {
   function supply(key: string[], data: unknown) {
@@ -116,4 +117,5 @@ export function loadBrowserRecords(client: QueryClient) {
   supply(["mrp-md04", factory], midwest.supply);
   supply(["mrp-md07", factory], midwest.exceptions);
   loadSalesRecords(client, factory, sampleCompanies.enterprise_mfg.code);
+  loadRedstoneShopSample(client);
 }

@@ -20,6 +20,7 @@ def entrances(prefix=""):
     groups = {
         "bom": [("inventory", "Inventory"), ("bom", "Assembly cost")],
         "cad": [("cad", "3D viewer"), ("change", "Change study")],
+        "shop": [("shop", "Today’s bench"), ("shop-oee", "OEE & downtime")],
         "books": [("books", "Checkbook"), ("billing", "Unpaid invoices"), ("reports", "Farm reports")],
         "tickets": [("tickets", "Crew schedule"), ("software", "Software bugs")],
         "sales": [("estimate-billing", "Estimates"), ("sales", "Orders"), ("counter", "Counter sales")],
@@ -92,6 +93,7 @@ def home():
         <a class="text-link" data-kept="bank-check" href="bank-file-check/">Bank checks</a>
         <a class="text-link" data-kept="stock-count" href="parts-inventory/">Stock counts</a>
         <a class="text-link" data-kept="oee-shift" href="oee-calculator/">OEE shifts</a>
+        <a class="text-link" data-kept="batch-traveler" href="batch-traveler/">Job travelers</a>
         <a class="text-link" data-kept="machining-quote" href="machining-quote/">Machining quotes</a>
         <a class="text-link" data-kept="fit-check" href="step-viewer/">Fit checks</a>
         <a class="text-link" data-kept="plate" href="mounting-plate/">Mounting plates</a>

@@ -15,6 +15,7 @@ COMPANIES = {
     "enterprise_mfg": "Midwest Hydraulic Controls",
     "ag_farm": "Cedar Ridge Orchard",
     "local_service": "Sparkline Exterior",
+    "cnc_job_shop": "Redstone Precision",
 }
 
 
@@ -71,6 +72,17 @@ STUDIOS = {
             ("cad-bom", "Parts list", "Open the BOM beside the design. The sealed core and clamp each appear once in the finished unit."),
         ),
         (("reference/formats/", "Export from SolidWorks"), ("reference/fit/", "Check a fit"), ("reference/print/", "Estimate a 3D print")),
+    ),
+    "shop": Studio(
+        "Shop",
+        "Run today’s bench, release partial batches to the next op, log downtime reasons, and see live OEE and job margin.",
+        "Shop floor MES, job routing, transfer-batch overlap, QA gates and OEE",
+        (
+            ("ops-shop", "Today’s bench", "See every ready operation on the floor, clock setup or run, pause with structured reasons, and pass completed pieces to the next op."),
+            ("cad-adapter-time", "Cycle times & cost", "Compare quoted setup and run time against actual shop floor minutes before the job ships."),
+            ("ops-planning", "Shortages & OEE", "Check Availability, Performance, Quality and the Six Big Losses alongside open builds."),
+        ),
+        (("batch-traveler/", "Job routing & transfer-batch traveler"), ("oee-calculator/", "OEE & shift loss calculator"), ("samples/#redstone", "Inside a machine shop")),
     ),
     "books": Studio(
         "Books",
@@ -177,10 +189,16 @@ WORKFLOWS = {
         tool="assembly-costing",
     ),
     "oee-calculator": Workflow(
-        "bom", "OEE calculator", "OEE & shift loss calculator",
+        "shop", "OEE calculator", "OEE & shift loss calculator",
         "Enter planned shift time, downtime, ideal cycle time, output and scrap to see Availability, Performance, Quality and the Six Big Losses.",
         "oee calculator overall equipment effectiveness availability performance quality six big losses downtime scrap shift production",
-        (), start="planning", tool="oee-calculator", image="ops-planning",
+        (), start="shop-oee", tool="oee-calculator", image="ops-shop",
+    ),
+    "batch-traveler": Workflow(
+        "shop", "Job routing & shop traveler", "Job routing, transfer-batch & shop traveler",
+        "Lay out operations, slide the transfer batch to compare sequential vs. overlapped lead time, check quoted job cost, and print a QR shop traveler.",
+        "job traveler routing transfer batch send ahead overlap lead time shop floor manufacturing calculator bottleneck pdf qr",
+        (), start="shop", tool="batch-traveler", image="ops-shop",
     ),
     "engineering-change-orders": Workflow(
         "bom", "Engineering change order tracker for review", "Check open ECOs before review",

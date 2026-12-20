@@ -325,7 +325,7 @@ export const oeeShifts = declareKind<OeeShiftFields>({
   noun: "shift summary",
   prefix: "OEE",
   page: "oee-calculator/",
-  arena: "planning",
+  arena: "shop-oee",
   title(fields) {
     return [fields.machine.trim(), fields.shiftName.trim()].filter(Boolean).join(" — ") || "Shift OEE summary";
   },

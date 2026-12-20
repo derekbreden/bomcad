@@ -73,6 +73,24 @@
     <path d="M45 37Q55 29 70 37Q60 48 45 37" fill="#2763b8"/>
     <path d="M9 61L62 88M9 65L62 92" stroke="#8bd2ff" stroke-width="1" opacity=".5"/>
   </symbol>
+  <symbol id="shop" viewBox="0 0 112 112">
+    <path d="M10 60L54 38L102 61V80L58 103L10 79Z" fill="url(#slate)"/>
+    <path d="M58 84L102 61V80L58 103Z" fill="#1b263b"/>
+    <path d="M10 60L54 38L102 61L58 84Z" fill="url(#metal)" stroke="#dce6f2" stroke-width=".9"/>
+    <path d="M23 58L55 42L87 57L55 73Z" fill="#2c3c55"/>
+    <path d="M25 46L44 37L64 46V60L45 70L25 60Z" fill="url(#orange)"/>
+    <path d="M45 56L64 46V60L45 70Z" fill="#a84e14"/>
+    <path d="M25 46L44 37L64 46L45 56Z" fill="url(#gold)" stroke="#fff1cc" stroke-width=".9"/>
+    <ellipse cx="45" cy="46.5" rx="6.5" ry="3.6" fill="#6b3410"/>
+    <path d="M62 49L78 41L91 47V61L75 69L62 63Z" fill="#3a4c68"/>
+    <path d="M62 49L78 41L91 47L75 55Z" fill="#b7c6db" stroke="#eef4fa" stroke-width=".8"/>
+    <path d="M48 16H64V35C64 40 48 40 48 35Z" fill="url(#metal)" stroke="#62738c" stroke-width=".8"/>
+    <ellipse cx="56" cy="16" rx="8" ry="4.2" fill="#e6eff7" stroke="#7c8ea8" stroke-width=".8"/>
+    <path d="M53 38H59V47L56 51L53 47Z" fill="url(#sea)"/>
+    <circle cx="88" cy="83" r="14" fill="#9a4b13"/>
+    <circle cx="88" cy="80.5" r="14" fill="url(#gold)" stroke="#ffe5ad" stroke-width="1"/>
+    <path d="M88 73V81L94 84" stroke="#6c340e" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </symbol>
   <symbol id="books" viewBox="0 0 112 112">
     <g transform="matrix(1 -.22 .06 1 13 30)">
       <rect x="0" y="3" width="79" height="76" rx="9" fill="#10583c"/>

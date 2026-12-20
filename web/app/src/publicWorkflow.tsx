@@ -53,6 +53,10 @@ async function workflow(target: HTMLElement) {
       const { OeeCalculator } = await import("./areas/operations/guest/OeeCalculator");
       return <OeeCalculator/>;
     }
+    case "batch-traveler": {
+      const { BatchTraveler } = await import("./areas/operations/guest/BatchTraveler");
+      return <BatchTraveler/>;
+    }
     case "delivery-check": {
       const { PackingSlipCheck } = await import("./areas/operations/PackingSlipCheck");
       return <PackingSlipCheck/>;

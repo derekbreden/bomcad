@@ -400,7 +400,7 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
     label: "CNC Job Shop",
     shortLabel: "CNC Job Shop",
     defaultArea: "operations",
-    defaultRoute: "ops.overview",
+    defaultRoute: "ops.mes",
     recommendedRoutes: [
       "eng.parts",
       "eng.cnc",

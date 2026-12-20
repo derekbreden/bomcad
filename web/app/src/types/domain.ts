@@ -1536,6 +1536,9 @@ export type ClockAction =
       parent_serial?: string;
       paused_at: string;
       reason: string;
+      category?: string;
+      reason_code?: string;
+      report_breakdown?: boolean;
     }
   | {
       action: "resume";
@@ -1552,6 +1555,9 @@ export type ClockAction =
       completed_at: string;
       good_qty: string;
       scrap_qty: string;
+      scrap_reason?: string;
+      scrap_category?: string;
+      scrap_reason_code?: string;
       actual_setup_minutes_override?: string;
       actual_machine_minutes_override?: string;
     };

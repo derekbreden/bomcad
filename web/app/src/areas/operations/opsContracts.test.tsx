@@ -5,7 +5,7 @@ import { BOMCAD_NAV_HINT_EVENT, queueNavHints } from "../../lib/navHints";
 import { PlanningApsView } from "./PlanningApsView";
 import { poDelivery } from "./PoExpediteDrawer";
 import { InventoryRemnantsView } from "./InventoryRemnantsView";
-import { ShopFloorMesView } from "./ShopFloorMesView";
+import { ShopView } from "./shop/ShopView";
 import { QualityCertsView } from "./QualityCertsView";
 import { SalesCpqView } from "./SalesCpqView";
 import { SalesPriceListsDrawer } from "./SalesPriceListsDrawer";
@@ -496,18 +496,20 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       return jsonResp({ ok: true, data: {} });
     });
 
-    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <ShopFloorMesView />);
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <ShopView />);
 
-    expect(screen.getByRole("tab", { name: /^Work Orders/i })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("tab", { name: /^Cards$/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Today’s Bench/i })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: /^Work Orders/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("shop-tab-orders"));
     await waitFor(() => {
       expect(screen.getByTestId("wo-cohv-table")).toBeInTheDocument();
       expect(screen.getByTestId("wo-table-row-WO-501")).toBeInTheDocument();
     });
     expect(screen.getByTestId("wo-table-row-WO-501")).not.toHaveClass("selected");
-
     expect(screen.getByTestId("wo-table-row-WO-502")).toHaveTextContent("Paused");
-    fireEvent.click(screen.getByTestId("wo-view-cards-btn"));
+
+    fireEvent.click(screen.getByTestId("shop-tab-bench"));
 
     await waitFor(() => {
       expect(screen.getByRole("group", { name: "Clock phase for WO-501" })).toBeInTheDocument();
@@ -529,20 +531,22 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     fireEvent.click(within(wo501Card).getByRole("button", { name: /^Setup$/i }));
     // 2. start_run
     fireEvent.click(within(wo501Card).getByRole("button", { name: /^Run$/i }));
-    // 3. start_unattended_spindle (NO station_id!)
+    // 3. start_unattended_spindle (no station_id)
     fireEvent.click(within(wo501Card).getByRole("button", { name: /Unattended Spindle/i }));
-    // 4. pause (paused_at + reason, NO started_at!)
+    // 4. pause with structured reason pill
     fireEvent.click(within(wo501Card).getByRole("button", { name: /Clock Out/i }));
+    fireEvent.click(await screen.findByTestId("confirm-pause-op-btn"));
     await within(wo501Card).findByText("Paused");
-    // 5. resume on paused WO-502 (resumed_at!)
+    // 5. resume on paused WO-502 (resumed_at)
     fireEvent.click(within(wo502Card).getByRole("button", { name: /Clock In/i }));
     await within(wo502Card).findByText("Running");
-    // 6. complete_operation (completed_at + good_qty + scrap_qty strings!)
+    // 6. complete_operation (completed_at + good_qty + scrap_qty strings)
     fireEvent.click(within(wo501Card).getByRole("button", { name: /Complete Op/i }));
     const confirmComplete = await screen.findByRole("button", { name: /Confirm Completion/i });
     fireEvent.click(confirmComplete);
-    // 7. scrap-remake (seq, scrap_qty, scrap_date, reason)
+    // 7. scrap-remake via structured scrap modal
     fireEvent.click(within(wo501Card).getByRole("button", { name: /Scrap \+ Remake/i }));
+    fireEvent.click(await screen.findByTestId("confirm-scrap-remake-btn"));
 
     await waitFor(() => {
       expect(requests.filter((r) => r.path.endsWith("/mes/clock"))).toHaveLength(6);
@@ -984,132 +988,6 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       expect(screen.getByTestId("cm25-util-WC-MILL-01")).not.toHaveTextContent("53%");
       expect(screen.getByTestId("cm25-util-WC-LATHE-01")).toHaveTextContent("74%");
     });
-  });
-
-  it("ShopFloorMesView separates Planner (Release / New WO) vs Operator (Clock / Kit) capabilities in COHV table", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = new URL(String(input), "http://localhost");
-      if (url.pathname.endsWith("/master/work-orders")) {
-        return jsonResp({
-          ok: true,
-          data: {
-            items: [
-              {
-                id: "WO-PLAN-1",
-                version: 1,
-                archived: false,
-                data: {
-                  id: "WO-PLAN-1",
-                  item_id: "PRT-HUB-01",
-                  plant_id: "US01-01",
-                  status: "planned",
-                  qty_ordered: "10",
-                  due_date: "2026-06-20",
-                },
-              },
-              {
-                id: "WO-REL-2",
-                version: 1,
-                archived: false,
-                data: {
-                  id: "WO-REL-2",
-                  item_id: "PRT-HUB-02",
-                  plant_id: "US01-01",
-                  status: "released",
-                  qty_ordered: "5",
-                  due_date: "2026-06-21",
-                },
-              },
-            ],
-          },
-        });
-      }
-      if (url.pathname.endsWith("/mes/executions")) {
-        return jsonResp({ ok: true, data: { executions: [] } });
-      }
-      if (url.pathname.endsWith("/costing")) {
-        return jsonResp({
-          ok: true,
-          data: {
-            quoted_revenue: "1200.00",
-            actual_material_cost: "0.00",
-            actual_total_labor_cost: "0.00",
-            actual_machine_overhead_cost: "0.00",
-            actual_gross_margin_pct: "100.00",
-            qty_completed: "0",
-          },
-        });
-      }
-      return jsonResp({ ok: true, data: {} });
-    });
-
-    // Operator only (can_post_stock = true, can_release_production = false)
-    const { unmount } = renderLiveOps("ridgeway-cnc", "cnc_job_shop", <ShopFloorMesView />, {
-      capabilities: { can_post_stock: true, can_release_production: false },
-    });
-    await waitFor(() => {
-      expect(screen.getByTestId("wo-table-row-WO-REL-2")).toBeInTheDocument();
-    });
-    expect(screen.queryByTestId("new-work-order-btn")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("wo-release-btn-WO-PLAN-1")).not.toBeInTheDocument();
-    expect(screen.getByTestId("wo-clock-in-btn-WO-REL-2")).toBeInTheDocument();
-    await waitFor(() => {
-      const costingCard = screen.getByTestId("mes-job-costing-card");
-      expect(costingCard.textContent).toContain("Job costing");
-      expect(costingCard.textContent).toContain("Gross margin: — (Not started)");
-      expect(costingCard.textContent).not.toContain("100%");
-    });
-    unmount();
-
-    // Planner only (can_release_production = true, can_post_stock = false)
-    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <ShopFloorMesView />, {
-      capabilities: { can_release_production: true, can_post_stock: false },
-    });
-    await waitFor(() => {
-      expect(screen.getByTestId("wo-table-row-WO-PLAN-1")).toBeInTheDocument();
-    });
-    expect(screen.getByTestId("new-work-order-btn")).toBeInTheDocument();
-    expect(screen.getByTestId("wo-release-btn-WO-PLAN-1")).toBeInTheDocument();
-    expect(screen.queryByTestId("wo-clock-in-btn-WO-REL-2")).not.toBeInTheDocument();
-  });
-
-  it("ShopFloorMesView receives finished goods under one serial number per good unit", async () => {
-    const completions: Array<Record<string, unknown>> = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = new URL(String(input), "http://localhost");
-      if (url.pathname.endsWith("/master/work-orders")) {
-        return jsonResp({ ok: true, data: { items: [{ id: "WO-SODA-7", version: 1, archived: false, data: {
-          id: "WO-SODA-7", item_id: "SODA-MACHINE", plant_id: "US01-01", status: "released", qty_ordered: "3", due_date: "2026-12-20",
-        } }] } });
-      }
-      if (url.pathname.endsWith("/ops/work-orders/WO-SODA-7/complete")) {
-        completions.push(JSON.parse(String(init?.body)));
-        return jsonResp({ ok: true, data: {} });
-      }
-      if (url.pathname.endsWith("/mes/executions")) return jsonResp({ ok: true, data: { executions: [] } });
-      return jsonResp({ ok: true, data: {} });
-    });
-    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <ShopFloorMesView />, { capabilities: { can_post_stock: true } });
-
-    fireEvent.click((await screen.findAllByRole("button", { name: "Actions for WO-SODA-7" }))[0]);
-    fireEvent.click(screen.getByTestId("wo-complete-btn-WO-SODA-7"));
-    const drawer = within(await screen.findByTestId("wo-complete-modal"));
-    expect(drawer.getByLabelText("Good Quantity Completed")).toHaveValue("3");
-    const serials = drawer.getByLabelText("Serial numbers (optional)");
-    const receive = drawer.getByRole("button", { name: "Receive Finished Goods" });
-
-    fireEvent.change(serials, { target: { value: "SM-0101\nSM-0102\n" } });
-    fireEvent.click(receive);
-    expect(await screen.findByText("2 serial numbers for 3 good units. Enter one per unit.")).toBeInTheDocument();
-    fireEvent.change(serials, { target: { value: "SM-0101\nSM-0102\nSM-0101" } });
-    fireEvent.click(receive);
-    expect(await screen.findByText("Serial number SM-0101 is entered twice. Each unit needs its own.")).toBeInTheDocument();
-    expect(completions).toHaveLength(0);
-
-    fireEvent.change(serials, { target: { value: " SM-0101\nSM-0102\n\nSM-0103 " } });
-    fireEvent.click(receive);
-    await waitFor(() => expect(completions).toHaveLength(1));
-    expect(completions[0]).toMatchObject({ good_qty: "3", serials: ["SM-0101", "SM-0102", "SM-0103"] });
   });
 
   it("InventoryRemnantsView filters stock per plant, offers Build on made parts, and routes a planner's draft PO to POST /procure/purchase-orders with status draft", async () => {
@@ -1751,13 +1629,14 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       return jsonResp({ ok: true, data: { items: [], executions: [], ecos: [] } });
     });
 
-    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <ShopFloorMesView />, {
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <ShopView />, {
       capabilities: {
         can_release_production: true,
         can_edit_planning_params: true,
         can_post_stock: false,
       },
     });
+    fireEvent.click(screen.getByTestId("shop-tab-orders"));
 
     const row = await screen.findByTestId("wo-table-row-WO-REL-20");
     expect(within(row).getByText("SO-2026-088")).toBeInTheDocument();

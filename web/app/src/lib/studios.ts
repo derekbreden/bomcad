@@ -14,11 +14,12 @@ export const studios = [
     "eng.materials", "ops.inventory", "ops.purchasing", "ops.planning", "eng.eco",
   ] },
   { id: "cad", title: "CAD", task: "Open a model", sample: "hardware_d2c", pages: ["eng.parts", "eng.fit", "eng.cnc"] },
+  { id: "shop", title: "Shop", task: "Today’s bench", sample: "cnc_job_shop", pages: ["ops.mes", "ops.quality"] },
   { id: "books", title: "Books", task: "Checkbook", sample: "ag_farm", pages: [
     "books.banking", "books.money-in", "books.money-out", "books.reports", "books.assets-tax", "books.overview",
   ] },
   { id: "tickets", title: "Tickets", task: "Crew schedule", sample: "local_service", pages: [
-    "work.jobs", "work.issues", "work.projects", "ops.mes", "ops.quality",
+    "work.jobs", "work.issues", "work.projects",
   ] },
   { id: "sales", title: "Sales", task: "Orders", sample: "enterprise_mfg", pages: ["ops.sales", "ops.quotes"] },
 ] as const satisfies readonly Studio[];
