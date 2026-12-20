@@ -284,6 +284,7 @@ impl ApiSchema for ClosePeriodBody {
             object_schema(vec![
                 ("company", String::schema(r), false),
                 ("require_bank_reconciliation", bool::schema(r), false),
+                ("bank_reconciliation_waiver_reason", String::schema(r), false),
             ])
         })
     }

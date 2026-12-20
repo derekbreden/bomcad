@@ -40,14 +40,19 @@ export function saleTotals(quantity: string, price: string, rate: string, curren
   return { subtotal: moneyString(subtotal, digits), tax: moneyString(tax, digits), paid: moneyString(subtotal + tax, digits) };
 }
 
-export function basketTotals(lines: { quantity: string; unit_price: string }[], rate: string, currency: string) {
+export function basketTotals(
+  lines: { quantity: string; unit_price: string; taxable?: boolean; line_tax_rate?: string }[],
+  rate: string,
+  currency: string,
+) {
   if (!lines.length) return;
   const digits = currencyMinorUnits(currency);
   let subtotal = 0n;
   let tax = 0n;
   const items = [];
   for (const line of lines) {
-    const amounts = saleTotals(line.quantity, line.unit_price, rate, currency);
+    const lineRate = line.taxable === false ? "0" : (line.line_tax_rate ?? rate);
+    const amounts = saleTotals(line.quantity, line.unit_price, lineRate, currency);
     if (!amounts) return;
     const price = decimal(amounts.subtotal, digits);
     const included = decimal(amounts.tax, digits);
@@ -59,6 +64,17 @@ export function basketTotals(lines: { quantity: string; unit_price: string }[], 
   if (subtotal + tax > Number.MAX_SAFE_INTEGER) return;
   return { subtotal: moneyString(subtotal, digits), tax: moneyString(tax, digits),
     paid: moneyString(subtotal + tax, digits), items };
+}
+
+export function splitTenderAmounts(due: string, cashPart: string, currency: string) {
+  const digits = currencyMinorUnits(currency);
+  const total = decimal(due, digits);
+  const cash = decimal(cashPart.trim(), digits);
+  if (total === null || cash === null || cash <= 0n || cash >= total) return null;
+  return {
+    cashAmount: moneyString(cash, digits),
+    cardAmount: moneyString(total - cash, digits),
+  };
 }
 
 export function cashChange(paid: string, tendered: string, currency: string) {

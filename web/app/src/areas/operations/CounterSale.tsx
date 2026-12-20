@@ -7,7 +7,7 @@ import { useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { cashChange, creditAmounts, basketTotals } from "../books/receiptAmounts";
+import { cashChange, creditAmounts, basketTotals, splitTenderAmounts } from "../books/receiptAmounts";
 import { creditReference } from "../books/storeCredit";
 import { quantitySummary, receiptItems } from "../books/receiptItems";
 import { formatMoney, formatShortDate, todayIsoDate } from "../../lib/format";
@@ -91,7 +91,8 @@ export function CounterSaleDrawer(props: Props) {
   const replacement = "replacementCredit" in props ? props.replacementCredit : undefined;
   const [payment, setPayment] = useState<CounterSale["payment"]>(replacement ? "credit" : "cash");
   const [selectedCredit, setSelectedCredit] = useState<AvailableCredit | undefined>(replacement);
-  const [balancePayment, setBalancePayment] = useState<"cash" | "card" | "">("");
+  const [balancePayment, setBalancePayment] = useState<"cash" | "card" | "split" | "">("");
+  const [splitCash, setSplitCash] = useState("");
   const [tendered, setTendered] = useState("");
   const date = todayIsoDate();
   const money = (value: string) => formatMoney(value, currency);
@@ -114,21 +115,31 @@ export function CounterSaleDrawer(props: Props) {
     setError("");
     setSelectedCredit(memo);
     setBalancePayment("");
+    setSplitCash("");
     setTendered("");
   };
-  const cash = due && tender === "cash" ? cashChange(due, tendered.trim() || due, currency) : undefined;
+  const splitTender = due && tender === "split" ? splitTenderAmounts(due, splitCash, currency) : undefined;
+  const cashDue = tender === "split" ? splitTender?.cashAmount : due;
+  const cash = cashDue && (tender === "cash" || tender === "split")
+    ? cashChange(cashDue, tendered.trim() || cashDue, currency)
+    : undefined;
   const current = "pickup" in props ? props.current : undefined;
   const handoff = "pickup" in props && (props.handoff ?? <strong>{props.pickup.customerName}</strong>);
   const taxChanged = pickup && current && pickup.key === current.key && current.taxExempt !== pickup.taxExempt;
   const stale = taxChanged || (pickup && !samePickup(pickup, current));
   const valid = !stale && !!totals && !!stock && cash !== null &&
+    (tender !== "split" || !!splitTender) &&
     (!usingCredit || (!!credit && !choices.isFetching && (!split || !!balancePayment)));
   const save = async () => {
     if (submitting.current || sale || taxChanged) return;
     const request = pending ?? (valid ? {
       receipt_id: receiptNumber(), date, currency, company, plant: stock.plant,
       ...(multiple ? { lines: stock.lines } : stock.lines[0]),
-      tax_rate: rate, amount_paid: totals.paid, payment: tender, credit, cash_tendered: cash?.received,
+      tax_rate: rate, amount_paid: totals.paid, payment: tender, credit,
+      cash_tendered: cash?.received,
+      ...(tender === "split" && splitTender
+        ? { cash_amount: splitTender.cashAmount, card_amount: splitTender.cardAmount }
+        : {}),
     } : null);
     if (!request) return;
     const submitted = retry ?? { request, pickup, creditIssued: selected ? selected.date : undefined };
@@ -207,7 +218,11 @@ export function CounterSaleDrawer(props: Props) {
     navigate("books.money-in");
   };
   const soldItems = receiptItems(sale?.counter_sale, sale?.lines);
-  const paidCash = sale?.counter_sale.cash_tendered && cashChange(sale.amount_paid, sale.counter_sale.cash_tendered, currency);
+  const saleCashPortion = sale?.counter_sale.payment === "split"
+    ? (sale.counter_sale.cash_amount ?? sale.amount_paid)
+    : sale?.amount_paid;
+  const paidCash = sale?.counter_sale.cash_tendered && saleCashPortion &&
+    cashChange(saleCashPortion, sale.counter_sale.cash_tendered, currency);
   const pendingCredit = pending?.credit && creditAmounts(pending.amount_paid, pending.credit.amount, pending.currency);
   const items = <CounterBasket rows={rows} currency={currency} pickup={!!pickup} holding={holding}
     canEditPrice={inBrowserSample || capabilities.can_override_price}
@@ -219,9 +234,11 @@ export function CounterSaleDrawer(props: Props) {
     if (pickup) return "Complete pickup";
     if (split) {
       if (!balancePayment) return "Record payment";
+      if (balancePayment === "split") return "Record split cash + card";
       return "Record " + money(apply.balance) + (balancePayment === "cash" ? " cash" : " by card");
     }
     if (usingCredit) return "Apply store credit";
+    if (tender === "split") return "Record split payment";
     return tender === "cash" ? "Record cash sale" : "Record card payment";
   };
   return (
@@ -249,14 +266,18 @@ export function CounterSaleDrawer(props: Props) {
           )}
           {sale.counter_sale.credit && <CounterCreditSummary credit={sale.counter_sale.credit} currency={currency}
             issued={sale.creditIssued} />}
+          {sale.counter_sale.payment === "split" && sale.counter_sale.cash_amount && sale.counter_sale.card_amount && <>
+            <div className="stock-entry-row"><span>Cash portion</span><span className="money">{money(sale.counter_sale.cash_amount)}</span></div>
+            <div className="stock-entry-row"><span>Card portion</span><span className="money">{money(sale.counter_sale.card_amount)}</span></div>
+          </>}
           {paidCash && <>
-            {sale.counter_sale.credit && (
+            {sale.counter_sale.credit && sale.counter_sale.payment !== "split" && (
               <div className="stock-entry-row"><span>Cash applied</span><span className="money">{money(sale.amount_paid)}</span></div>
             )}
             <div className="stock-entry-row"><span>Cash received</span><span className="money">{money(paidCash.received)}</span></div>
           </>}
           {sale.counter_sale.payment !== "credit" && <div className="stock-entry-summary" role="status">
-            <strong>{paidCash ? "Change due" : sale.counter_sale.payment === "cash" ? "Cash received" : "Paid by card"}</strong>
+            <strong>{paidCash ? "Change due" : sale.counter_sale.payment === "cash" ? "Cash received" : sale.counter_sale.payment === "split" ? "Split paid" : "Paid by card"}</strong>
             <strong className="money">{money(paidCash ? paidCash.change : sale.amount_paid)}</strong>
           </div>}
           {error && <p role="alert">{error}</p>}
@@ -327,6 +348,7 @@ export function CounterSaleDrawer(props: Props) {
                   }}>
                     <option value="cash">Cash</option>
                     <option value="card">Card at terminal</option>
+                    <option value="split">Split (Cash + Card)</option>
                     <option value="credit">Store credit</option>
                   </select>
                 </label>
@@ -348,25 +370,42 @@ export function CounterSaleDrawer(props: Props) {
                 <label className="field">Pay balance by
                   <select className="select" value={balancePayment} required onChange={e => {
                     setBalancePayment(e.target.value as typeof balancePayment);
+                    setSplitCash("");
                     setTendered("");
                   }}>
                     <option value="">Choose payment</option>
                     <option value="cash">Cash</option>
                     <option value="card">Card at terminal</option>
+                    <option value="split">Split (Cash + Card)</option>
                   </select>
                 </label>
               </div>}
-              {tender === "cash" && <>
+              {tender === "split" && <>
+                <div className="stock-entry-pair">
+                  <label className="field">Cash portion
+                    <input className="input" inputMode="decimal" required value={splitCash}
+                      onChange={e => { setSplitCash(e.target.value); setTendered(""); }}
+                      placeholder={due ? "Amount in cash" : "Cash portion"} />
+                  </label>
+                  <div className="field" aria-live="polite">Card portion
+                    <strong className="money">{splitTender ? money(splitTender.cardAmount) : "—"}</strong>
+                  </div>
+                </div>
+                {splitCash.trim() && !splitTender && due && (
+                  <p role="alert">Enter a cash portion between $0.01 and {money(due)}.</p>
+                )}
+              </>}
+              {(tender === "cash" || (tender === "split" && !!splitTender)) && <>
                 <div className="stock-entry-pair">
                   <label className="field">Cash received
                     <input className="input" inputMode="decimal" value={tendered} onChange={e => setTendered(e.target.value)}
-                      placeholder={due ? "Exact · " + money(due) : "Exact cash"} />
+                      placeholder={cashDue ? "Exact · " + money(cashDue) : "Exact cash"} />
                   </label>
                   <div className="field" aria-live="polite">Change due
                     <strong className="money">{cash ? money(cash.change) : "—"}</strong>
                   </div>
                 </div>
-                {cash === null && due && <p role="alert">Enter at least {money(due)} in cash.</p>}
+                {cash === null && cashDue && <p role="alert">Enter at least {money(cashDue)} in cash.</p>}
               </>}
             </fieldset>
           ) : <><strong>{item.name}</strong><p role="alert">No stock available for this sale.</p></>}

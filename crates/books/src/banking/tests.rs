@@ -845,6 +845,7 @@ fn explicit_invert_signs_override_chase_cc_csv_and_qbo_ledgerbal_unblocks_month_
             year: 2026,
             month: 6,
             require_bank_reconciliation: true,
+            bank_reconciliation_waiver_reason: None,
             sign_off: owner(),
         },
     )

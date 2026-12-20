@@ -11,10 +11,11 @@ export interface BasketRow {
   quantity: string;
   unit_price: string;
   location: string;
+  taxable: boolean;
 }
 
 export function basketRow(item: CounterItem, quantity = "1"): BasketRow {
-  return { item, quantity, unit_price: item.price, location: item.shelves.length === 1 ? "0" : "" };
+  return { item, quantity, unit_price: item.price, location: item.shelves.length === 1 ? "0" : "", taxable: true };
 }
 
 function availability(quantity: string, unit: string) {
@@ -37,7 +38,8 @@ export function saleLines(rows: BasketRow[]) {
     const shelf = location && item.shelves[Number(location)];
     if (!shelf || shelf.plant !== plant || issue(row)) return;
     lines.push({ part_id: item.partId, storage_location: shelf.storageLocation,
-      lot_id: shelf.lotId || undefined, serial_no: shelf.serialNo, quantity, unit_price });
+      lot_id: shelf.lotId || undefined, serial_no: shelf.serialNo, quantity, unit_price,
+      ...(row.taxable === false ? { taxable: false } : {}) });
   }
   return { plant, lines };
 }
@@ -111,7 +113,20 @@ export function CounterBasket({ rows, currency, pickup, holding, canEditPrice = 
         {warning ? <p role="alert">{warning}</p> : !pickup && shelf && (
           <div className="stock-entry-row">
             <span className="cell-muted">{availability(shelf.available, item.unit)} available for sale</span>
-            {rows.length > 1 && subtotal && <strong className="money">{formatMoney(subtotal, currency)}</strong>}
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+              {!holding && (
+                <label className="cell-muted" style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={row.taxable}
+                    aria-label={"Taxable " + item.name}
+                    onChange={e => change({ taxable: e.target.checked })}
+                  />
+                  <span>{row.taxable ? "Taxable" : "Tax-exempt"}</span>
+                </label>
+              )}
+              {rows.length > 1 && subtotal && <strong className="money">{formatMoney(subtotal, currency)}</strong>}
+            </span>
           </div>
         )}
       </div>;

@@ -7,11 +7,14 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Opt-in C++ Manifold backend (requires network or MANIFOLD_CSG_LIB_DIR on a fresh build).
+native-csg = ["dep:manifold-csg"]
+
 [dependencies]
 anyhow.workspace = true
+manifold-rust = { version = "0.19.2", features = ["parallel"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-manifold-csg = { version = "0.4.1", default-features = false, features = ["parallel"] }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-manifold-rust = { version = "0.19.2", features = ["parallel"] }
+manifold-csg = { version = "0.4.1", default-features = false, features = ["parallel"], optional = true }

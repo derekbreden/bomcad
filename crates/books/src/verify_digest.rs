@@ -215,12 +215,18 @@ pub(crate) fn check_grir_clearing(
     let mut expected_grir_credit = Decimal::ZERO;
     let mut procure_po_ids: BTreeSet<String> = BTreeSet::new();
     let mut procure_gr_ids: BTreeSet<String> = BTreeSet::new();
+    let mut procure_je_ids: BTreeSet<String> = BTreeSet::new();
+    let mut procure_clearing_by_date: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
     let bills_report = list_vendor_bills(ws, cutoff).ok();
     match bomcad_procure::received_goods(ws.store(), ws.company()) {
         Ok(receipts) => {
             for rec in receipts.iter().filter(|r| r.receipt.receipt_date <= cutoff) {
                 procure_po_ids.insert(rec.receipt.po_id.clone());
                 procure_gr_ids.insert(rec.receipt.gr_id.clone());
+                procure_je_ids.insert(rec.receipt.journal_entry_id.clone());
+                *procure_clearing_by_date
+                    .entry(rec.receipt.receipt_date)
+                    .or_insert(Decimal::ZERO) += rec.clearing.round_dp(2);
                 let mut billed_fn = Decimal::ZERO;
                 if let Some(ref bills) = bills_report {
                     for bill in bills
@@ -308,15 +314,23 @@ pub(crate) fn check_grir_clearing(
         && let Ok(journals) = engine.load_journal_entries(ws.store(), ws.company())
     {
         for je in journals.iter().filter(|j| j.posting_date <= cutoff) {
-            if je.source_event_id.is_some() {
+            if je.source_event_id.is_some() || procure_je_ids.contains(&je.id) {
                 continue;
             }
-            let grir_cr: Decimal = je
+            let mut grir_cr: Decimal = je
                 .lines
                 .iter()
                 .filter(|l| l.account.as_str() == accounts::GR_IR_CLEARING)
                 .map(|l| l.functional_credit - l.functional_debit)
                 .sum();
+            if grir_cr > Decimal::ZERO
+                && let Some(covered) = procure_clearing_by_date.get_mut(&je.posting_date)
+                && *covered > Decimal::ZERO
+            {
+                let consume = grir_cr.min(*covered);
+                grir_cr -= consume;
+                *covered -= consume;
+            }
             let inv_dr: Decimal = je
                 .lines
                 .iter()

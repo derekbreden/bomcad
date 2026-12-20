@@ -109,6 +109,7 @@ export function RegisterFixedAssetModal({
   const [openingAccumDepr, setOpeningAccumDepr] = useState("");
   const [openingDeprThroughYear, setOpeningDeprThroughYear] = useState("");
   const [method, setMethod] = useState("macrs7");
+  const [methodTouched, setMethodTouched] = useState(false);
   const [decliningBalancePct, setDecliningBalancePct] = useState<150 | 200>(() =>
     defaultDecliningBalancePct("macrs7", todayIsoDate(), isAgFarm),
   );
@@ -135,6 +136,7 @@ export function RegisterFixedAssetModal({
     setOpeningAccumDepr("");
     setOpeningDeprThroughYear("");
     setAssetAccountTouched(false);
+    setMethodTouched(false);
     setDbPctTouched(false);
     setAssetAccount(resolveDefaultAssetAccount(category));
     setDecliningBalancePct(defaultDecliningBalancePct(method, inServiceDate, isAgFarm));
@@ -148,6 +150,35 @@ export function RegisterFixedAssetModal({
     if (!open || assetAccountTouched) return;
     setAssetAccount(resolveDefaultAssetAccount(category));
   }, [category, liveFixedAssetAccounts, open, assetAccountTouched]);
+
+  useEffect(() => {
+    if (!open || methodTouched) return;
+    const lower = `${category} ${name}`.toLowerCase();
+    const isBearingTreeOrVine =
+      category === "orchard" ||
+      [
+        "fruit tree",
+        "nut tree",
+        "bearing tree",
+        "orchard tree",
+        "vineyard",
+        "grapevine",
+        "grape vine",
+        "apple tree",
+        "peach tree",
+        "cherry tree",
+        "pear tree",
+        "plum tree",
+        "citrus tree",
+        "pecan tree",
+        "almond tree",
+        "walnut tree",
+        "pistachio tree",
+      ].some((kw) => lower.includes(kw));
+    if (isBearingTreeOrVine && method !== "macrs10_sl") {
+      setMethod("macrs10_sl");
+    }
+  }, [open, category, name, method, methodTouched]);
 
   // Migrated assets with prior depreciation already exist on the balance sheet; clear
   // fundingAccount to Register Only so the owner never double-credits Checking 1100.
@@ -383,6 +414,7 @@ export function RegisterFixedAssetModal({
               <option value="livestock">Breeding / Market Livestock</option>
               <option value="building">Farm / Shop Building</option>
               <option value="land_improvement">Land Improvement / Fencing</option>
+              <option value="orchard">Fruit / Nut Bearing Trees &amp; Vines</option>
             </select>
           </div>
         </div>
@@ -397,6 +429,7 @@ export function RegisterFixedAssetModal({
               onChange={(e) => {
                 const nextMethod = e.target.value;
                 setMethod(nextMethod);
+                setMethodTouched(true);
                 setDbPctTouched(false);
                 if (
                   nextMethod === "macrs3" ||

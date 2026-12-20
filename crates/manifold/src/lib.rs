@@ -1,16 +1,16 @@
 //! The boolean engine behind solid queries (intersection volume, containment).
 //!
-//! Native builds use the Manifold C++ engine through `manifold-csg`; WebAssembly builds use the
-//! pure-Rust `manifold-rust` port. Both expose the same API.
+//! Defaults to the pure-Rust `manifold-rust` engine so native and WebAssembly builds work fully
+//! offline without cloning C++ sources. Enable the `native-csg` feature for the C++ backend.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-csg"))]
 mod native;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-csg"))]
 pub use native::*;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "native-csg")))]
 mod wasm;
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "native-csg")))]
 pub use wasm::*;
 
 #[cfg(test)]

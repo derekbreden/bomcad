@@ -237,6 +237,10 @@ pub struct MigrationTieOutReport {
     pub vendor_tax_profiles_hydrated: usize,
     #[serde(default)]
     pub service_customers_hydrated: usize,
+    #[serde(default)]
+    pub open_receipts_hydrated: usize,
+    #[serde(default)]
+    pub customer_deposits_hydrated: usize,
     pub trial_balance_lines: Vec<AccountTieOutLine>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
@@ -266,6 +270,7 @@ struct StagedBill {
     printed_reference: String,
     date: NaiveDate,
     due_date: NaiveDate,
+    receipt_id: Option<String>,
     ap_account: AccountCode,
     offset_account: AccountCode,
     description: String,
@@ -383,6 +388,59 @@ struct StagedStockLayer {
     inventory_class: InventoryClass,
 }
 
+#[derive(Debug, Clone)]
+struct StagedOpenReceiptLine {
+    po_line_no: u32,
+    part_id: String,
+    unit: Unit,
+    quantity_received: Decimal,
+    unit_price: Decimal,
+    extended_value: Decimal,
+    functional_amount: Decimal,
+    storage_location: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct StagedOpenReceipt {
+    gr_id: String,
+    po_id: String,
+    plant: PlantId,
+    vendor_id: VendorId,
+    receipt_date: NaiveDate,
+    currency: Currency,
+    fx_rate: Decimal,
+    journal_entry_id: String,
+    delivery_note: Option<String>,
+    lines: Vec<StagedOpenReceiptLine>,
+}
+
+#[derive(Debug, Clone)]
+struct StagedCustomerDeposit {
+    deposit_id: String,
+    date: NaiveDate,
+    customer_id: String,
+    customer_name: String,
+    original_amount: Decimal,
+    deposit_account: AccountCode,
+    deferred_revenue_account: AccountCode,
+    target_revenue_account: Option<AccountCode>,
+    reference_order_id: Option<String>,
+    description: String,
+    journal_entry_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct StagedDepositRecognition {
+    recognition_id: String,
+    deposit_id: String,
+    date: NaiveDate,
+    amount: Decimal,
+    offset_account: AccountCode,
+    applied_invoice_id: Option<String>,
+    memo: String,
+    journal_entry_id: String,
+}
+
 #[derive(Debug, Default)]
 struct StagedMigration {
     detected_format: String,
@@ -398,6 +456,9 @@ struct StagedMigration {
     vendors: BTreeMap<String, VendorRecord>,
     items: BTreeMap<String, ItemRecord>,
     stock_layers: Vec<StagedStockLayer>,
+    open_receipts: Vec<StagedOpenReceipt>,
+    customer_deposits: Vec<StagedCustomerDeposit>,
+    deposit_recognitions: Vec<StagedDepositRecognition>,
     iif_items_with_onhand: usize,
     journals: Vec<JournalEntry>,
     tb_opening_journal: Option<JournalEntry>,
@@ -1174,12 +1235,34 @@ impl QuickBooksImporter {
         } else {
             None
         };
+        let sibling_receipts = if ext == "iif" {
+            let candidate = path.with_extension("open-receipts.csv");
+            candidate.is_file().then_some(candidate)
+        } else {
+            None
+        };
+        let sibling_deposits = if ext == "iif" {
+            let candidate = path.with_extension("open-deposits.csv");
+            candidate.is_file().then_some(candidate)
+        } else {
+            None
+        };
         let effective_layers = stock_layers_path.or(sibling_layers.as_deref());
-        if let Some(lp) = effective_layers {
-            let (l_name, l_text) = load_stock_layers(lp)?;
+        if effective_layers.is_some() || sibling_receipts.is_some() || sibling_deposits.is_some() {
             let mut files = BTreeMap::new();
             files.insert(fname.to_string(), clean.to_string());
-            files.insert(l_name, l_text);
+            if let Some(lp) = effective_layers {
+                let (l_name, l_text) = load_stock_layers(lp)?;
+                files.insert(l_name, l_text);
+            }
+            if let Some(ref rp) = sibling_receipts {
+                let (r_name, r_text) = load_stock_layers(rp)?;
+                files.insert(r_name, r_text);
+            }
+            if let Some(ref dp) = sibling_deposits {
+                let (d_name, d_text) = load_stock_layers(dp)?;
+                files.insert(d_name, d_text);
+            }
             return Self::import_files_map(&files, db, options);
         }
 
@@ -1925,7 +2008,17 @@ fn stage_iif_subledger_doc(
                 "IIF {trns_type_upper} '{doc_num}' ({je_id}): could not parse explicit TERMS '{trimmed_terms}'; falling back to master/default terms"
             ));
         }
-        posting_date + Duration::days(i64::from(master_terms.unwrap_or(30)))
+        let days = match master_terms {
+            Some(d) => d,
+            None => {
+                let fallback = posting_date + Duration::days(30);
+                warnings.push(format!(
+                    "IIF {trns_type_upper} '{doc_num}' ({je_id}): no DUEDATE or TERMS supplied; defaulted due date to {fallback} (Net 30)"
+                ));
+                30
+            }
+        };
+        posting_date + Duration::days(i64::from(days))
     };
     match trns_type_upper {
         "BILL" => {
@@ -1977,6 +2070,7 @@ fn stage_iif_subledger_doc(
                     .map(|l| AccountCode::new(&l.account_code))
                     .unwrap_or_else(|| AccountCode::new("6000"));
                 let internal_bill_id = scoped_internal_bill_id(&vendor_id, &bill_id);
+                let parsed_gr_id = extract_bracket_tag(memo, "gr");
                 staged.bills.push(StagedBill {
                     source_id: Some(internal_bill_id.clone()),
                     internal_bill_id,
@@ -1990,6 +2084,7 @@ fn stage_iif_subledger_doc(
                     printed_reference: bill_id,
                     date: posting_date,
                     due_date,
+                    receipt_id: parsed_gr_id,
                     ap_account: ap_line.account.clone(),
                     offset_account,
                     description: if memo.trim().is_empty() {
@@ -2420,9 +2515,25 @@ fn parse_single_csv(
         }
     }
 
-    // Check for companion stock-layers CSV (`part_id`, `remaining_qty`, `remaining_value`).
+    // Check for companion stock-layers CSV, open-receipts CSV, and open-deposits CSV.
     if let Some(first_row) = rows.first() {
         let cols: Vec<String> = first_row.iter().map(|c| normalize_csv_col(c)).collect();
+        if cols.iter().any(|c| c == "gr id")
+            && cols.iter().any(|c| c == "po id")
+            && cols.iter().any(|c| c == "clearing amount")
+        {
+            parse_open_receipts_csv(file_name, &cols, &rows[1..], options, staged);
+            return;
+        }
+        if cols.iter().any(|c| c == "deposit id")
+            && cols.iter().any(|c| c == "deferred revenue account")
+            && cols
+                .iter()
+                .any(|c| c == "remaining amount" || c == "original amount")
+        {
+            parse_open_deposits_csv(file_name, &cols, &rows[1..], staged);
+            return;
+        }
         if cols.iter().any(|c| c == "part_id" || c == "part id")
             && cols
                 .iter()
@@ -2973,15 +3084,45 @@ fn parse_gl_csv(
         let col0 = row.first().map(String::as_str).unwrap_or("").trim();
         let col0_indent = indents.get(idx).copied().unwrap_or(0);
 
-        // Skip report total / beginning-balance rows cleanly.
+        // Skip report total / beginning-balance rows cleanly, warning when non-zero opening balances are omitted.
+        let is_beginning_balance_row = date_str.eq_ignore_ascii_case("beginning balance")
+            || date_str.eq_ignore_ascii_case("opening balance")
+            || col0.eq_ignore_ascii_case("beginning balance")
+            || col0.eq_ignore_ascii_case("opening balance");
         if date_str.eq_ignore_ascii_case("total")
             || date_str.to_ascii_lowercase().starts_with("total ")
-            || date_str.eq_ignore_ascii_case("beginning balance")
-            || col0.eq_ignore_ascii_case("beginning balance")
-            || col0.eq_ignore_ascii_case("opening balance")
+            || is_beginning_balance_row
             || col0.eq_ignore_ascii_case("grand total")
             || col0.eq_ignore_ascii_case("total")
         {
+            if is_beginning_balance_row {
+                let bal_raw = col_val(headers, row, &["balance", "running balance"]);
+                let omitted = [bal_raw, amt_raw, dr_raw, cr_raw]
+                    .into_iter()
+                    .find_map(|raw| {
+                        let t = raw.trim();
+                        if t.is_empty() {
+                            return None;
+                        }
+                        parse_decimal_opt(t).filter(|v| !v.is_zero())
+                    });
+                if let Some(amt) = omitted {
+                    let acct_label = if !explicit_acct.is_empty() {
+                        explicit_acct.to_string()
+                    } else if !account_stack.is_empty() {
+                        account_stack
+                            .iter()
+                            .map(|(_, s)| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(":")
+                    } else {
+                        "unknown account".to_string()
+                    };
+                    staged.warnings.push(format!(
+                        "GL CSV '{file_name}' row {row_no}: skipped non-zero Beginning/Opening Balance ({amt}) for '{acct_label}'; supply a Trial Balance CSV or opening-balance journal so prior-period balances are not omitted"
+                    ));
+                }
+            }
             if let Some(target) = strip_total_prefix(col0) {
                 if target.is_empty() {
                     account_stack.clear();
@@ -4475,6 +4616,7 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
                 printed_reference: doc_num.clone(),
                 date: posting_date,
                 due_date,
+                receipt_id: None,
                 ap_account: AccountCode::new(&ap_code),
                 offset_account: AccountCode::new(
                     primary_offset.unwrap_or_else(|| "6000".to_string()),
@@ -6671,7 +6813,7 @@ fn finalize_and_maybe_commit(
     // Refuse hydrating a second bill, invoice, or check under a journal_entry_id that is already
     // bound to a different subledger document, or silently ignoring payee/memo edits on re-import.
     let query_existing_je_docs = |agg: &str, ev_type: &str, id_key: &str, party_key: &str, memo_key: &str|
-        -> ErpResult<BTreeMap<String, (String, String, String)>> {
+        -> ErpResult<BTreeMap<String, (String, String, String, Option<String>)>> {
         Ok(db
             .query(&EventFilter {
                 company: Some(options.company.clone()),
@@ -6697,7 +6839,13 @@ fn finalize_and_maybe_commit(
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                Some((je_id, (doc_id, party, memo)))
+                let due = ev
+                    .payload
+                    .get("due_date")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                Some((je_id, (doc_id, party, memo, due)))
             })
             .collect())
     };
@@ -6709,15 +6857,23 @@ fn finalize_and_maybe_commit(
         "description",
     )?;
     for bill in &staged.bills {
-        if let Some((prev_id, prev_vendor, prev_desc)) = existing_bill_by_je.get(&bill.journal_entry_id)
+        let incoming_due = bill.due_date.to_string();
+        if let Some((prev_id, prev_vendor, prev_desc, prev_due)) =
+            existing_bill_by_je.get(&bill.journal_entry_id)
             && (prev_id != &bill.internal_bill_id
                 || prev_vendor != bill.vendor_name.trim()
-                || prev_desc != bill.description.trim())
+                || prev_desc != bill.description.trim()
+                || prev_due.as_deref().is_some_and(|d| d != incoming_due))
         {
             tied_out_to_source = false;
             staged.errors.push(format!(
-                "Re-import conflict: journal '{}' is already bound to bill '{}' (vendor '{}'); refusing silent skip for '{}'",
-                bill.journal_entry_id, prev_id, prev_vendor, bill.internal_bill_id
+                "Re-import conflict: journal '{}' is already bound to bill '{}' (vendor '{}', due {}); refusing silent skip for '{}' (due {})",
+                bill.journal_entry_id,
+                prev_id,
+                prev_vendor,
+                prev_due.as_deref().unwrap_or("unknown"),
+                bill.internal_bill_id,
+                incoming_due
             ));
         }
     }
@@ -6729,13 +6885,22 @@ fn finalize_and_maybe_commit(
         "tax_note",
     )?;
     for inv in &staged.invoices {
-        if let Some((prev_id, prev_cust, _)) = existing_inv_by_je.get(&inv.journal_entry_id)
-            && (prev_id != &inv.invoice_id || prev_cust != inv.customer_name.trim())
+        let incoming_due = inv.due_date.to_string();
+        if let Some((prev_id, prev_cust, _, prev_due)) =
+            existing_inv_by_je.get(&inv.journal_entry_id)
+            && (prev_id != &inv.invoice_id
+                || prev_cust != inv.customer_name.trim()
+                || prev_due.as_deref().is_some_and(|d| d != incoming_due))
         {
             tied_out_to_source = false;
             staged.errors.push(format!(
-                "Re-import conflict: journal '{}' is already bound to invoice '{}' (customer '{}'); refusing silent skip for '{}'",
-                inv.journal_entry_id, prev_id, prev_cust, inv.invoice_id
+                "Re-import conflict: journal '{}' is already bound to invoice '{}' (customer '{}', due {}); refusing silent skip for '{}' (due {})",
+                inv.journal_entry_id,
+                prev_id,
+                prev_cust,
+                prev_due.as_deref().unwrap_or("unknown"),
+                inv.invoice_id,
+                incoming_due
             ));
         }
     }
@@ -6765,7 +6930,8 @@ fn finalize_and_maybe_commit(
         if skipped_duplicate_je_ids.contains(&chk.journal_entry_id) {
             continue;
         }
-        if let Some((prev_id, prev_payee, prev_memo)) = existing_check_by_je.get(&chk.journal_entry_id)
+        if let Some((prev_id, prev_payee, prev_memo, _)) =
+            existing_check_by_je.get(&chk.journal_entry_id)
             && (prev_id != &chk.check_id
                 || prev_payee != chk.payee_name.trim()
                 || prev_memo != chk.memo.trim())
@@ -6947,21 +7113,142 @@ fn finalize_and_maybe_commit(
             }
         }
     }
-    let gl_dep_net: Decimal = per_account
-        .iter()
-        .filter(|(code, _)| match acct_meta.get(code.as_str()) {
+    let deferred_codes: BTreeSet<String> = per_account
+        .keys()
+        .filter(|code| match acct_meta.get(code.as_str()) {
             Some(a) => match a.role.as_deref() {
                 Some(role) => role == "deferred_revenue",
                 None => code.as_str() == accounts::DEFERRED_REVENUE,
             },
             None => code.as_str() == accounts::DEFERRED_REVENUE,
         })
+        .cloned()
+        .collect();
+    let gl_dep_net: Decimal = per_account
+        .iter()
+        .filter(|(code, _)| deferred_codes.contains(code.as_str()))
         .map(|(_, (dr, cr))| *cr - *dr)
         .sum::<Decimal>()
         .round_dp(2);
-    if !gl_dep_net.is_zero() {
+    hydrate_iif_customer_deposits(
+        &staged.journals,
+        &staged.invoices,
+        &staged.customers,
+        &mut staged.customer_deposits,
+        &mut staged.deposit_recognitions,
+        &deferred_codes,
+        &skipped_duplicate_je_ids,
+    );
+
+    // Check re-import conflicts on open goods receipts and customer deposits.
+    if !staged.open_receipts.is_empty() {
+        let existing_grs: BTreeMap<String, (NaiveDate, Decimal)> = db
+            .query(&EventFilter {
+                company: Some(options.company.clone()),
+                aggregate_type: Some("po".to_string()),
+                event_type: Some("po.received".to_string()),
+                ..Default::default()
+            })?
+            .into_iter()
+            .filter_map(|ev| {
+                let rec = ev.payload.get("receipt")?;
+                let gr_id = rec.get("gr_id")?.as_str()?.to_string();
+                let dt = rec
+                    .get("receipt_date")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())?;
+                let clearing: Decimal = ev
+                    .payload
+                    .get("line_functional_amounts")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|pair| {
+                                pair.as_array()
+                                    .and_then(|a| a.get(1))
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| Decimal::from_str(s).ok())
+                            })
+                            .sum::<Decimal>()
+                    })
+                    .unwrap_or(Decimal::ZERO)
+                    .round_dp(2);
+                Some((gr_id, (dt, clearing)))
+            })
+            .collect();
+        for rec in &staged.open_receipts {
+            let incoming_clearing: Decimal = rec
+                .lines
+                .iter()
+                .map(|l| l.functional_amount)
+                .sum::<Decimal>()
+                .round_dp(2);
+            if let Some((prev_dt, prev_clr)) = existing_grs.get(&rec.gr_id)
+                && (*prev_dt != rec.receipt_date || *prev_clr != incoming_clearing)
+            {
+                tied_out_to_source = false;
+                staged.errors.push(format!(
+                    "Re-import conflict: goods receipt '{}' already exists in company '{}' with different date or GR/IR clearing amount; refusing silent skip",
+                    rec.gr_id, options.company
+                ));
+            }
+        }
+    }
+    if !staged.customer_deposits.is_empty() {
+        let existing_deps: BTreeMap<String, (String, Decimal)> = db
+            .query(&EventFilter {
+                company: Some(options.company.clone()),
+                aggregate_type: Some("books_customer_deposit".to_string()),
+                event_type: Some("books.customer_deposit_recorded".to_string()),
+                ..Default::default()
+            })?
+            .into_iter()
+            .filter_map(|ev| {
+                let dep_id = ev.payload.get("deposit_id")?.as_str()?.to_string();
+                let cust = ev
+                    .payload
+                    .get("customer_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let amt = ev
+                    .payload
+                    .get("original_amount")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Decimal::from_str(s).ok())?
+                    .round_dp(2);
+                Some((dep_id, (cust, amt)))
+            })
+            .collect();
+        for dep in &staged.customer_deposits {
+            if let Some((prev_cust, prev_amt)) = existing_deps.get(&dep.deposit_id)
+                && (prev_cust != dep.customer_name.trim()
+                    || *prev_amt != dep.original_amount.round_dp(2))
+            {
+                tied_out_to_source = false;
+                staged.errors.push(format!(
+                    "Re-import conflict: customer deposit '{}' already exists in company '{}' with different customer or amount; refusing silent skip",
+                    dep.deposit_id, options.company
+                ));
+            }
+        }
+    }
+
+    let staged_open_dep_total: Decimal = (staged
+        .customer_deposits
+        .iter()
+        .map(|d| d.original_amount)
+        .sum::<Decimal>()
+        - staged
+            .deposit_recognitions
+            .iter()
+            .map(|r| r.amount)
+            .sum::<Decimal>())
+    .round_dp(2);
+    if !gl_dep_net.is_zero() && (gl_dep_net - staged_open_dep_total).abs() > Decimal::new(1, 2) {
         staged.warnings.push(format!(
-            "Imported journals carry GL customer deposits / deferred revenue ({gl_dep_net}) without customer deposit subledger records; record opening customer deposits before period close or CPA export"
+            "Imported journals carry GL customer deposits / deferred revenue ({gl_dep_net}) without matching customer deposit subledger records ({staged_open_dep_total} hydrated); record opening customer deposits before period close or CPA export"
         ));
     }
 
@@ -7060,6 +7347,8 @@ fn finalize_and_maybe_commit(
         checks_hydrated: 0,
         vendor_tax_profiles_hydrated: 0,
         service_customers_hydrated: 0,
+        open_receipts_hydrated: 0,
+        customer_deposits_hydrated: 0,
         trial_balance_lines: tb_lines,
         warnings: std::mem::take(&mut staged.warnings),
         errors: std::mem::take(&mut staged.errors),
@@ -7456,6 +7745,8 @@ fn finalize_and_maybe_commit(
     report.checks_hydrated = sub_counts.checks;
     report.vendor_tax_profiles_hydrated = sub_counts.vendor_tax_profiles;
     report.service_customers_hydrated = sub_counts.service_customers;
+    report.open_receipts_hydrated = sub_counts.open_receipts;
+    report.customer_deposits_hydrated = sub_counts.customer_deposits;
     report.committed = true;
 
     Ok(report)
@@ -7468,6 +7759,8 @@ struct SubledgerHydrationCounts {
     checks: usize,
     vendor_tax_profiles: usize,
     service_customers: usize,
+    open_receipts: usize,
+    customer_deposits: usize,
 }
 
 fn infer_vendor_entity_type(legal_entity_type: Option<&str>, vendor_name: &str) -> VendorEntityType {
@@ -7575,6 +7868,41 @@ fn build_books_subledger_envelopes(
         query_existing_ids_and_jes("ap", Some("ap.invoice_posted"))?;
     let (existing_ar, existing_ar_inv_jes) =
         query_existing_ids_and_jes("ar", Some("ar.invoice_posted"))?;
+    let existing_po_gr_ids: BTreeSet<String> = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("po".to_string()),
+            event_type: Some("po.received".to_string()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .filter_map(|ev| {
+            ev.payload
+                .get("receipt")
+                .and_then(|r| r.get("gr_id"))
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+        })
+        .collect();
+    let (existing_dep_ev_ids, existing_dep_jes) = query_existing_ids_and_jes(
+        "books_customer_deposit",
+        Some("books.customer_deposit_recorded"),
+    )?;
+    let existing_dep_ids: BTreeSet<String> = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("books_customer_deposit".to_string()),
+            event_type: Some("books.customer_deposit_recorded".to_string()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .filter_map(|ev| {
+            ev.payload
+                .get("deposit_id")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+        })
+        .collect();
 
     let default_rev_code = ordered_accounts
         .iter()
@@ -7724,7 +8052,7 @@ fn build_books_subledger_envelopes(
                 "printed_reference": bill.printed_reference,
                 "date": bill.date,
                 "due_date": bill.due_date,
-                "receipt_id": null,
+                "receipt_id": bill.receipt_id,
                 "offset_account": bill.offset_account,
                 "description": bill.description,
                 "currency": bill.currency,
@@ -8089,6 +8417,163 @@ fn build_books_subledger_envelopes(
         ev.occurred_at = occurred;
         out.push(ev);
         counts.checks += 1;
+    }
+
+    // 9. Portable Open Goods Receipts -> `po` (`po.received`) without reposting GL 2110.
+    for rec in &staged.open_receipts {
+        if existing_po_gr_ids.contains(&rec.gr_id) {
+            continue;
+        }
+        let ev_id = deterministic_event_id("qb-po-received", company.as_str(), &rec.gr_id);
+        let occurred = Utc.from_utc_datetime(
+            &rec.receipt_date
+                .and_hms_opt(12, 0, 0)
+                .expect("noon is valid time"),
+        );
+        let lines_json: Vec<Value> = rec
+            .lines
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "po_line_no": l.po_line_no,
+                    "part_id": l.part_id,
+                    "quantity_received": l.quantity_received.normalize().to_string(),
+                    "unit": l.unit,
+                    "unit_price": l.unit_price.normalize().to_string(),
+                    "extended_value": {
+                        "amount": l.extended_value.round_dp(2).to_string(),
+                        "currency": rec.currency,
+                    },
+                    "lot_id": null,
+                    "wbs_id": null,
+                    "storage_location": l.storage_location,
+                })
+            })
+            .collect();
+        let line_fn_amounts: Vec<(u32, Decimal)> = rec
+            .lines
+            .iter()
+            .map(|l| (l.po_line_no, l.functional_amount.round_dp(2)))
+            .collect();
+        let payload = serde_json::json!({
+            "receipt": {
+                "gr_id": rec.gr_id,
+                "po_id": rec.po_id,
+                "company": company,
+                "plant": rec.plant,
+                "vendor_id": rec.vendor_id,
+                "receipt_date": rec.receipt_date,
+                "currency": rec.currency,
+                "delivery_note": rec.delivery_note,
+                "journal_entry_id": rec.journal_entry_id,
+                "received_by": options.actor_id,
+                "lines": lines_json,
+            },
+            "new_status": "received",
+            "fx_rate_to_functional": rec.fx_rate.normalize().to_string(),
+            "line_functional_amounts": line_fn_amounts,
+        });
+        let mut ev = EventEnvelope::new(
+            company.clone(),
+            None,
+            &options.actor_id,
+            MIGRATION_WRITER_ID,
+            "po",
+            &rec.po_id,
+            "po.received",
+            payload,
+        );
+        ev.id = ev_id;
+        ev.occurred_at = occurred;
+        out.push(ev);
+        counts.open_receipts += 1;
+    }
+
+    // 10. Opening Customer Deposits & Recognitions -> `books_customer_deposit` without reposting GL 2400.
+    for dep in &staged.customer_deposits {
+        if skipped_duplicate_je_ids.contains(&dep.journal_entry_id) {
+            continue;
+        }
+        let ev_id = deterministic_event_id("qb-customer-deposit", company.as_str(), &dep.deposit_id);
+        if existing_dep_ev_ids.contains(&ev_id)
+            || existing_dep_ids.contains(&dep.deposit_id)
+            || existing_dep_jes.contains(&dep.journal_entry_id)
+        {
+            continue;
+        }
+        let occurred = Utc.from_utc_datetime(
+            &dep.date
+                .and_hms_opt(12, 0, 0)
+                .expect("noon is valid time"),
+        );
+        let payload = serde_json::json!({
+            "deposit_id": dep.deposit_id,
+            "date": dep.date,
+            "customer_id": dep.customer_id,
+            "customer_name": dep.customer_name,
+            "original_amount": dep.original_amount.round_dp(2).to_string(),
+            "deposit_account": dep.deposit_account,
+            "deferred_revenue_account": dep.deferred_revenue_account,
+            "target_revenue_account": dep.target_revenue_account,
+            "reference_order_id": dep.reference_order_id,
+            "description": dep.description,
+            "journal_entry_id": dep.journal_entry_id,
+        });
+        let mut ev = EventEnvelope::new(
+            company.clone(),
+            None,
+            &options.actor_id,
+            MIGRATION_WRITER_ID,
+            "books_customer_deposit",
+            &dep.deposit_id,
+            "books.customer_deposit_recorded",
+            payload,
+        );
+        ev.id = ev_id;
+        ev.occurred_at = occurred;
+        out.push(ev);
+        counts.customer_deposits += 1;
+    }
+    for rec in &staged.deposit_recognitions {
+        if skipped_duplicate_je_ids.contains(&rec.journal_entry_id) {
+            continue;
+        }
+        let ev_id = deterministic_event_id(
+            "qb-customer-deposit-rec",
+            company.as_str(),
+            &format!("{}:{}", rec.deposit_id, rec.recognition_id),
+        );
+        if existing_dep_ev_ids.contains(&ev_id) {
+            continue;
+        }
+        let occurred = Utc.from_utc_datetime(
+            &rec.date
+                .and_hms_opt(12, 0, 0)
+                .expect("noon is valid time"),
+        );
+        let payload = serde_json::json!({
+            "recognition_id": rec.recognition_id,
+            "deposit_id": rec.deposit_id,
+            "date": rec.date,
+            "amount": rec.amount.round_dp(2).to_string(),
+            "offset_account": rec.offset_account,
+            "applied_invoice_id": rec.applied_invoice_id,
+            "memo": rec.memo,
+            "journal_entry_id": rec.journal_entry_id,
+        });
+        let mut ev = EventEnvelope::new(
+            company.clone(),
+            None,
+            &options.actor_id,
+            MIGRATION_WRITER_ID,
+            "books_customer_deposit",
+            &rec.deposit_id,
+            "books.customer_deposit_recognized",
+            payload,
+        );
+        ev.id = ev_id;
+        ev.occurred_at = occurred;
+        out.push(ev);
     }
 
     Ok((out, counts))
@@ -8677,6 +9162,452 @@ fn parse_decimal_opt(raw: &str) -> Option<Decimal> {
         return None;
     }
     parse_decimal_strict(raw).ok()
+}
+
+fn extract_bracket_tag(memo: &str, key: &str) -> Option<String> {
+    let prefix = format!("[{key}:");
+    let start = memo.find(&prefix)? + prefix.len();
+    let rest = &memo[start..];
+    let end = rest.find(']')?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+fn parse_open_receipts_csv(
+    file_name: &str,
+    headers: &[String],
+    rows: &[Vec<String>],
+    options: &QuickBooksImportOptions,
+    staged: &mut StagedMigration,
+) {
+    let col_idx = |names: &[&str]| -> Option<usize> {
+        headers
+            .iter()
+            .position(|h| names.iter().any(|n| *h == normalize_csv_col(n)))
+    };
+    fn get(row: &[String], idx: Option<usize>) -> &str {
+        idx.and_then(|i| row.get(i))
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim()
+    }
+
+    let idx_gr = col_idx(&["gr_id"]);
+    let idx_po = col_idx(&["po_id"]);
+    let idx_plant = col_idx(&["plant", "plant_id"]);
+    let idx_vend = col_idx(&["vendor_id"]);
+    let idx_date = col_idx(&["receipt_date", "date"]);
+    let idx_ccy = col_idx(&["currency"]);
+    let idx_fx = col_idx(&["fx_rate"]);
+    let idx_clearing = col_idx(&["clearing_amount"]);
+    let idx_je = col_idx(&["journal_entry_id"]);
+    let idx_note = col_idx(&["delivery_note"]);
+    let idx_line_no = col_idx(&["po_line_no"]);
+    let idx_part = col_idx(&["part_id"]);
+    let idx_unit = col_idx(&["unit"]);
+    let idx_qty = col_idx(&["quantity_received", "qty"]);
+    let idx_px = col_idx(&["unit_price"]);
+    let idx_ext = col_idx(&["extended_value"]);
+    let idx_sloc = col_idx(&["storage_location"]);
+
+    let mut grouped: BTreeMap<String, StagedOpenReceipt> = BTreeMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        let row_no = i + 2;
+        if row.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        let gr_id = get(row, idx_gr);
+        let po_id = get(row, idx_po);
+        if gr_id.is_empty() || po_id.is_empty() {
+            staged.errors.push(format!(
+                "Open receipts CSV '{file_name}' row {row_no}: gr_id and po_id are required"
+            ));
+            continue;
+        }
+        let receipt_date = parse_qb_date(get(row, idx_date)).unwrap_or(options.as_of_date);
+        let ccy = match Currency::new(get(row, idx_ccy)) {
+            Ok(c) => c,
+            Err(_) => options.currency,
+        };
+        let fx_rate = parse_decimal_opt(get(row, idx_fx))
+            .filter(|d| *d > Decimal::ZERO)
+            .unwrap_or(Decimal::ONE);
+        let clearing = match parse_decimal_strict(get(row, idx_clearing)) {
+            Ok(v) if v >= Decimal::ZERO => v.round_dp(2),
+            _ => {
+                staged.errors.push(format!(
+                    "Open receipts CSV '{file_name}' row {row_no} ({gr_id}): invalid clearing_amount"
+                ));
+                continue;
+            }
+        };
+        let qty = parse_decimal_opt(get(row, idx_qty))
+            .filter(|q| *q > Decimal::ZERO)
+            .unwrap_or(Decimal::ONE);
+        let ext = parse_decimal_opt(get(row, idx_ext))
+            .filter(|e| *e >= Decimal::ZERO)
+            .unwrap_or(clearing)
+            .round_dp(2);
+        let unit_price = parse_decimal_opt(get(row, idx_px))
+            .filter(|p| *p >= Decimal::ZERO)
+            .unwrap_or_else(|| if qty > Decimal::ZERO { (ext / qty).round_dp(6) } else { ext });
+        let po_line_no: u32 = get(row, idx_line_no).parse().unwrap_or(1);
+        let unit: Unit = serde_json::from_value(Value::String(
+            if get(row, idx_unit).is_empty() {
+                "ea".to_string()
+            } else {
+                get(row, idx_unit).to_ascii_lowercase()
+            },
+        ))
+        .unwrap_or(Unit::Ea);
+        let plant_raw = get(row, idx_plant);
+        let plant = PlantId::new(if plant_raw.is_empty() { "MAIN" } else { plant_raw });
+        let vend_raw = get(row, idx_vend);
+        let vendor_id = VendorId::new(if vend_raw.is_empty() { "VEND-MIGRATED" } else { vend_raw });
+        let je_raw = get(row, idx_je);
+        let journal_entry_id = if je_raw.is_empty() {
+            format!("GR-{gr_id}")
+        } else {
+            je_raw.to_string()
+        };
+        let note_raw = get(row, idx_note);
+        let sloc_raw = get(row, idx_sloc);
+        let entry = grouped
+            .entry(gr_id.to_string())
+            .or_insert_with(|| StagedOpenReceipt {
+                gr_id: gr_id.to_string(),
+                po_id: po_id.to_string(),
+                plant,
+                vendor_id,
+                receipt_date,
+                currency: ccy,
+                fx_rate,
+                journal_entry_id,
+                delivery_note: (!note_raw.is_empty()).then(|| note_raw.to_string()),
+                lines: Vec::new(),
+            });
+        entry.lines.push(StagedOpenReceiptLine {
+            po_line_no,
+            part_id: get(row, idx_part).to_string(),
+            unit,
+            quantity_received: qty,
+            unit_price,
+            extended_value: ext,
+            functional_amount: clearing,
+            storage_location: (!sloc_raw.is_empty()).then(|| sloc_raw.to_string()),
+        });
+    }
+    staged.open_receipts.extend(grouped.into_values());
+}
+
+fn parse_open_deposits_csv(
+    file_name: &str,
+    headers: &[String],
+    rows: &[Vec<String>],
+    staged: &mut StagedMigration,
+) {
+    let col_idx = |names: &[&str]| -> Option<usize> {
+        headers
+            .iter()
+            .position(|h| names.iter().any(|n| *h == normalize_csv_col(n)))
+    };
+    fn get(row: &[String], idx: Option<usize>) -> &str {
+        idx.and_then(|i| row.get(i))
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim()
+    }
+
+    let idx_id = col_idx(&["deposit_id"]);
+    let idx_date = col_idx(&["date"]);
+    let idx_cid = col_idx(&["customer_id"]);
+    let idx_cname = col_idx(&["customer_name"]);
+    let idx_rem = col_idx(&["remaining_amount"]);
+    let idx_orig = col_idx(&["original_amount", "amount"]);
+    let idx_cash = col_idx(&["deposit_account"]);
+    let idx_def = col_idx(&["deferred_revenue_account"]);
+    let idx_rev = col_idx(&["target_revenue_account"]);
+    let idx_order = col_idx(&["reference_order_id", "order_ref"]);
+    let idx_desc = col_idx(&["description", "memo"]);
+    let idx_je = col_idx(&["journal_entry_id"]);
+
+    for (i, row) in rows.iter().enumerate() {
+        let row_no = i + 2;
+        if row.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        let dep_id = get(row, idx_id);
+        let cname = get(row, idx_cname);
+        if dep_id.is_empty() || cname.is_empty() {
+            staged.errors.push(format!(
+                "Open deposits CSV '{file_name}' row {row_no}: deposit_id and customer_name are required"
+            ));
+            continue;
+        }
+        let Ok(date) = parse_qb_date(get(row, idx_date)) else {
+            staged.errors.push(format!(
+                "Open deposits CSV '{file_name}' row {row_no} ({dep_id}): invalid date '{}'",
+                get(row, idx_date)
+            ));
+            continue;
+        };
+        let amt = parse_decimal_opt(get(row, idx_rem))
+            .or_else(|| parse_decimal_opt(get(row, idx_orig)))
+            .map(|d| d.round_dp(2));
+        let Some(amount) = amt.filter(|a| *a > Decimal::ZERO) else {
+            continue;
+        };
+        let cid_raw = get(row, idx_cid);
+        let customer_id = if !cid_raw.is_empty() {
+            cid_raw.to_string()
+        } else {
+            staged
+                .find_customer_by_name(cname)
+                .map(|c| c.code.clone())
+                .unwrap_or_else(|| slug_id("CUST", cname))
+        };
+        let cash_raw = get(row, idx_cash);
+        let def_raw = get(row, idx_def);
+        let rev_raw = get(row, idx_rev);
+        let ord_raw = get(row, idx_order);
+        let desc_raw = get(row, idx_desc);
+        let je_raw = get(row, idx_je);
+        staged.customer_deposits.push(StagedCustomerDeposit {
+            deposit_id: dep_id.to_string(),
+            date,
+            customer_id,
+            customer_name: cname.to_string(),
+            original_amount: amount,
+            deposit_account: AccountCode::new(if cash_raw.is_empty() {
+                accounts::CASH
+            } else {
+                cash_raw
+            }),
+            deferred_revenue_account: AccountCode::new(if def_raw.is_empty() {
+                accounts::DEFERRED_REVENUE
+            } else {
+                def_raw
+            }),
+            target_revenue_account: (!rev_raw.is_empty()).then(|| AccountCode::new(rev_raw)),
+            reference_order_id: (!ord_raw.is_empty()).then(|| ord_raw.to_string()),
+            description: if desc_raw.is_empty() {
+                format!("Opening customer deposit {dep_id} — {cname}")
+            } else {
+                desc_raw.to_string()
+            },
+            journal_entry_id: if je_raw.is_empty() {
+                format!("DEP-{dep_id}")
+            } else {
+                je_raw.to_string()
+            },
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hydrate_iif_customer_deposits(
+    journals: &[JournalEntry],
+    invoices: &[StagedInvoice],
+    customers: &BTreeMap<String, CustomerRecord>,
+    customer_deposits: &mut Vec<StagedCustomerDeposit>,
+    deposit_recognitions: &mut Vec<StagedDepositRecognition>,
+    deferred_codes: &BTreeSet<String>,
+    skipped_duplicate_je_ids: &BTreeSet<String>,
+) {
+    if deferred_codes.is_empty() {
+        return;
+    }
+
+    // Reconcile journal_entry_ids for deposits loaded from `.open-deposits.csv` against imported IIF journals.
+    let staged_je_ids: BTreeSet<String> = journals.iter().map(|j| j.id.clone()).collect();
+    let mut covered_je_ids: BTreeSet<String> = BTreeSet::new();
+    for dep in customer_deposits.iter_mut() {
+        if staged_je_ids.contains(&dep.journal_entry_id) {
+            covered_je_ids.insert(dep.journal_entry_id.clone());
+            continue;
+        }
+        let target_acct = dep.deferred_revenue_account.as_str();
+        let target_amt = dep.original_amount.round_dp(2);
+        let target_cust = dep.customer_name.trim().to_ascii_lowercase();
+        if let Some(matched) = journals.iter().find(|je| {
+            !covered_je_ids.contains(&je.id)
+                && je.posting_date == dep.date
+                && je.lines.iter().any(|l| {
+                    l.account.as_str() == target_acct
+                        && (l.functional_credit - l.functional_debit).round_dp(2) >= target_amt
+                })
+                && (je.reference.to_ascii_lowercase().contains(&dep.deposit_id.to_ascii_lowercase())
+                    || je.lines.iter().any(|l| {
+                        l.dimensions
+                            .as_ref()
+                            .and_then(|d| d.custom.get("payee"))
+                            .is_some_and(|p| p.trim().to_ascii_lowercase() == target_cust)
+                            || l.memo.to_ascii_lowercase().contains(&target_cust)
+                    }))
+        }) {
+            dep.journal_entry_id = matched.id.clone();
+            covered_je_ids.insert(matched.id.clone());
+        }
+    }
+
+    // If companion `.open-deposits.csv` already provided explicit opening deposits, skip raw GL heuristics.
+    if !customer_deposits.is_empty() {
+        return;
+    }
+
+    // Hydrate named customer deposits (and any same-batch recognitions) directly from raw IIF/GL journals.
+    let mut ordered_indices: Vec<usize> = (0..journals.len()).collect();
+    ordered_indices.sort_by(|&a, &b| {
+        journals[a]
+            .posting_date
+            .cmp(&journals[b].posting_date)
+            .then_with(|| journals[a].id.cmp(&journals[b].id))
+    });
+
+    let find_cust = |name: &str| -> Option<&CustomerRecord> {
+        let norm = normalize_key(name);
+        if norm.is_empty() {
+            return None;
+        }
+        customers.values().find(|c| normalize_key(&c.name) == norm)
+    };
+
+    let mut open_remaining: Vec<Decimal> = Vec::new();
+    let mut used_dep_ids: BTreeSet<String> = BTreeSet::new();
+    for idx in ordered_indices {
+        let je = &journals[idx];
+        if skipped_duplicate_je_ids.contains(&je.id) || covered_je_ids.contains(&je.id) {
+            continue;
+        }
+        let mut cr_lines: Vec<(AccountCode, Decimal, String)> = Vec::new();
+        let mut dr_lines: Vec<(AccountCode, Decimal, String)> = Vec::new();
+        for l in &je.lines {
+            if !deferred_codes.contains(l.account.as_str()) {
+                continue;
+            }
+            let net_cr = (l.functional_credit - l.functional_debit).round_dp(2);
+            let payee = l
+                .dimensions
+                .as_ref()
+                .and_then(|d| d.custom.get("payee"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    je.lines.iter().find_map(|other| {
+                        other
+                            .dimensions
+                            .as_ref()
+                            .and_then(|d| d.custom.get("payee"))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                })
+                .unwrap_or_default();
+            if net_cr > Decimal::ZERO {
+                cr_lines.push((l.account.clone(), net_cr, payee));
+            } else if net_cr < Decimal::ZERO {
+                dr_lines.push((l.account.clone(), -net_cr, payee));
+            }
+        }
+        if cr_lines.is_empty() && dr_lines.is_empty() {
+            continue;
+        }
+
+        let cash_acct = je
+            .lines
+            .iter()
+            .find(|l| l.functional_debit > Decimal::ZERO && !deferred_codes.contains(l.account.as_str()))
+            .map(|l| l.account.clone())
+            .unwrap_or_else(|| AccountCode::new(accounts::CASH));
+        let offset_credit_acct = je
+            .lines
+            .iter()
+            .find(|l| l.functional_credit > Decimal::ZERO && !deferred_codes.contains(l.account.as_str()))
+            .map(|l| l.account.clone())
+            .unwrap_or_else(|| AccountCode::new(accounts::PRODUCT_REVENUE));
+
+        for (line_idx, (def_acct, amt, payee)) in cr_lines.into_iter().enumerate() {
+            if payee.is_empty() {
+                continue;
+            }
+            let customer = find_cust(&payee);
+            let customer_id = customer
+                .map(|c| c.code.clone())
+                .unwrap_or_else(|| slug_id("CUST", &payee));
+            let customer_name = customer
+                .map(|c| c.name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| payee.clone());
+            let base_id = if line_idx == 0 {
+                format!("DEP-{}", je.id)
+            } else {
+                format!("DEP-{}-{}", je.id, line_idx + 1)
+            };
+            let mut dep_id = base_id.clone();
+            let mut suffix = 2usize;
+            while !used_dep_ids.insert(dep_id.clone()) {
+                dep_id = format!("{base_id}-{suffix}");
+                suffix += 1;
+            }
+            let memo = je
+                .lines
+                .iter()
+                .find_map(|l| (!l.memo.trim().is_empty()).then(|| l.memo.trim().to_string()))
+                .unwrap_or_else(|| format!("Customer deposit {dep_id} — {customer_name}"));
+            customer_deposits.push(StagedCustomerDeposit {
+                deposit_id: dep_id,
+                date: je.posting_date,
+                customer_id,
+                customer_name,
+                original_amount: amt,
+                deposit_account: cash_acct.clone(),
+                deferred_revenue_account: def_acct,
+                target_revenue_account: None,
+                reference_order_id: None,
+                description: memo,
+                journal_entry_id: je.id.clone(),
+            });
+            open_remaining.push(amt);
+        }
+
+        for (line_idx, (def_acct, mut dr_amt, payee)) in dr_lines.into_iter().enumerate() {
+            let payee_lc = payee.to_ascii_lowercase();
+            let matched_inv = invoices
+                .iter()
+                .find(|inv| inv.journal_entry_id == je.id)
+                .map(|inv| inv.invoice_id.clone());
+            for (dep_idx, dep) in customer_deposits.iter().enumerate() {
+                if dr_amt <= Decimal::ZERO {
+                    break;
+                }
+                if dep.date > je.posting_date || dep.deferred_revenue_account != def_acct {
+                    continue;
+                }
+                if !payee_lc.is_empty()
+                    && dep.customer_name.trim().to_ascii_lowercase() != payee_lc
+                {
+                    continue;
+                }
+                let avail = open_remaining[dep_idx];
+                if avail <= Decimal::ZERO {
+                    continue;
+                }
+                let take = dr_amt.min(avail).round_dp(2);
+                open_remaining[dep_idx] = (avail - take).round_dp(2);
+                dr_amt = (dr_amt - take).round_dp(2);
+                deposit_recognitions.push(StagedDepositRecognition {
+                    recognition_id: format!("REC-{}-{}-{}", je.id, line_idx + 1, dep_idx + 1),
+                    deposit_id: dep.deposit_id.clone(),
+                    date: je.posting_date,
+                    amount: take,
+                    offset_account: offset_credit_acct.clone(),
+                    applied_invoice_id: matched_inv.clone(),
+                    memo: je.reference.clone(),
+                    journal_entry_id: je.id.clone(),
+                });
+            }
+        }
+    }
 }
 
 fn parse_stock_layers_csv(

@@ -90,6 +90,8 @@ function sameSale(previous: ShopReceipt, sale: BasketRequest, pickup?: Pickup) {
     previous.date === sale.date && saved.payment === sale.payment && saved.plant === sale.plant &&
     decimal(saved.tax_rate, 4) === decimal(sale.tax_rate, 4) && Number(previous.grand_total) === Number(sale.amount_paid) &&
     Number(saved.cash_tendered ?? -1) === Number(sale.cash_tendered ?? -1) &&
+    Number(saved.cash_amount ?? -1) === Number(sale.cash_amount ?? -1) &&
+    Number(saved.card_amount ?? -1) === Number(sale.card_amount ?? -1) &&
     credit?.credit_id === sale.credit?.credit_id && credit?.customer_id === sale.credit?.customer_id &&
     credit?.customer_name === sale.credit?.customer_name && credit?.amount === sale.credit?.amount &&
     credit?.available === sale.credit?.available && sale.lines.length === previous.lines.length &&
@@ -127,14 +129,27 @@ function payment(invoices: Invoice[], sale: BasketRequest, pickup?: Pickup) {
     updated = invoices.map(row => row === memo ? applied : row);
     activity.push({ kind: "credit", reference: memo.invoice_id, amount: credit.amount, date });
   }
-  if (due === 0n ? sale.payment !== "credit" : !["cash", "card"].includes(sale.payment)) {
+  if (due === 0n ? sale.payment !== "credit" : !["cash", "card", "split"].includes(sale.payment)) {
     throw new Error("Check how the balance will be paid.");
   }
   const paid = moneyString(due, 2);
-  if (cash !== undefined && (sale.payment !== "cash" || !cashChange(paid, cash, sale.currency))) {
-    throw new Error("Check the cash received.");
+  if (sale.payment === "split") {
+    const cashAmt = sale.cash_amount ? decimal(sale.cash_amount, 2) : null;
+    const cardAmt = sale.card_amount ? decimal(sale.card_amount, 2) : null;
+    if (!cashAmt || !cardAmt || cashAmt <= 0n || cardAmt <= 0n || cashAmt + cardAmt !== due) {
+      throw new Error("Check the cash and card split amounts.");
+    }
+    if (cash !== undefined && !cashChange(sale.cash_amount!, cash, sale.currency)) {
+      throw new Error("Check the cash received.");
+    }
+    activity.push({ kind: "payment", reference: "Cash", amount: sale.cash_amount!, date });
+    activity.push({ kind: "payment", reference: "Card", amount: sale.card_amount!, date });
+  } else {
+    if (cash !== undefined && (sale.payment !== "cash" || !cashChange(paid, cash, sale.currency))) {
+      throw new Error("Check the cash received.");
+    }
+    if (due) activity.push({ kind: "payment", reference: sale.payment === "cash" ? "Cash" : "Card", amount: paid, date });
   }
-  if (due) activity.push({ kind: "payment", reference: sale.payment === "cash" ? "Cash" : "Card", amount: paid, date });
   return { paid, updated, activity };
 }
 
@@ -196,6 +211,7 @@ function completeSale(
     lines: lines.map(({ part_id, quantity, unit_price }, i) => ({ part_id, quantity, unit_price, description: items[i].name })),
     counter_sale: {
       company, plant, currency, payment: sale.payment, tax_rate: sale.tax_rate, cash_tendered: sale.cash_tendered,
+      cash_amount: sale.cash_amount, card_amount: sale.card_amount,
       credit: credit && { ...credit },
       pickup: pickup && delivery ? {
         order_id: pickup.orderId, shipment_id: delivery.id, line_no: pickup.request.line_no,
@@ -290,7 +306,11 @@ export function returnToShop(client: QueryClient, tenant: string, request: ShopR
 export function printShopReceipt(receipt: Receipt, gift: boolean) {
   const sale = receipt.counter_sale;
   const money = (value: string) => formatMoney(value, sale.currency);
-  const cash = sale.cash_tendered && cashChange(receipt.amount_paid, sale.cash_tendered, sale.currency);
+  const cash = sale.cash_tendered && cashChange(
+    sale.payment === "split" ? (sale.cash_amount ?? receipt.amount_paid) : receipt.amount_paid,
+    sale.cash_tendered,
+    sale.currency,
+  );
   const credit = sale.credit;
   const rows = receiptItems(sale, receipt.lines).map((item, index) => gift ? [item.label, item.quantityLabel] :
     [item.label, item.quantityLabel, money(item.unit_price), money(stockLine(receipt, index).subtotal)]);

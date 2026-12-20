@@ -817,7 +817,10 @@ pub fn record_loan_payment(
                 round_ccy(loan.accrued_unpaid_interest + period_accrual, ccy)
             } else {
                 let ppy = Decimal::from(loan.payment_frequency.periods_per_year());
-                round_ccy(loan.current_principal_balance * rate / ppy, ccy)
+                round_ccy(
+                    loan.accrued_unpaid_interest + loan.current_principal_balance * rate / ppy,
+                    ccy,
+                )
             };
             let interest = computed_interest.min(tot);
             let principal = round_ccy(tot - interest, ccy);

@@ -85,11 +85,22 @@ pub fn register_fixed_asset(
     if is_bearing_tree_or_vine
         && matches!(
             resolved_method,
-            DepreciationMethod::Macrs10 | DepreciationMethod::Macrs10_150Db
+            DepreciationMethod::Macrs3
+                | DepreciationMethod::Macrs3_150Db
+                | DepreciationMethod::Macrs5
+                | DepreciationMethod::Macrs5_150Db
+                | DepreciationMethod::Macrs7
+                | DepreciationMethod::Macrs7_150Db
+                | DepreciationMethod::Macrs10
+                | DepreciationMethod::Macrs10_150Db
+                | DepreciationMethod::Macrs15
+                | DepreciationMethod::Macrs15_150Db
+                | DepreciationMethod::Macrs20
+                | DepreciationMethod::Macrs20_150Db
         )
     {
         return Err(ErpError::Validation(
-            "Fruit- and nut-bearing trees and vines must use 10-year MACRS Straight-Line (macrs10_sl) under 26 U.S.C. § 168(b)(3)(E), not declining balance".into(),
+            "Fruit- and nut-bearing trees and vines must use 10-year MACRS Straight-Line (macrs10_sl) under 26 U.S.C. § 168(b)(3)(E), not declining-balance MACRS".into(),
         ));
     }
 

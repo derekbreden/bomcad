@@ -570,7 +570,11 @@ function CompanyMoneyIn({ offlineSync }: MoneyInViewProps) {
     const amount = (value: string) => formatMoney(Math.abs(parseDecimal(value)), currency);
     const credit = inv.counterSale?.credit;
     const issued = credit && invoices.find(row => row.id === credit.credit_id)?.issueDate;
-    const cash = inv.counterSale?.cash_tendered && cashChange(inv.paid ?? "", inv.counterSale.cash_tendered, inv.counterSale.currency);
+    const cash = inv.counterSale?.cash_tendered && cashChange(
+      inv.counterSale.payment === "split" ? (inv.counterSale.cash_amount ?? inv.paid ?? "") : (inv.paid ?? ""),
+      inv.counterSale.cash_tendered,
+      inv.counterSale.currency,
+    );
     const takeReturn = returnAction(inv);
     const sold = receiptItems(inv.counterSale, inv.lines);
     const document = inv.customerDocument;

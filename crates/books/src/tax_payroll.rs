@@ -2610,8 +2610,10 @@ mod tests {
             sign_off: owner(),
         }).unwrap();
 
-        let first = import_payroll_register(&ws, harvest_payroll()).unwrap();
-        let replay = import_payroll_register(&ws, harvest_payroll()).unwrap();
+        let mut paid_payroll = harvest_payroll();
+        paid_payroll.tax_remittance_date = Some(d(2026, 10, 20));
+        let first = import_payroll_register(&ws, paid_payroll.clone()).unwrap();
+        let replay = import_payroll_register(&ws, paid_payroll).unwrap();
         assert!(replay.idempotent_replay);
         assert_eq!(replay.payroll_journal_id, first.payroll_journal_id);
         let catalog = load_accounts_catalog(&ws).unwrap();
@@ -2696,21 +2698,32 @@ mod tests {
         );
         assert_eq!(-tb.account_debit_minus_credit(accounts::TAX_PAYABLE), Decimal::ZERO);
 
-        let sf = build_schedule_f_report(
+        let sf_accrual = build_schedule_f_report(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            AccountingBasis::Accrual,
+        )
+        .unwrap();
+        let sf_cash = build_schedule_f_report(
             &ws,
             d(2026, 1, 1),
             d(2026, 12, 31),
             AccountingBasis::Cash,
         )
         .unwrap();
-        let line_amt = |code: &str| {
+        let line_amt = |sf: &crate::reports::ScheduleFReport, code: &str| {
             sf.part_ii_expenses
                 .iter()
                 .find(|l| l.line == code)
                 .map(|l| l.amount)
                 .unwrap_or(Decimal::ZERO)
         };
-        assert_eq!(line_amt("22"), dec("6500.00"));
-        assert_eq!(line_amt("29"), dec("306.00"));
+        // Accrual recognizes both wages and unpaid employer payroll taxes; Cash defers
+        // unpaid employer payroll tax (2230) until remitted in cash.
+        assert_eq!(line_amt(&sf_accrual, "22"), dec("6500.00"));
+        assert_eq!(line_amt(&sf_accrual, "29"), dec("306.00"));
+        assert_eq!(line_amt(&sf_cash, "22"), dec("6500.00"));
+        assert_eq!(line_amt(&sf_cash, "29"), Decimal::ZERO);
     }
 }

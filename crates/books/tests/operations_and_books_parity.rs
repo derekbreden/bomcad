@@ -586,6 +586,7 @@ fn work_order_variance_and_open_conversion_costs_reconcile_close_and_bridge_cpa_
             year: 2026,
             month: 12,
             require_bank_reconciliation: false,
+            bank_reconciliation_waiver_reason: None,
             sign_off: owner_sign_off(),
         },
     )
@@ -703,6 +704,7 @@ fn work_order_variance_and_open_conversion_costs_reconcile_close_and_bridge_cpa_
             year: 2026,
             month: 12,
             require_bank_reconciliation: false,
+            bank_reconciliation_waiver_reason: None,
             sign_off: owner_sign_off(),
         },
     )
@@ -1097,6 +1099,7 @@ fn concurrent_work_order_confirmations_never_double_yield_labor_or_journals_and_
             year: 2026,
             month: 12,
             require_bank_reconciliation: false,
+            bank_reconciliation_waiver_reason: None,
             sign_off: owner_sign_off(),
         },
     )

@@ -2590,7 +2590,7 @@ fn available_deposit(ws: &BooksWorkspace, dep: &CustomerDepositRecord, day: Naiv
 }
 
 pub(crate) fn require_deposit_reversible(ws: &BooksWorkspace, id: &str, day: NaiveDate) -> ErpResult<()> {
-    if id.starts_with("DEP-") && deposits_after_reversals(ws, day)?.iter()
+    if deposits_after_reversals(ws, day)?.iter()
         .any(|d| d.journal_entry_id == id && !d.recognitions.is_empty())
     {
         return Err(ErpError::Validation(

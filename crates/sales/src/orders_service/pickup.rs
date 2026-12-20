@@ -302,6 +302,9 @@ fn pickup_stock_all(
         let plant = so_line_fulfillment_plant(line, &order.plant_id);
         let part = line.item_id.as_str();
         let item = counter_stock_item(db, &order.company, &plant, part, date)?;
+        if matches!(item.kind, bomcad_master::ItemKind::Service) {
+            return Err(changed());
+        }
         if line.unit != item.base_unit {
             return Err(changed());
         }

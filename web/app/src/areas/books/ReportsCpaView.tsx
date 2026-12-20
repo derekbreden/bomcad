@@ -15,6 +15,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  ArrowRightLeft,
   Building2,
   Download,
   FileBarChart2,
@@ -43,6 +44,7 @@ import { DrawerModal } from "../../components/DrawerModal";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { exportRowsToCsv, printLedgerTable } from "./components/booksExportUtils";
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
+import { FxRevaluationModal } from "./components/FxRevaluationModal";
 import { LoadErrorBanner } from "./components/LoadErrorBanner";
 import { CompanyTaxInfoModal, TaxYearSelect } from "./components/CompanyTaxInfoModal";
 import { VerifyBooksDrawer } from "./components/VerifyBooksDrawer";
@@ -1143,9 +1145,11 @@ function CompanyReports() {
   const [periodAction, setPeriodAction] = useState<"close" | "reopen">("close");
   const [periodYm, setPeriodYm] = useState(defaultPeriodYm);
   const [requireBankRecon, setRequireBankRecon] = useState(true);
+  const [bankReconWaiverReason, setBankReconWaiverReason] = useState("");
   const [reopenReason, setReopenReason] = useState("");
   const [submittingPeriod, setSubmittingPeriod] = useState(false);
   const [periodResult, setPeriodResult] = useState<Record<string, unknown> | null>(null);
+  const [fxRevalOpen, setFxRevalOpen] = useState(false);
 
   const [consolidationOpen, setConsolidationOpen] = useState(false);
   const [consolSlugs, setConsolSlugs] = useState<string[]>([activeTenant]);
@@ -2553,6 +2557,9 @@ function CompanyReports() {
           ? await bomcadApi.closePeriod(activeTenant, periodYm.trim(), {
               ...(activeCompany ? { company: activeCompany } : {}),
               require_bank_reconciliation: requireBankRecon,
+              ...(!requireBankRecon && bankReconWaiverReason.trim()
+                ? { bank_reconciliation_waiver_reason: bankReconWaiverReason.trim() }
+                : {}),
             })
           : await bomcadApi.reopenPeriod(activeTenant, periodYm.trim(), {
               ...(activeCompany ? { company: activeCompany } : {}),
@@ -2871,6 +2878,15 @@ function CompanyReports() {
                     >
                       <RotateCcw size={13} />
                       <span>Reverse an entry</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setFxRevalOpen(true)}
+                      data-testid="open-fx-reval-btn"
+                    >
+                      <ArrowRightLeft size={13} />
+                      <span>Revalue foreign balances</span>
                     </button>
                   </>
                 )}
@@ -5827,14 +5843,31 @@ function CompanyReports() {
           </div>
 
           {periodAction === "close" ? (
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
-              <input
-                type="checkbox"
-                checked={requireBankRecon}
-                onChange={(e) => setRequireBankRecon(e.target.checked)}
-              />
-              <span>Require all imported bank & credit-card statements reconciled to $0.00 before closing</span>
-            </label>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
+                <input
+                  type="checkbox"
+                  checked={requireBankRecon}
+                  onChange={(e) => setRequireBankRecon(e.target.checked)}
+                />
+                <span>Require all imported bank & credit-card statements reconciled to $0.00 before closing</span>
+              </label>
+              {!requireBankRecon && (
+                <div className="field">
+                  <label htmlFor="bank-recon-waiver-reason">
+                    Bank reconciliation waiver note (recorded on close audit trail &amp; CPA manifest)
+                  </label>
+                  <textarea
+                    id="bank-recon-waiver-reason"
+                    className="textarea"
+                    rows={2}
+                    placeholder="e.g. Paper statement delayed; controller approved provisional close"
+                    value={bankReconWaiverReason}
+                    onChange={(e) => setBankReconWaiverReason(e.target.value)}
+                  />
+                </div>
+              )}
+            </div>
           ) : (
             <div className="field">
               <label htmlFor="reopen-reason">Audit Reopen Justification (required)</label>
@@ -5859,6 +5892,12 @@ function CompanyReports() {
           )}
         </div>
       </DrawerModal>
+
+      <FxRevaluationModal
+        open={fxRevalOpen}
+        onClose={() => setFxRevalOpen(false)}
+        onCompleted={() => void invalidateFinanceQueries()}
+      />
 
       {/* Drawer 4: Multi-Entity Group Consolidation */}
       <DrawerModal

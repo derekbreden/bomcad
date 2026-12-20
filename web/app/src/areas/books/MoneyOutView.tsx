@@ -5,6 +5,7 @@ import { useRegisterAccounts } from "./components/useRegisterAccounts";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
   AlertTriangle,
+  ArrowRightLeft,
   Building2,
   Download,
   Landmark,
@@ -74,6 +75,7 @@ import {
   VendorTaxProfileModal,
 } from "./components/VendorBillCheckModals";
 import { VendorInvoiceOriginal } from "./components/VendorInvoiceSource";
+import { FxRevaluationModal } from "./components/FxRevaluationModal";
 
 interface Vendor1099Row {
   id: string;
@@ -225,6 +227,7 @@ export function MoneyOutView() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [requestedBill, setRequestedBill] = useState("");
   const [newBillOpen, setNewBillOpen] = useState(false);
+  const [fxRevalOpen, setFxRevalOpen] = useState(false);
   const [taxYear1099, setTaxYear1099] = useState<number>(() => defaultTaxYear());
   const [companyTaxModalOpen, setCompanyTaxModalOpen] = useState(false);
 
@@ -980,6 +983,15 @@ export function MoneyOutView() {
           <div className="page-actions">
             <button
               type="button"
+              className="btn"
+              onClick={() => setFxRevalOpen(true)}
+              data-testid="open-fx-reval-money-out-btn"
+            >
+              <ArrowRightLeft size={13} />
+              <span>Revalue FX</span>
+            </button>
+            <button
+              type="button"
               className="btn btn-primary"
               onClick={() => setNewBillOpen(true)}
               data-testid="new-vendor-bill-btn"
@@ -1642,6 +1654,13 @@ export function MoneyOutView() {
 
       {/* Transactional Drawers */}
       <NewVendorBillModal key={activeTenant} open={newBillOpen} onClose={() => setNewBillOpen(false)} coaAccounts={checkbookCoaOptions} defaultPayeePlaceholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder} />
+      <FxRevaluationModal
+        open={fxRevalOpen}
+        onClose={() => setFxRevalOpen(false)}
+        suggestedCurrencies={bills
+          .filter((b) => b.currency && b.currency !== "USD" && b.status !== "Paid")
+          .map((b) => b.currency!)}
+      />
       {originalBill?.tenant === activeTenant && originalBill.bill.attachmentId && (
         <VendorInvoiceOriginal
           tenant={activeTenant}

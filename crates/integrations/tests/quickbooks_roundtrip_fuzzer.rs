@@ -490,6 +490,7 @@ fn payroll_closed_remittance_is_atomic_loan_month_end_keeps_5_payments_and_resto
             year: 2026,
             month: 2,
             require_bank_reconciliation: false,
+            bank_reconciliation_waiver_reason: None,
             sign_off: owner(),
         },
     )

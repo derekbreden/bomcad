@@ -12,6 +12,7 @@ pub enum CounterPayment {
     Cash,
     Card,
     Credit,
+    Split,
 }
 
 impl CounterPayment {
@@ -20,6 +21,7 @@ impl CounterPayment {
             Self::Cash => "Cash",
             Self::Card => "Card",
             Self::Credit => "Store credit",
+            Self::Split => "Split (cash & card)",
         }
     }
 
@@ -27,7 +29,7 @@ impl CounterPayment {
         match self {
             Self::Cash => Some(small_biz_accounts::UNDEPOSITED_FUNDS),
             Self::Card => Some(small_biz_accounts::PROCESSOR_CLEARING),
-            Self::Credit => None,
+            Self::Credit | Self::Split => None,
         }
     }
 }
@@ -92,6 +94,14 @@ pub struct CounterItem {
     pub subtotal: Decimal,
     #[serde(default, with = "rust_decimal::serde::str")]
     pub tax_amount: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taxable: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub line_tax_rate: Option<Decimal>,
 }
 
 impl CounterItem {
@@ -134,6 +144,18 @@ pub struct CounterSale {
         with = "rust_decimal::serde::str_option"
     )]
     pub cash_tendered: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub cash_amount: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub card_amount: Option<Decimal>,
     #[serde(with = "rust_decimal::serde::str")]
     pub tax_rate: Decimal,
 }
@@ -195,6 +217,10 @@ pub struct CounterLine {
     pub quantity: Decimal,
     #[serde(deserialize_with = "de_decimal_flex")]
     pub unit_price: Decimal,
+    #[serde(default)]
+    pub taxable: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub line_tax_rate: Option<Decimal>,
 }
 
 fn counter_lines<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Vec<CounterLine>, D::Error> {
@@ -206,7 +232,14 @@ fn counter_lines<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Vec<Counte
     fields.retain(|k, _| {
         matches!(
             k.as_str(),
-            "part_id" | "storage_location" | "lot_id" | "serial_no" | "quantity" | "unit_price"
+            "part_id"
+                | "storage_location"
+                | "lot_id"
+                | "serial_no"
+                | "quantity"
+                | "unit_price"
+                | "taxable"
+                | "line_tax_rate"
         )
     });
     match lines {
@@ -234,6 +267,10 @@ pub struct CounterSaleRequest {
     pub credit: Option<CounterCredit>,
     #[serde(default, deserialize_with = "de_opt_decimal_flex")]
     pub cash_tendered: Option<Decimal>,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub cash_amount: Option<Decimal>,
+    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
+    pub card_amount: Option<Decimal>,
     #[serde(default)]
     pub confirmed: bool,
 }
@@ -241,6 +278,18 @@ pub struct CounterSaleRequest {
 impl CounterSaleRequest {
     fn credit_amount(&self) -> Decimal {
         self.credit.as_ref().map_or(Decimal::ZERO, |c| c.amount)
+    }
+
+    fn effective_line_tax_rate(&self, line: &CounterLine) -> ErpResult<Decimal> {
+        if line.taxable == Some(false) {
+            if line.line_tax_rate.is_some_and(|r| !r.is_zero()) {
+                return Err(ErpError::Validation(
+                    "Choose either tax-exempt or a positive line tax rate.".into(),
+                ));
+            }
+            return Ok(Decimal::ZERO);
+        }
+        Ok(line.line_tax_rate.unwrap_or(self.tax_rate))
     }
 
     /// The tax and total for the same item, whether collected now or held for pickup.
@@ -325,7 +374,8 @@ impl CounterSaleRequest {
                     "Sell one at a time for a serial number.".into(),
                 ));
             }
-            let (tax, paid) = Self::amounts(line.quantity, line.unit_price, self.tax_rate, ccy)?;
+            let line_rate = self.effective_line_tax_rate(line)?;
+            let (tax, paid) = Self::amounts(line.quantity, line.unit_price, line_rate, ccy)?;
             total = total.checked_add(paid).ok_or_else(|| {
                 ErpError::Validation(
                     "Check the quantities and prices. The sale total is too large.".into(),
@@ -352,19 +402,53 @@ impl CounterSaleRequest {
             return Err(ErpError::Validation(if remaining.is_zero() {
                 "Store credit covers this sale. Remove the other payment.".into()
             } else {
-                "Choose cash or card for the balance after store credit.".into()
+                "Choose cash, card, or split payment for the balance after store credit.".into()
             }));
         }
-        if let Some(cash) = self.cash_tendered {
-            if self.payment != CounterPayment::Cash {
+        if self.payment == CounterPayment::Split {
+            let (Some(cash_amt), Some(card_amt)) = (self.cash_amount, self.card_amount) else {
                 return Err(ErpError::Validation(
-                    "Remove the cash amount or choose cash as the payment.".into(),
+                    "Enter both cash_amount and card_amount for a split payment.".into(),
+                ));
+            };
+            if cash_amt <= Decimal::ZERO
+                || card_amt <= Decimal::ZERO
+                || cash_amt != round_ccy(cash_amt, ccy)
+                || card_amt != round_ccy(card_amt, ccy)
+            {
+                return Err(ErpError::Validation(format!(
+                    "Enter positive cash and card amounts in {ccy} for a split payment."
+                )));
+            }
+            if cash_amt + card_amt != remaining {
+                return Err(ErpError::Validation(
+                    "Check the cash and card amounts. They must equal the balance due.".into(),
                 ));
             }
-            if cash < remaining || cash != round_ccy(cash, ccy) {
+            if let Some(cash) = self.cash_tendered
+                && (cash < cash_amt || cash != round_ccy(cash, ccy))
+            {
                 return Err(ErpError::Validation(format!(
-                    "Enter enough cash to cover the balance in {ccy}."
+                    "Enter enough cash to cover the cash portion in {ccy}."
                 )));
+            }
+        } else {
+            if self.cash_amount.is_some() || self.card_amount.is_some() {
+                return Err(ErpError::Validation(
+                    "Choose split payment to divide the balance between cash and card.".into(),
+                ));
+            }
+            if let Some(cash) = self.cash_tendered {
+                if self.payment != CounterPayment::Cash {
+                    return Err(ErpError::Validation(
+                        "Remove the cash amount or choose cash as the payment.".into(),
+                    ));
+                }
+                if cash < remaining || cash != round_ccy(cash, ccy) {
+                    return Err(ErpError::Validation(format!(
+                        "Enter enough cash to cover the balance in {ccy}."
+                    )));
+                }
             }
         }
         Ok(amounts)
@@ -380,6 +464,8 @@ impl CounterSaleRequest {
             && sale.payment == self.payment
             && sale.credit == self.credit
             && sale.cash_tendered == self.cash_tendered
+            && sale.cash_amount == self.cash_amount
+            && sale.card_amount == self.card_amount
             && sale.plant == self.plant
             && self.lines.len() == prior.lines.len()
             && self.lines.len() == sale.items().len()
@@ -395,6 +481,8 @@ impl CounterSaleRequest {
                         && item.storage_location == line.storage_location
                         && item.lot_id == line.lot_id
                         && item.serial_no == line.serial_no
+                        && item.taxable == line.taxable
+                        && item.line_tax_rate == line.line_tax_rate
                 })
     }
 
@@ -677,6 +765,8 @@ impl<'a> CounterCheckout<'a> {
                     total_cost: Decimal::ZERO,
                     subtotal: amounts.subtotal,
                     tax_amount: amounts.tax,
+                    taxable: line.taxable,
+                    line_tax_rate: line.line_tax_rate,
                 });
                 let mut invoice_line: InvoiceLineV2 = InvoiceLineInput {
                     part_id: line.part_id.clone(),
@@ -732,6 +822,8 @@ impl<'a> CounterCheckout<'a> {
                 total_cost: cost,
                 subtotal: amounts.subtotal,
                 tax_amount: amounts.tax,
+                taxable: line.taxable,
+                line_tax_rate: line.line_tax_rate,
             });
             let mut invoice_line: InvoiceLineV2 = InvoiceLineInput {
                 part_id: line.part_id.clone(),
@@ -805,8 +897,15 @@ impl<'a> CounterCheckout<'a> {
             payment: req.payment,
             credit: req.credit.clone(),
             cash_tendered: req.cash_tendered,
+            cash_amount: req.cash_amount,
+            card_amount: req.card_amount,
             tax_rate: req.tax_rate,
         };
+        let total_tax: Decimal = self.amounts.iter().map(|line| line.tax).sum();
+        let has_line_tax_override = req
+            .lines
+            .iter()
+            .any(|l| l.taxable == Some(false) || l.line_tax_rate.is_some());
         let request = CreateInvoiceV2Request {
             invoice_id: req.receipt_id.clone(),
             date: req.date,
@@ -818,9 +917,14 @@ impl<'a> CounterCheckout<'a> {
             dimensions: None,
             revenue_account: None,
             lines,
-            tax_amount: Some(self.amounts.iter().map(|line| line.tax).sum()),
-            tax_note: if req.tax_rate.is_zero() {
+            tax_amount: Some(total_tax),
+            tax_note: if total_tax.is_zero() {
                 "No sales tax charged".into()
+            } else if has_line_tax_override {
+                format!(
+                    "Line-level sales tax (default {}%)",
+                    req.tax_rate.normalize()
+                )
             } else {
                 format!("Sales tax at {}%", req.tax_rate.normalize())
             },
@@ -844,7 +948,39 @@ impl<'a> CounterCheckout<'a> {
         if let Some(memo) = memo {
             credits::stage_credit(ws, staged, actor, memo, &invoice, credit, req.date)?;
         }
-        if let Some(code) = req.payment.account() {
+        if req.payment == CounterPayment::Split {
+            let catalog = load_accounts_catalog(ws)?;
+            let cash_acct =
+                require_active_account(&catalog, small_biz_accounts::UNDEPOSITED_FUNDS)?;
+            let card_acct =
+                require_active_account(&catalog, small_biz_accounts::PROCESSOR_CLEARING)?;
+            let cash_amt = req.cash_amount.unwrap_or_default();
+            let card_amt = req.card_amount.unwrap_or_default();
+            let cash_payment = ArReceiptRequest {
+                receipt_id: format!("{}-CASH", req.receipt_id),
+                company: ws.company().clone(),
+                invoice_id: req.receipt_id.clone(),
+                receipt_date: req.date,
+                amount: cash_amt,
+                currency: ws.currency(),
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: Some(cash_acct.code),
+                reference: format!("Cash · {}", req.receipt_id),
+            };
+            engine.post_ar_receipt(staged, actor, &cash_payment)?;
+            let card_payment = ArReceiptRequest {
+                receipt_id: format!("{}-CARD", req.receipt_id),
+                company: ws.company().clone(),
+                invoice_id: req.receipt_id.clone(),
+                receipt_date: req.date,
+                amount: card_amt,
+                currency: ws.currency(),
+                fx_rate_to_functional: Decimal::ONE,
+                cash_account: Some(card_acct.code),
+                reference: format!("Card · {}", req.receipt_id),
+            };
+            engine.post_ar_receipt(staged, actor, &card_payment)?;
+        } else if let Some(code) = req.payment.account() {
             let account = require_active_account(&load_accounts_catalog(ws)?, code)?;
             let payment = ArReceiptRequest {
                 receipt_id: req.receipt_id.clone(),
@@ -913,7 +1049,10 @@ pub(crate) fn record_counter_sale(
     actor: &Actor,
     req: CounterSaleRequest,
 ) -> ErpResult<BooksInvoice> {
-    if let Some(code) = req.payment.account() {
+    if req.payment == CounterPayment::Split {
+        ensure_counter_clearing_account(ws, small_biz_accounts::UNDEPOSITED_FUNDS)?;
+        ensure_counter_clearing_account(ws, small_biz_accounts::PROCESSOR_CLEARING)?;
+    } else if let Some(code) = req.payment.account() {
         ensure_counter_clearing_account(ws, code)?;
     }
     let db = ws.store();

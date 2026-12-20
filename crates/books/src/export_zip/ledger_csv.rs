@@ -201,6 +201,7 @@ pub(super) struct GlEnrichment {
     pub(super) doc_num_by_je: BTreeMap<String, String>,
     pub(super) due_date_by_je: BTreeMap<String, NaiveDate>,
     pub(super) settled_doc_by_je: BTreeMap<String, Vec<String>>,
+    pub(super) receipt_id_by_je: BTreeMap<String, String>,
 }
 
 pub(super) fn build_gl_enrichment(
@@ -231,6 +232,14 @@ pub(super) fn build_gl_enrichment(
                 .due_date_by_je
                 .entry(b.journal_entry_id.clone())
                 .or_insert(b.due_date);
+            if let Some(ref gr_id) = b.receipt_id
+                && !gr_id.trim().is_empty()
+            {
+                enrich
+                    .receipt_id_by_je
+                    .entry(b.journal_entry_id.clone())
+                    .or_insert_with(|| gr_id.trim().to_string());
+            }
             vendor_by_bill.insert(b.internal_bill_id.clone(), b.vendor_name.clone());
             vendor_by_bill.entry(b.bill_id.clone()).or_insert_with(|| b.vendor_name.clone());
             display_by_bill.insert(b.internal_bill_id.clone(), doc_label.clone());
@@ -350,6 +359,24 @@ pub(super) fn build_gl_enrichment(
                 && !vendor.trim().is_empty()
             {
                 enrich.payee_by_je.entry(je_id).or_insert(vendor);
+            }
+        }
+    }
+
+    // 3b. Customer deposits and deposit recognitions preserve customer name on IIF/GL export.
+    if let Ok(deposits) = crate::builds_sales::list_customer_deposits(ws) {
+        for dep in deposits {
+            if !dep.customer_name.trim().is_empty() {
+                enrich
+                    .payee_by_je
+                    .entry(dep.journal_entry_id.clone())
+                    .or_insert_with(|| dep.customer_name.clone());
+                for rec in dep.recognitions {
+                    enrich
+                        .payee_by_je
+                        .entry(rec.journal_entry_id)
+                        .or_insert_with(|| dep.customer_name.clone());
+                }
             }
         }
     }

@@ -299,11 +299,21 @@ fn render_receipt(ws: &BooksWorkspace, invoice: &BooksInvoice, gift: bool) -> Er
             totals.push(("Store credit used", money(credit.amount), false));
         }
         if !invoice.amount_paid.is_zero() {
-            totals.push((&paid, money(invoice.amount_paid), sale.credit.is_none()));
+            if sale.payment == crate::builds_sales::CounterPayment::Split {
+                if let Some(cash_amt) = sale.cash_amount {
+                    totals.push(("Paid in cash", money(cash_amt), false));
+                }
+                if let Some(card_amt) = sale.card_amount {
+                    totals.push(("Paid by card", money(card_amt), sale.credit.is_none()));
+                }
+            } else {
+                totals.push((&paid, money(invoice.amount_paid), sale.credit.is_none()));
+            }
         }
         if let Some(cash) = sale.cash_tendered {
+            let cash_due = sale.cash_amount.unwrap_or(invoice.amount_paid);
             totals.push(("Cash received", money(cash), false));
-            totals.push(("Change", money(cash - invoice.amount_paid), true));
+            totals.push(("Change", money(cash - cash_due), true));
         }
         doc.draw_totals_box(&totals);
         if let Some(pickup) = &sale.pickup {

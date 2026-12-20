@@ -30,11 +30,19 @@ pub struct QuickBooksIifExport {
     pub transaction_count: usize,
     #[serde(default)]
     pub stock_layer_count: usize,
+    #[serde(default)]
+    pub open_receipt_count: usize,
+    #[serde(default)]
+    pub open_deposit_count: usize,
     pub sha256: String,
     #[serde(skip_serializing, default)]
     pub content: String,
     #[serde(skip_serializing, default)]
     pub stock_layers_csv: Option<String>,
+    #[serde(skip_serializing, default)]
+    pub open_receipts_csv: Option<String>,
+    #[serde(skip_serializing, default)]
+    pub open_deposits_csv: Option<String>,
 }
 
 /// Exports the company's Chart of Accounts and balanced journals in `[from, to]` (or all dates
@@ -269,6 +277,19 @@ pub fn export_quickbooks_iif(
                 &line.memo
             });
             if idx == 0
+                && trns_type == "BILL"
+                && let Some(gr_id) = enrich.receipt_id_by_je.get(&entry.id)
+            {
+                let clean_gr = sanitize_iif_field(gr_id);
+                if !clean_gr.is_empty() && !memo.contains(&clean_gr) {
+                    if memo.is_empty() {
+                        memo = format!("[gr:{clean_gr}]");
+                    } else {
+                        memo = format!("{memo} [gr:{clean_gr}]");
+                    }
+                }
+            }
+            if idx == 0
                 && matches!(trns_type, "PAYMENT" | "BILLPMT")
                 && !settled_docs.is_empty()
             {
@@ -306,6 +327,8 @@ pub fn export_quickbooks_iif(
     }
 
     let (stock_layer_count, stock_layers_csv) = build_stock_layers_csv(ws, to)?;
+    let (open_receipt_count, open_receipts_csv) = build_open_receipts_csv(ws, to)?;
+    let (open_deposit_count, open_deposits_csv) = build_open_deposits_csv(ws, as_of)?;
 
     let sha256 = sha256_hex(out.as_bytes());
     let details = ws.company_details();
@@ -316,10 +339,252 @@ pub fn export_quickbooks_iif(
         account_count: catalog.len(),
         transaction_count,
         stock_layer_count,
+        open_receipt_count,
+        open_deposit_count,
         sha256,
         content: out,
         stock_layers_csv,
+        open_receipts_csv,
+        open_deposits_csv,
     })
+}
+
+fn build_open_receipts_csv(
+    ws: &BooksWorkspace,
+    as_of: Option<NaiveDate>,
+) -> ErpResult<(usize, Option<String>)> {
+    let cutoff = as_of.unwrap_or(NaiveDate::MAX);
+    let receipts = bomcad_procure::received_goods(ws.store(), ws.company())?;
+    let mut rows: Vec<[String; 17]> = Vec::new();
+    let mut receipt_count = 0usize;
+    let mut procure_po_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for rec in receipts.into_iter().filter(|r| r.receipt.receipt_date <= cutoff) {
+        procure_po_ids.insert(rec.receipt.po_id.clone());
+        receipt_count += 1;
+        let r = &rec.receipt;
+        let clearing = rec.clearing.round_dp(2);
+        let total_ext: Decimal = r.lines.iter().map(|l| l.extended_value.amount).sum();
+        let fx_rate = if total_ext > Decimal::ZERO {
+            (clearing / total_ext).round_dp(6).normalize()
+        } else {
+            Decimal::ONE
+        };
+        if r.lines.is_empty() {
+            rows.push([
+                r.gr_id.clone(),
+                r.po_id.clone(),
+                r.plant.as_str().to_string(),
+                r.vendor_id.as_str().to_string(),
+                r.receipt_date.to_string(),
+                r.currency.as_str().to_string(),
+                fx_rate.to_string(),
+                fmt_money_2(clearing),
+                r.journal_entry_id.clone(),
+                r.delivery_note.clone().unwrap_or_default(),
+                "1".to_string(),
+                String::new(),
+                "ea".to_string(),
+                "1".to_string(),
+                fmt_money_2(clearing),
+                fmt_money_2(clearing),
+                String::new(),
+            ]);
+        } else {
+            let line_count = r.lines.len();
+            let mut allocated = Decimal::ZERO;
+            for (idx, line) in r.lines.iter().enumerate() {
+                let line_fn = if idx + 1 == line_count {
+                    (clearing - allocated).round_dp(2)
+                } else if total_ext > Decimal::ZERO {
+                    let share = (clearing * line.extended_value.amount / total_ext).round_dp(2);
+                    allocated += share;
+                    share
+                } else {
+                    Decimal::ZERO
+                };
+                let unit_str = serde_json::to_value(line.unit)
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                    .unwrap_or_else(|| "ea".to_string());
+                rows.push([
+                    r.gr_id.clone(),
+                    r.po_id.clone(),
+                    r.plant.as_str().to_string(),
+                    r.vendor_id.as_str().to_string(),
+                    r.receipt_date.to_string(),
+                    r.currency.as_str().to_string(),
+                    fx_rate.to_string(),
+                    fmt_money_2(line_fn),
+                    r.journal_entry_id.clone(),
+                    r.delivery_note.clone().unwrap_or_default(),
+                    line.po_line_no.to_string(),
+                    line.part_id.as_str().to_string(),
+                    unit_str,
+                    line.quantity_received.normalize().to_string(),
+                    line.unit_price.normalize().to_string(),
+                    fmt_money_2(line.extended_value.amount),
+                    line.storage_location.clone().unwrap_or_default(),
+                ]);
+            }
+        }
+    }
+
+    // Also include standalone LedgerService PO/subcontract/landed-cost stock receipts outside procure.
+    if let Ok(stock_evs) = ws.store().query(&bomcad_erp_core::EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("stock".to_string()),
+        ..Default::default()
+    }) {
+        let rev_ids: std::collections::BTreeSet<_> = stock_evs
+            .iter()
+            .filter_map(|e| e.reverses)
+            .collect();
+        for ev in stock_evs {
+            if ev.reverses.is_some() || rev_ids.contains(&ev.id) {
+                continue;
+            }
+            if let Ok(p) = serde_json::from_value::<bomcad_ledger::StockEventPayload>(ev.payload.clone())
+                && p.posting_date <= cutoff
+                && matches!(
+                    p.movement_type,
+                    bomcad_ledger::MovementType::GoodsReceiptPo
+                        | bomcad_ledger::MovementType::ReceiveFromSubcontractor
+                        | bomcad_ledger::MovementType::LandedCostCapitalization
+                )
+                && !p.order_id.as_deref().is_some_and(|oid| procure_po_ids.contains(oid))
+            {
+                let seq = ev.seq.unwrap_or(0);
+                let gr_id = format!("GR-STK-{seq}");
+                let po_id = p.order_id.clone().unwrap_or_else(|| format!("PO-STK-{seq}"));
+                let key = p.dest_key.as_ref().or(p.source_key.as_ref());
+                let plant = key.map(|k| k.plant.as_str().to_string()).unwrap_or_else(|| "MAIN".to_string());
+                let part_id = key.map(|k| k.part_id.as_str().to_string()).unwrap_or_default();
+                let sloc = key.map(|k| k.storage_location.as_str().to_string()).unwrap_or_default();
+                let unit_str = serde_json::to_value(p.base_unit)
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                    .unwrap_or_else(|| "ea".to_string());
+                let val = p.total_value.round_dp(2);
+                let unit_px = if p.base_qty > Decimal::ZERO {
+                    (val / p.base_qty).round_dp(6).normalize()
+                } else {
+                    val
+                };
+                receipt_count += 1;
+                rows.push([
+                    gr_id,
+                    po_id,
+                    plant,
+                    "VEND-STOCK".to_string(),
+                    p.posting_date.to_string(),
+                    p.currency.as_str().to_string(),
+                    "1".to_string(),
+                    fmt_money_2(val),
+                    format!("STK-{seq}"),
+                    p.reference.clone(),
+                    "1".to_string(),
+                    part_id,
+                    unit_str,
+                    p.base_qty.normalize().to_string(),
+                    unit_px.to_string(),
+                    fmt_money_2(val),
+                    sloc,
+                ]);
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        return Ok((0, None));
+    }
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "gr_id",
+        "po_id",
+        "plant",
+        "vendor_id",
+        "receipt_date",
+        "currency",
+        "fx_rate",
+        "clearing_amount",
+        "journal_entry_id",
+        "delivery_note",
+        "po_line_no",
+        "part_id",
+        "unit",
+        "quantity_received",
+        "unit_price",
+        "extended_value",
+        "storage_location",
+    ])
+    .map_err(|e| ErpError::Storage(format!("open receipts csv header error: {e}")))?;
+    for rec in rows {
+        wtr.write_record(&rec)
+            .map_err(|e| ErpError::Storage(format!("open receipts csv row error: {e}")))?;
+    }
+    let bytes = wtr
+        .into_inner()
+        .map_err(|e| ErpError::Storage(format!("open receipts csv flush error: {e}")))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| ErpError::Storage(format!("open receipts csv utf8 error: {e}")))?;
+    Ok((receipt_count, Some(text)))
+}
+
+fn build_open_deposits_csv(
+    ws: &BooksWorkspace,
+    as_of: NaiveDate,
+) -> ErpResult<(usize, Option<String>)> {
+    let deposits = crate::builds_sales::list_customer_deposits_as_of(ws, as_of)?;
+    let open: Vec<_> = deposits
+        .into_iter()
+        .filter(|d| d.remaining_amount > Decimal::ZERO)
+        .collect();
+    if open.is_empty() {
+        return Ok((0, None));
+    }
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "deposit_id",
+        "date",
+        "customer_id",
+        "customer_name",
+        "original_amount",
+        "remaining_amount",
+        "deposit_account",
+        "deferred_revenue_account",
+        "target_revenue_account",
+        "reference_order_id",
+        "description",
+        "journal_entry_id",
+    ])
+    .map_err(|e| ErpError::Storage(format!("open deposits csv header error: {e}")))?;
+    for dep in &open {
+        wtr.write_record([
+            dep.deposit_id.as_str(),
+            &dep.date.to_string(),
+            dep.customer_id.as_str(),
+            dep.customer_name.as_str(),
+            &fmt_money_2(dep.original_amount),
+            &fmt_money_2(dep.remaining_amount),
+            dep.deposit_account.as_str(),
+            dep.deferred_revenue_account.as_str(),
+            dep.target_revenue_account
+                .as_ref()
+                .map(|a| a.as_str())
+                .unwrap_or(""),
+            dep.reference_order_id.as_deref().unwrap_or(""),
+            dep.description.as_str(),
+            dep.journal_entry_id.as_str(),
+        ])
+        .map_err(|e| ErpError::Storage(format!("open deposits csv row error: {e}")))?;
+    }
+    let bytes = wtr
+        .into_inner()
+        .map_err(|e| ErpError::Storage(format!("open deposits csv flush error: {e}")))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| ErpError::Storage(format!("open deposits csv utf8 error: {e}")))?;
+    Ok((open.len(), Some(text)))
 }
 
 fn build_stock_layers_csv(

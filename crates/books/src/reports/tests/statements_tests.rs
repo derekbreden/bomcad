@@ -713,6 +713,7 @@ fn invoices_payments_returns_and_reopening_survive_together() {
             year: 2026,
             month: 5,
             require_bank_reconciliation: false,
+            bank_reconciliation_waiver_reason: None,
             sign_off: owner(),
         },
     )
@@ -1131,6 +1132,7 @@ fn checkbook_opening_balance_paper_reconcile_close_month_and_lock_tax_year() {
             year: 2026,
             month: 6,
             require_bank_reconciliation: true,
+            bank_reconciliation_waiver_reason: None,
             sign_off: owner(),
         },
     )

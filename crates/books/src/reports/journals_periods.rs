@@ -857,6 +857,7 @@ pub(super) fn prepare_month_close(
 
     let accounts = list_accounts(ws, to)?;
     let mut verified_recs = Vec::new();
+    let mut unreconciled_accounts: Vec<String> = Vec::new();
     for acct in accounts.iter().filter(|a| a.role.is_reconcilable()) {
         let lines = list_statement_lines(ws, acct.code.as_str())?;
         let rec = reconciliation_status(
@@ -892,24 +893,47 @@ pub(super) fn prepare_month_close(
         if !has_activity && rec.status == "missing_statement" {
             continue;
         }
-        if req.require_bank_reconciliation && rec.status == "missing_statement" {
-            return Err(ErpError::Validation(format!(
-                "cannot close period {} without a statement for {} ({})",
-                period.key(), acct.name, acct.code.as_str()
-            )));
-        }
-        if req.require_bank_reconciliation && !rec.is_reconciled {
-            return Err(ErpError::Validation(format!(
-                "cannot close period {}: account '{}' ({}) has unreconciled bank difference {} ({} unmatched lines)",
-                period.key(),
+        if rec.status == "missing_statement" {
+            if req.require_bank_reconciliation {
+                return Err(ErpError::Validation(format!(
+                    "cannot close period {} without a statement for {} ({})",
+                    period.key(), acct.name, acct.code.as_str()
+                )));
+            }
+            unreconciled_accounts.push(format!(
+                "{} {} (missing statement)",
+                acct.code.as_str(),
+                acct.name
+            ));
+        } else if !rec.is_reconciled {
+            if req.require_bank_reconciliation {
+                return Err(ErpError::Validation(format!(
+                    "cannot close period {}: account '{}' ({}) has unreconciled bank difference {} ({} unmatched lines)",
+                    period.key(),
+                    acct.code.as_str(),
+                    acct.name,
+                    rec.reconciliation_difference,
+                    rec.unmatched_statement_lines.len()
+                )));
+            }
+            unreconciled_accounts.push(format!(
+                "{} {} (difference {}, {} unmatched)",
                 acct.code.as_str(),
                 acct.name,
                 rec.reconciliation_difference,
                 rec.unmatched_statement_lines.len()
-            )));
+            ));
         }
         verified_recs.push(rec);
     }
+    let bank_reconciliation_waived =
+        !req.require_bank_reconciliation && !unreconciled_accounts.is_empty();
+    let waiver_reason = req
+        .bank_reconciliation_waiver_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     // Refuse to close the period when AR or AP subledgers disagree with GL control accounts.
     let ar = crate::builds_sales::list_customer_invoices(ws, to)?;
@@ -973,6 +997,30 @@ pub(super) fn prepare_month_close(
             "closed_account_classifications".to_string(),
             serde_json::Value::Object(closed_chart),
         );
+        obj.insert(
+            "bank_reconciliation_required".to_string(),
+            serde_json::Value::Bool(req.require_bank_reconciliation),
+        );
+        obj.insert(
+            "bank_reconciliation_verified".to_string(),
+            serde_json::Value::Bool(unreconciled_accounts.is_empty()),
+        );
+        obj.insert(
+            "bank_reconciliation_waived".to_string(),
+            serde_json::Value::Bool(bank_reconciliation_waived),
+        );
+        if !unreconciled_accounts.is_empty() {
+            obj.insert(
+                "unreconciled_bank_accounts".to_string(),
+                serde_json::json!(unreconciled_accounts),
+            );
+        }
+        if let Some(ref reason) = waiver_reason {
+            obj.insert(
+                "bank_reconciliation_waiver_reason".to_string(),
+                serde_json::Value::String(reason.clone()),
+            );
+        }
     }
     let stmts = financial_statements(ws, from, to, AccountingBasis::Accrual)?;
 
@@ -981,6 +1029,8 @@ pub(super) fn prepare_month_close(
         status: PeriodStatus::Closed,
         checkpoint,
         ledger_balanced: stmts.ledger_imbalance.is_zero(),
+        bank_reconciliation_waived,
+        bank_reconciliation_waiver_reason: waiver_reason,
         bank_reconciliations_verified: verified_recs,
         statements: stmts,
     };

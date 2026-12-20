@@ -23,15 +23,19 @@ export interface CounterItemLine extends CounterStock {
   total_cost: string;
   subtotal: string;
   tax_amount: string;
+  taxable?: boolean;
+  line_tax_rate?: string;
 }
 
 interface Tender {
   company: string;
   currency: string;
   plant: string;
-  payment: "cash" | "card" | "credit";
+  payment: "cash" | "card" | "credit" | "split";
   credit?: CounterCredit;
   cash_tendered?: string;
+  cash_amount?: string;
+  card_amount?: string;
   tax_rate: string;
 }
 
@@ -65,6 +69,8 @@ export interface Receipt {
 export interface SaleLine extends SaleStock {
   quantity: string;
   unit_price: string;
+  taxable?: boolean;
+  line_tax_rate?: string;
 }
 
 interface CounterRequest extends Tender {

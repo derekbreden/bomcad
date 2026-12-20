@@ -9,7 +9,7 @@ interface Invoice {
   paid?: string;
   credited?: string;
   taxAmount?: string;
-  counterSale?: Pick<CounterSale, "company" | "plant" | "currency" | "payment" | "returns" | "credit" | "cash_tendered">;
+  counterSale?: Pick<CounterSale, "company" | "plant" | "currency" | "payment" | "returns" | "credit" | "cash_tendered" | "cash_amount" | "card_amount">;
 }
 
 export interface CounterDay {
@@ -26,7 +26,7 @@ export interface CounterDay {
   creditUsed: bigint;
   taxReturned: bigint;
   entries: {
-    id: string; kind: "Cash" | "Card" | "Store credit"; amount: bigint;
+    id: string; kind: "Cash" | "Card" | "Split" | "Store credit"; amount: bigint;
     source?: string; used?: bigint; memo?: string; tendered?: bigint;
   }[];
   unresolved: string[];
@@ -67,17 +67,31 @@ export function counterDays(invoices: Invoice[]) {
     const total = decimal(row.total, digits);
     const used = applied ? decimal(applied.amount, digits) : 0n;
     const credited = decimal(row.credited ?? "0", digits);
+    const cashAmt = row.counterSale.cash_amount == null ? undefined : decimal(row.counterSale.cash_amount, digits);
+    const cardAmt = row.counterSale.card_amount == null ? undefined : decimal(row.counterSale.card_amount, digits);
+    const splitValid = payment !== "split" || (
+      cashAmt !== undefined && cashAmt !== null && cashAmt > 0n &&
+      cardAmt !== undefined && cardAmt !== null && cardAmt > 0n &&
+      amount !== null && cashAmt + cardAmt === amount
+    );
+    const cashRequired = payment === "split" ? (cashAmt ?? 0n) : (amount ?? 0n);
     if (!total || amount === null || used === null || credited !== used || total !== amount + used ||
-        tax === null || tax > total || (applied && !used) || tendered === null ||
-        (tendered !== undefined && (payment !== "cash" || tendered < amount)) ||
-        (payment === "credit" ? amount !== 0n : !amount || (payment !== "cash" && payment !== "card"))) {
+        tax === null || tax > total || (applied && !used) || tendered === null || !splitValid ||
+        (tendered !== undefined && ((payment !== "cash" && payment !== "split") || tendered < cashRequired)) ||
+        (payment === "credit" ? amount !== 0n : !amount || !["cash", "card", "split"].includes(payment))) {
       day.unresolved.push(row.id);
     } else {
-      if (payment !== "credit") day[payment] += amount;
+      if (payment === "split") {
+        day.cash += cashAmt!;
+        day.card += cardAmt!;
+      } else if (payment !== "credit") {
+        day[payment] += amount;
+      }
       day.creditUsed += used;
       day.tax += tax;
       day.entries.push({
-        id: row.id, kind: payment === "cash" ? "Cash" : payment === "card" ? "Card" : "Store credit",
+        id: row.id,
+        kind: payment === "cash" ? "Cash" : payment === "card" ? "Card" : payment === "split" ? "Split" : "Store credit",
         amount: total, used, memo: applied?.credit_id, tendered,
       });
     }

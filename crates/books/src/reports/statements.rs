@@ -575,8 +575,8 @@ pub(super) fn compute_multi_bank_cash_flow(
 
 #[derive(Debug, Clone)]
 pub(crate) struct RecognizedPnlLine {
-    entry_id: String,
-    source_id: Option<String>,
+    pub(super) entry_id: String,
+    pub(super) source_id: Option<String>,
     pub(crate) account: AccountCode,
     /// Revenue: `Cr - Dr`; Expense: `Dr - Cr`.
     pub(crate) signed_amount: Decimal,
@@ -1007,6 +1007,9 @@ pub(super) fn evaluate_cash_basis_ledger(
     let mut gl_tracer = cash_basis_gl::UnlinkedGlTracer::build(
         &entries, engine.coa(), catalog, &opening_ids, &ar_inv_je_ids, &ap_inv_je_ids,
     );
+    let mut payroll_tax_tracer = cash_basis_gl::AccruedPayrollTaxTracer::build(
+        &entries, engine.coa(), catalog, &opening_ids, &ar_inv_je_ids, &ap_inv_je_ids,
+    );
 
     for entry in &entries {
         if entry.posting_date > as_of
@@ -1053,7 +1056,7 @@ pub(super) fn evaluate_cash_basis_ledger(
                     || ar_refund_by_je.contains_key(orig_id)
                     || ap_payment_by_je.contains_key(orig_id)
             });
-        if !compute_bs && entry.posting_date < pnl_from && !is_subledger_settlement && !gl_tracer.has_origins() {
+        if !compute_bs && entry.posting_date < pnl_from && !is_subledger_settlement && !gl_tracer.has_origins() && !payroll_tax_tracer.has_origins() {
             continue;
         }
         let in_window = entry.posting_date >= pnl_from;
@@ -1460,50 +1463,51 @@ pub(super) fn evaluate_cash_basis_ledger(
                                     .and_then(|d| d.tax_line_hint.as_deref())
                                     .is_some_and(hint_matches)
                         });
-                    for l in &entry.lines {
+                    let (deferred_tax_lines, settled_tax_lines, tax_liab_bs_deltas) =
+                        payroll_tax_tracer.process_entry(entry, touches_settlement);
+                    entry_cash_lines.extend(settled_tax_lines);
+                    for (line_idx, l) in entry.lines.iter().enumerate() {
                         let acct_type = engine.coa().classify(&l.account);
                         if !matches!(acct_type, AccountType::Revenue | AccountType::Expense) {
                             continue;
                         }
-                        let is_disposal_pnl_line = is_fixed_asset_disposal_entry;
                         let include = touches_settlement
                             || is_pnl_reclass_entry
                             || is_manual_or_cpa_adjustment
                             || is_owner_paid_expense_entry
                             || is_qualified_patronage_entry
                             || is_ccc_forfeiture_entry
-                            || is_disposal_pnl_line
+                            || is_fixed_asset_disposal_entry
                             || is_non_cash_tax_deduction(&l.account)
                             || is_inventory_cogs_line(&l.account);
                         if !include {
                             continue;
                         }
+                        let deferred = deferred_tax_lines.get(&line_idx).copied().unwrap_or(Decimal::ZERO);
                         let signed = match acct_type {
                             AccountType::Revenue => l.functional_credit - l.functional_debit,
-                            AccountType::Expense => l.functional_debit - l.functional_credit,
+                            AccountType::Expense => (l.functional_debit - l.functional_credit) - deferred,
                             _ => Decimal::ZERO,
                         };
                         if !signed.is_zero() {
                             let is_rev = acct_type == AccountType::Revenue;
                             let (qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
                             entry_cash_lines.push(RecognizedPnlLine {
-                                entry_id: entry.id.clone(),
-                                source_id: None,
-                                account: l.account.clone(),
-                                signed_amount: signed,
-                                dimensions: l.dimensions.clone(),
-                                cost_center: l.cost_center.clone(),
-                                wbs: l.wbs.clone(),
-                                is_revenue: is_rev,
+                                entry_id: entry.id.clone(), source_id: None, account: l.account.clone(),
+                                signed_amount: signed, dimensions: l.dimensions.clone(),
+                                cost_center: l.cost_center.clone(), wbs: l.wbs.clone(), is_revenue: is_rev,
                                 quantity: qty.map(|q| if is_rev && signed < Decimal::ZERO { -q.abs() } else { q }),
                                 unit,
                             });
                         }
                     }
-
                     if compute_bs {
                         let entry_cash_ni = pnl_lines_net_income(&entry_cash_lines);
-                        let residual = entry_accrual_ni - entry_cash_ni;
+                        let mut residual = entry_accrual_ni - entry_cash_ni;
+                        for (acct, delta) in tax_liab_bs_deltas {
+                            *liabilities.entry(acct).or_insert(Decimal::ZERO) += delta;
+                            residual -= delta;
+                        }
                         apply_branch5_bs_residual(
                             entry, engine.coa(), catalog, residual, entry_cash_ni, ccy,
                             &mut assets, &mut liabilities, &mut equity_accounts,

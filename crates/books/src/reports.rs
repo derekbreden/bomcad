@@ -240,6 +240,9 @@ pub struct CloseMonthRequest {
     /// Require all bank/card accounts with imported statements to be reconciled to `0.00`.
     #[serde(default = "default_true")]
     pub require_bank_reconciliation: bool,
+    /// Optional audit justification when closing with `require_bank_reconciliation: false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_reconciliation_waiver_reason: Option<String>,
     #[serde(default)]
     pub sign_off: ActionSignOff,
 }
@@ -254,6 +257,10 @@ pub struct MonthCloseReport {
     pub status: PeriodStatus,
     pub checkpoint: Checkpoint,
     pub ledger_balanced: bool,
+    #[serde(default)]
+    pub bank_reconciliation_waived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_reconciliation_waiver_reason: Option<String>,
     pub bank_reconciliations_verified: Vec<ReconciliationReport>,
     pub statements: BooksFinancialStatements,
 }

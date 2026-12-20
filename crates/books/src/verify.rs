@@ -63,6 +63,16 @@ pub struct VerificationCheck {
     pub issues: Vec<String>,
 }
 
+/// Provenance record for a closed fiscal period whose bank reconciliation check was waived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaivedPeriodClose {
+    pub period: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreconciled_accounts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Complete verification summary for one company in a workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceVerificationReport {
@@ -75,6 +85,8 @@ pub struct WorkspaceVerificationReport {
     pub event_count: u64,
     pub latest_seq: u64,
     pub closed_periods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waived_bank_reconciliation_periods: Vec<WaivedPeriodClose>,
     pub audit_digest_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_chain_hash: Option<String>,
@@ -151,7 +163,8 @@ pub fn verify_workspace(ws: &BooksWorkspace) -> ErpResult<WorkspaceVerificationR
         .unwrap_or_else(|| Utc::now().date_naive());
     let accounts = crate::accounts::load_accounts_catalog(ws)?;
     let trial_balance_check = check_trial_balance(ws, &currency, tb_as_of);
-    let (periods_check, closed_periods) = check_closed_periods(&events, &checkpoints, &accounts);
+    let (periods_check, closed_periods, waived_bank_reconciliation_periods) =
+        check_closed_periods(&events, &checkpoints, &accounts);
     let inventory_check = check_inventory(ws, company, &events, &accounts, &currency, NaiveDate::MAX);
     let deposits_check = check_deposits(ws, &events, &accounts, &currency, NaiveDate::MAX);
     let subledgers_check = check_subledgers(ws, &currency);
@@ -196,6 +209,7 @@ pub fn verify_workspace(ws: &BooksWorkspace) -> ErpResult<WorkspaceVerificationR
         event_count,
         latest_seq,
         closed_periods,
+        waived_bank_reconciliation_periods,
         audit_digest_sha256,
         head_chain_hash: if chain_head.is_empty() {
             None
@@ -442,12 +456,13 @@ fn check_closed_periods(
     events: &[EventEnvelope],
     checkpoints: &[StoredCheckpointRow],
     accounts: &BTreeMap<AccountCode, crate::accounts::BooksAccount>,
-) -> (VerificationCheck, Vec<String>) {
+) -> (VerificationCheck, Vec<String>, Vec<WaivedPeriodClose>) {
     let mut issues = Vec::new();
     let mut states: BTreeMap<String, PeriodStatus> = BTreeMap::new();
     let mut event_ids: BTreeSet<EventId> = BTreeSet::new();
     let mut closed_chart_by_period: BTreeMap<String, serde_json::Map<String, serde_json::Value>> =
         BTreeMap::new();
+    let mut waived_by_period: BTreeMap<String, WaivedPeriodClose> = BTreeMap::new();
 
     let mut event_seq_by_id: BTreeMap<EventId, u64> = BTreeMap::new();
 
@@ -470,8 +485,42 @@ fn check_closed_periods(
                 {
                     closed_chart_by_period.insert(ev.aggregate_id.clone(), snap.clone());
                 }
+                let waived = ev
+                    .payload
+                    .get("bank_reconciliation_waived")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if waived {
+                    let unreconciled: Vec<String> = ev
+                        .payload
+                        .get("unreconciled_bank_accounts")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let reason = ev
+                        .payload
+                        .get("bank_reconciliation_waiver_reason")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    waived_by_period.insert(
+                        ev.aggregate_id.clone(),
+                        WaivedPeriodClose {
+                            period: ev.aggregate_id.clone(),
+                            unreconciled_accounts: unreconciled,
+                            reason,
+                        },
+                    );
+                } else {
+                    waived_by_period.remove(&ev.aggregate_id);
+                }
             } else {
                 closed_chart_by_period.remove(&ev.aggregate_id);
+                waived_by_period.remove(&ev.aggregate_id);
             }
             continue;
         }
@@ -656,17 +705,38 @@ fn check_closed_periods(
         }
     }
 
+    let waived_periods: Vec<WaivedPeriodClose> = closed_periods
+        .iter()
+        .filter_map(|p| waived_by_period.get(p).cloned())
+        .collect();
     let passed = issues.is_empty();
     let count = closed_periods.len();
     let summary = if !passed {
         format!("{} period lock or checkpoint issue(s) found", issues.len())
     } else if closed_periods.is_empty() && checkpoints.is_empty() {
         "No periods closed yet".to_string()
-    } else {
+    } else if waived_periods.is_empty() {
         format!(
             "{} closed period(s) locked; {} checkpoint hash(es) verified",
             closed_periods.len(),
             checkpoints.len()
+        )
+    } else {
+        let waived_labels: Vec<String> = waived_periods
+            .iter()
+            .map(|w| {
+                if w.unreconciled_accounts.is_empty() {
+                    w.period.clone()
+                } else {
+                    format!("{} [{}]", w.period, w.unreconciled_accounts.join(", "))
+                }
+            })
+            .collect();
+        format!(
+            "{} closed period(s) locked; {} checkpoint hash(es) verified (bank reconciliation waived for: {})",
+            closed_periods.len(),
+            checkpoints.len(),
+            waived_labels.join("; ")
         )
     };
 
@@ -680,6 +750,7 @@ fn check_closed_periods(
             issues,
         },
         closed_periods,
+        waived_periods,
     )
 }
 
@@ -1586,6 +1657,7 @@ mod tests {
                 year: 2026,
                 month: 1,
                 require_bank_reconciliation: false,
+                bank_reconciliation_waiver_reason: None,
                 sign_off: owner(),
             },
         )
@@ -1638,6 +1710,7 @@ mod tests {
                 year: 2026,
                 month: 1,
                 require_bank_reconciliation: false,
+                bank_reconciliation_waiver_reason: None,
                 sign_off: owner(),
             },
         )
@@ -1847,6 +1920,7 @@ mod tests {
                 year: 2026,
                 month: 1,
                 require_bank_reconciliation: false,
+                bank_reconciliation_waiver_reason: None,
                 sign_off: owner(),
             },
         )

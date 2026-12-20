@@ -322,6 +322,22 @@ pub fn run_books(
             } else {
                 None
             };
+            let open_receipts_path = if let Some(ref receipts_csv) = export.open_receipts_csv {
+                let p = out_path.with_extension("open-receipts.csv");
+                std::fs::write(&p, receipts_csv.as_bytes())
+                    .with_context(|| format!("writing open receipts CSV {}", p.display()))?;
+                Some(p)
+            } else {
+                None
+            };
+            let open_deposits_path = if let Some(ref deposits_csv) = export.open_deposits_csv {
+                let p = out_path.with_extension("open-deposits.csv");
+                std::fs::write(&p, deposits_csv.as_bytes())
+                    .with_context(|| format!("writing open deposits CSV {}", p.display()))?;
+                Some(p)
+            } else {
+                None
+            };
 
             if json_mode {
                 println!(
@@ -332,12 +348,16 @@ pub fn run_books(
                         "result": {
                             "path": out_path,
                             "stock_layers_path": stock_layers_path,
+                            "open_receipts_path": open_receipts_path,
+                            "open_deposits_path": open_deposits_path,
                             "company_code": export.company_code,
                             "legal_name": export.legal_name,
                             "currency": export.currency,
                             "account_count": export.account_count,
                             "transaction_count": export.transaction_count,
                             "stock_layer_count": export.stock_layer_count,
+                            "open_receipt_count": export.open_receipt_count,
+                            "open_deposit_count": export.open_deposit_count,
                             "sha256": export.sha256,
                         },
                     }))?
@@ -347,17 +367,31 @@ pub fn run_books(
                     "Exported QuickBooks IIF for {} ({})",
                     tenant, export.company_code
                 );
-                println!("  Output:       {}", out_path.display());
+                println!("  Output:        {}", out_path.display());
                 if let Some(ref lp) = stock_layers_path {
                     println!(
-                        "  Stock layers: {} ({} open FIFO layer(s))",
+                        "  Stock layers:  {} ({} open FIFO layer(s))",
                         lp.display(),
                         export.stock_layer_count
                     );
                 }
-                println!("  Accounts:     {}", export.account_count);
-                println!("  Transactions: {}", export.transaction_count);
-                println!("  SHA256:       {}", export.sha256);
+                if let Some(ref rp) = open_receipts_path {
+                    println!(
+                        "  Open receipts: {} ({} goods receipt(s))",
+                        rp.display(),
+                        export.open_receipt_count
+                    );
+                }
+                if let Some(ref dp) = open_deposits_path {
+                    println!(
+                        "  Open deposits: {} ({} open customer deposit(s))",
+                        dp.display(),
+                        export.open_deposit_count
+                    );
+                }
+                println!("  Accounts:      {}", export.account_count);
+                println!("  Transactions:  {}", export.transaction_count);
+                println!("  SHA256:        {}", export.sha256);
             }
             Ok(0)
         }

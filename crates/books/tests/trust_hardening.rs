@@ -336,6 +336,7 @@ fn month_close_and_verify_agree_on_deposits_across_accounts_and_reject_unsupport
             year: 2026,
             month: 1,
             require_bank_reconciliation: false,
+            bank_reconciliation_waiver_reason: None,
             sign_off: owner(),
         },
     )
@@ -387,6 +388,7 @@ fn month_close_and_verify_agree_on_deposits_across_accounts_and_reject_unsupport
             year: 2026,
             month: 1,
             require_bank_reconciliation: false,
+            bank_reconciliation_waiver_reason: None,
             sign_off: owner(),
         },
     )
@@ -935,6 +937,7 @@ fn deleting_close_checkpoint_fails_verify_and_blocks_cpa_export() {
             year: 2026,
             month: 1,
             require_bank_reconciliation: false,
+            bank_reconciliation_waiver_reason: None,
             sign_off: owner(),
         },
     )

@@ -355,6 +355,30 @@ pub fn build_accountant_zip_bytes_extended(
             fmt_money_2(cogs_rollforward_variance)
         ));
     }
+    let period_cutoff_key = format!("{:04}-{:02}", to.year(), to.month());
+    for waived in &verification.waived_bank_reconciliation_periods {
+        let canonical = waived
+            .period
+            .rsplit(':')
+            .next()
+            .unwrap_or(waived.period.as_str());
+        if canonical <= period_cutoff_key.as_str() {
+            let accts = if waived.unreconciled_accounts.is_empty() {
+                "bank account(s) unreconciled".to_string()
+            } else {
+                waived.unreconciled_accounts.join(", ")
+            };
+            let reason_suffix = waived
+                .reason
+                .as_deref()
+                .map(|r| format!(" (reason: {r})"))
+                .unwrap_or_else(|| " (no waiver reason recorded)".to_string());
+            review_exceptions.push(format!(
+                "Closed period {} waived bank reconciliation for {}{}; confirm bank statements before finalizing filings",
+                waived.period, accts, reason_suffix
+            ));
+        }
+    }
 
     // Final file: manifest.json — SHA-256 of every file inside the `.zip`.
     let mut files_sha256 = BTreeMap::new();

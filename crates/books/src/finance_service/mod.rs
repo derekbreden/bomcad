@@ -301,6 +301,8 @@ pub struct ClosePeriodBody {
     pub company: Option<String>,
     #[serde(default)]
     pub require_bank_reconciliation: Option<bool>,
+    #[serde(default)]
+    pub bank_reconciliation_waiver_reason: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -902,6 +904,7 @@ pub fn post_close_period(
             year,
             month,
             require_bank_reconciliation: req_body.require_bank_reconciliation.unwrap_or(true),
+            bank_reconciliation_waiver_reason: req_body.bank_reconciliation_waiver_reason,
             sign_off: caller_sign_off(caller),
         },
     )
