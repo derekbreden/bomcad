@@ -587,6 +587,10 @@ pub trait RouteGate: Clone + Send + Sync + 'static {
 
     fn access(&self) -> Access;
     fn authorize<'a>(&'a self, app: &'a App, parts: &'a mut Parts) -> GateFuture<'a, Self::Context>;
+
+    fn idempotency_scope(_ctx: &Self::Context) -> Option<(Arc<TenantDb>, String)> {
+        None
+    }
 }
 
 /// Gate for explicitly unauthenticated routes.
@@ -695,6 +699,10 @@ impl RouteGate for TenantGate {
         let extract = self.extract;
         Box::pin(verify_tenant_request(app, parts, req, allow_agent, extract))
     }
+
+    fn idempotency_scope(ctx: &TenantContext) -> Option<(Arc<TenantDb>, String)> {
+        Some((Arc::clone(&ctx.db), ctx.principal.actor.id.clone()))
+    }
 }
 
 /// Gate for routes requiring verified tenant membership and at least one explicit role.
@@ -720,6 +728,10 @@ impl RouteGate for TenantRolesGate {
         let allow_agent = self.allow_agent;
         let extract = self.extract;
         Box::pin(verify_tenant_request(app, parts, req, allow_agent, extract))
+    }
+
+    fn idempotency_scope(ctx: &TenantContext) -> Option<(Arc<TenantDb>, String)> {
+        Some((Arc::clone(&ctx.db), ctx.principal.actor.id.clone()))
     }
 }
 

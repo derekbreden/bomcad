@@ -210,6 +210,7 @@ import type {
   TenantFilesListResponse,
   TenantMemberDto,
   TenantSummary,
+  WorkspaceVerificationReport,
   TransitionFilePdmRequest,
   TransitionFilePdmResponse,
   TriggerIntegrationSyncRequest,
@@ -962,6 +963,10 @@ export const bomcadApi = {
     query?: { area?: string; company?: string; plant?: string },
   ) =>
     apiRequest<OverviewResponse>(`/tenants/${encodeURIComponent(tenant)}/overview`, {
+      query,
+    }),
+  verifyWorkspace: (tenant: string, query?: { company?: string }) =>
+    apiRequest<WorkspaceVerificationReport>(`/tenants/${encodeURIComponent(tenant)}/verify`, {
       query,
     }),
   downloadTenantBackup: async (tenant: string): Promise<TenantBackupDownload> => {

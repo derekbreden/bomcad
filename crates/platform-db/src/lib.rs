@@ -1,16 +1,18 @@
 //! Database-per-tenant SQLite WAL pool, versioned SQL migrations, atomic in-transaction CQRS
 //! materialized projections, and multi-tenant registry.
 
+pub mod http_idempotency;
 pub mod migrations;
 pub mod projections;
 pub mod recovery;
 pub mod registry;
 pub mod sqlite_pool;
 
+pub use http_idempotency::{HttpIdempotencyClaim, HttpIdempotencyResponse, HttpIdempotencyScope};
 pub use migrations::{
-    AppliedMigration, LATEST_SCHEMA_VERSION, MIGRATION_V1_SQL, MIGRATION_V2_SQL, MIGRATION_V3_SQL,
-    MIGRATIONS, Migration, applied_migrations, apply_custom_migration, current_schema_version,
-    run_migrations,
+    AppliedMigration, LATEST_SCHEMA_VERSION, MIGRATION_HTTP_IDEMPOTENCY_SQL, MIGRATION_V1_SQL,
+    MIGRATION_V2_SQL, MIGRATION_V3_SQL, MIGRATIONS, Migration, applied_migrations,
+    apply_custom_migration, current_schema_version, run_migrations,
 };
 pub use projections::{
     BankLineRow, CadFitRuleRow, CadFitRunRow, CompanyProjectionRow, DocumentRow, DrawingBalloonRow,

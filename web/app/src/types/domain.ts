@@ -525,6 +525,29 @@ export interface TenantSummary {
   has_hana_sandbox?: boolean;
 }
 
+export interface VerificationCheck {
+  id: string;
+  label: string;
+  passed: boolean;
+  summary: string;
+  count: number;
+  issues: string[];
+}
+
+export interface WorkspaceVerificationReport {
+  passed: boolean;
+  company_code: string;
+  company_name: string;
+  currency: string;
+  verified_at: string;
+  bomcad_version: string;
+  event_count: number;
+  latest_seq: number;
+  closed_periods: string[];
+  audit_digest_sha256: string;
+  checks: VerificationCheck[];
+}
+
 export const MASTER_ENTITY_KINDS = [
   { slug: "companies", label: "Companies", group: "Organization" },
   { slug: "plants", label: "Plants", group: "Organization" },

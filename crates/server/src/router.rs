@@ -412,6 +412,25 @@ impl RouteTable {
                     Ok(ctx) => ctx,
                     Err(err) => return err.into_response(),
                 };
+                if crate::idempotency::is_mutating_method(&parts.method)
+                    && let Some((db, actor_id)) = G::idempotency_scope(&ctx)
+                {
+                    let key = match crate::idempotency::extract_idempotency_key(&parts.headers) {
+                        Ok(k) => k,
+                        Err(err) => return err.into_response(),
+                    };
+                    if let Some(key) = key {
+                        let req = Request::from_parts(parts, body);
+                        return crate::idempotency::run_idempotent(
+                            db,
+                            actor_id,
+                            key,
+                            req,
+                            move |rebuilt_req| handler.invoke(ctx, app, rebuilt_req),
+                        )
+                        .await;
+                    }
+                }
                 let req = Request::from_parts(parts, body);
                 handler.invoke(ctx, app, req).await
             })

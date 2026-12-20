@@ -5,18 +5,19 @@
 Bomcad splits business-rule assurance into two layers:
 
 1. **Zero-dependency Verified Kernel ([crates/erp-kernel](../crates/erp-kernel/src/lib.rs)).**
-   Eight pure integer modules hold the invariant accounting, inventory, allocation, and
-   shop-floor laws: multi-currency double-entry balance, proportional allocation and
-   banker's rounding, arbitrary-length FIFO layer depletion, credit and deposit settlement,
-   check void lifecycle, fiscal period finality, reciprocal intercompany elimination, and
-   shop-floor operation flow with APS transfer-batch bounds.
+   Nine pure integer modules hold the invariant accounting, inventory, reservation, allocation,
+   and shop-floor laws: multi-currency double-entry balance, proportional allocation and
+   banker's rounding, arbitrary-length FIFO layer depletion, stock reservation and
+   available-to-promise conservation, credit and deposit settlement, check void lifecycle,
+   fiscal period finality, reciprocal intercompany elimination, and shop-floor operation flow
+   with APS transfer-batch bounds.
    - Zero external crate dependencies (`#![forbid(unsafe_code)]`).
-   - Verified directly by `verus --no-cheating` (191 verification conditions, 0 errors).
+   - Verified directly by `verus --no-cheating` (207 verification conditions, 0 errors).
    - Exports proof-carrying types with private fields (`BalancedPosting`, `AllocatedShares`,
-     `CumulativeShares`, `FifoDepletion`, `CreditApplication`, `DepositAllocation`,
-     `DepositReplay`, `VoidPostingBatch`, `EliminationOffset`, `ConfirmedOpSlot`,
-     `TransferredOpSlot`, `ExpandedLotSupply`, `OverlapSplit`) so outer crates cannot forge
-     or silently discard verified transitions.
+     `CumulativeShares`, `FifoDepletion`, `StockAvailability`, `CreditApplication`,
+     `DepositAllocation`, `DepositReplay`, `VoidPostingBatch`, `EliminationOffset`,
+     `ConfirmedOpSlot`, `TransferredOpSlot`, `ExpandedLotSupply`, `OverlapSplit`) so outer
+     crates cannot forge or silently discard verified transitions.
    - No other crate carries `verus_only` annotations.
 
 2. **Outer-shell assurances (plain Rust engines, SQLite, and Lean 4 oracles).**
@@ -31,11 +32,22 @@ Bomcad splits business-rule assurance into two layers:
    - **Independent Lean 4 models (`proofs/*.lean`):** 6 models prove 87 theorems across
      arbitrary finite histories and emit executable JSON traces compared against Bomcad's
      public APIs in 12 `agrees_with_lean` harnesses.
-   - **Randomized differential fuzzing (`proptest`):** 6 test suites hammer the real
-     `Decimal` + SQLite shell against the kernel and reference oracles across random
-     action histories, including bank reconciliation, period close/reopen/reversals,
-     mid-transaction SQLite trigger faults, competing-writer close races, zero-write on
-     rejection, GL reconciliation, and database reopen with full projection rebuild.
+   - **HTTP `Idempotency-Key` retry protection (`crates/platform-db`, `crates/server`):**
+     Every mutating tenant route (`POST`, `PUT`, `PATCH`, `DELETE`) claims keys atomically in
+     SQLite (`http_idempotency_keys`) after authentication: identical retries replay the saved
+     response (`Idempotency-Replayed: true`), mismatched bodies or concurrent in-flight
+     duplicates return `409 Conflict`, and server `5xx` errors release the slot.
+   - **Live workspace verification (`crates/books/src/verify.rs`, `GET /api/tenants/{tenant}/verify`,
+     `bomcad verify`, and `Verify books` in the UI):** Replays a company's live `workspace.sqlite`
+     through `erp-kernel` (journals, trial balance, closed periods & checkpoint SHA-256 hashes,
+     inventory/reservations, customer deposits, and AP/AR subledgers) and produces a deterministic
+     SHA-256 audit digest plus printable CPA summary.
+   - **Randomized differential, race, and retry fuzzing (`proptest`):** 8 test suites hammer
+     the real `Decimal`, SQLite, and HTTP shells against the kernel and reference oracles across
+     random histories, including competing-clerk stock reservation races, HTTP retry storms,
+     bank reconciliation, period close/reopen/reversals, mid-transaction SQLite trigger faults,
+     competing-writer close races, zero-write on rejection, GL reconciliation, and database
+     reopen with full projection rebuild.
    - **Anti-theater CI enforcement ([scripts/verify_kernel.py](../scripts/verify_kernel.py),
      [.github/workflows/verify-kernel.yml](../.github/workflows/verify-kernel.yml)):**
      verifies Verus `--no-cheating`, Lean `-DwarningAsError=true` with zero `sorry`/`axiom`,
@@ -57,6 +69,8 @@ the `Decimal`, currency, storage, and concurrency boundaries outside integer ari
 | Do debits equal credits in every currency? | [Accounting](Accounting.lean) preserves statement balance across dated postings and reversals. | [journal.rs](../crates/erp-kernel/src/journal.rs): multi-currency balance, overflow checks, reversal conservation (`BalancedPosting`). | Enforced at `InMemoryEventStore`, `JsonlSqliteStore`, and `TenantDb` append boundaries; [kernel_differential.rs](../crates/erp-core/tests/kernel_differential.rs) fuzzes random multi-currency entries and 1-unit perturbations. |
 | Which line gets the last penny or unit? | — | [allocation.rs](../crates/erp-kernel/src/allocation.rs): exact remainder reconciliation and cumulative banker's rounding (`AllocatedShares`, `CumulativeShares`). | [allocation/mod.rs](../crates/erp-core/src/allocation/mod.rs) supplies exact `BigUint` weights and tie-breaking; [kernel_differential.rs](../crates/erp-core/tests/kernel_differential.rs) fuzzes trailing-zero scales (`2.0`, `2.00`), fractions, JPY/USD/KWD. |
 | What cost leaves the warehouse on FIFO issue? | [Operations](Operations.lean) proves arbitrary-length FIFO layer quantity and value conservation. | [fifo.rs](../crates/erp-kernel/src/fifo.rs): oldest-first depletion, exact qty/value conservation, zero residual value on exhausted layers (`FifoDepletion`). | Wired into [ledger/src/service.rs](../crates/ledger/src/service.rs); [fifo_differential.rs](../crates/ledger/tests/fifo_differential.rs) fuzzes random receipts/issues/over-issues against the kernel and `StockLedger::reconcile`, alongside 8-step `fifo_agrees_with_lean`. |
+| Can two clerks promise the same last unit on the shelf? | — | [reservation.rs](../crates/erp-kernel/src/reservation.rs): `reserved <= on_hand`, `available = on_hand - reserved`, atomic reserve/release/issue/fulfill transitions (`StockAvailability`). | Wired fail-closed into [ledger/src/projection.rs](../crates/ledger/src/projection.rs) and [ledger/src/service.rs](../crates/ledger/src/service.rs); [reservation_differential.rs](../crates/ledger/tests/reservation_differential.rs) fuzzes random state sequences and runs competing 3-clerk SQLite races. |
+| Can a retried HTTP request double-post a journal or payment? | — | — | Atomic SQLite `http_idempotency_keys` claim + replay in [platform-db/src/http_idempotency.rs](../crates/platform-db/src/http_idempotency.rs) and [server/src/idempotency.rs](../crates/server/src/idempotency.rs); [idempotency_tests.rs](../crates/server/tests/idempotency_tests.rs) covers restart replay, payload mismatch, 8-way concurrent storms, and randomized retry schedules. |
 | Can this check be voided? | [Checks](Checks.lean) preserves bank and bill balances and rejects backdated overlap. | [checks.rs](../crates/erp-kernel/src/checks.rs): void decision state machine and atomic event batch order (`VoidPostingBatch`). | [35 check steps](../crates/books/src/checks/tests/void.rs) compare Books against Lean with reopen and rebuild, alongside competing-writer and interrupted-posting SQLite tests. |
 | How much of a vendor bill or credit remains? | [Payables](Payables.lean) bounds spending and preserves net debt across finite histories. | [settlement.rs](../crates/erp-kernel/src/settlement.rs): credit settlement bounds and net debt conservation (`CreditApplication`). | [74 steps](../crates/books/src/purchasing/payables.rs) compare Books/Finance against Lean; [books_differential.rs](../crates/books/tests/books_differential.rs) fuzzes random bill/payment/credit SQLite histories with reopen and projection rebuild. |
 | Can a customer reuse a deposit? | [Accounting](Accounting.lean) exhausts a spent advance and preserves net balances. | [settlement.rs](../crates/erp-kernel/src/settlement.rs): deposit availability, allocation, replay, and overspend rejection (`DepositAllocation`, `DepositReplay`). | Wired fail-closed in [builds_sales.rs](../crates/books/src/builds_sales.rs); [books_differential.rs](../crates/books/tests/books_differential.rs) fuzzes random recognitions and verifies tampered overspends fail closed. |
@@ -86,8 +100,11 @@ with Rust `1.100.1` and [Lean](https://github.com/leanprover/lean4/releases) `4.
 # Fast check (~7s): Verus --no-cheating + Lean 4 + anti-theater wiring audit
 python3 scripts/verify_kernel.py
 
-# Full check: also runs all 12 agrees_with_lean harnesses, 6 differential fuzzers, and financial Clippy
+# Full check: also runs all 12 agrees_with_lean harnesses, 8 differential/retry suites, workspace verify, and financial Clippy
 python3 scripts/verify_kernel.py --with-rust
+
+# Live workspace integrity check (exit 0 when every check ties out, 1 on any issue)
+bomcad verify /path/to/workspace.sqlite --json
 
 # On-demand mutation check: mutates 18 outer-shell guards and verifies each fails a test
 python3 scripts/mutate_chokepoints.py

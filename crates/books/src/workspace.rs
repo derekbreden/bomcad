@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -136,6 +137,39 @@ impl BooksWorkspace {
             Some(record) => CompanyDetails::from_record(record),
             None => CompanyDetails::unrecorded(&CompanyCode::new(code)),
         };
+        Ok(Self { db, attachments_dir, details, business_profile })
+    }
+
+    /// Opens `company`'s books without modifying schema, seeding accounts, or creating directories.
+    pub fn open_read_only(db: Arc<TenantDb>, company: CompanyCode) -> ErpResult<Self> {
+        let code = company.as_str().trim();
+        if code.is_empty() {
+            return Err(ErpError::Validation("Choose a company to open its books.".into()));
+        }
+        let record = db.with_reader(|conn| {
+            let has_master: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'master_entities' LIMIT 1",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !has_master {
+                return Ok(None);
+            }
+            Ok(MasterStore::get::<CompanyRecord>(conn, code)?.map(|stored| stored.data))
+        })?;
+        let business_profile = record.as_ref().map(|r| r.business_profile);
+        let details = match record {
+            Some(record) => CompanyDetails::from_record(record),
+            None => CompanyDetails::unrecorded(&CompanyCode::new(code)),
+        };
+        let attachments_dir = db
+            .path()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("attachments"))
+            .unwrap_or_else(|| PathBuf::from("attachments"));
         Ok(Self { db, attachments_dir, details, business_profile })
     }
 

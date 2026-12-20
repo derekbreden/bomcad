@@ -49,4 +49,5 @@ uuid.workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 jsonschema.workspace = true
+proptest.workspace = true
 tempfile.workspace = true

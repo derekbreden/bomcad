@@ -45,6 +45,7 @@ import { exportRowsToCsv, printLedgerTable } from "./components/booksExportUtils
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
 import { LoadErrorBanner } from "./components/LoadErrorBanner";
 import { CompanyTaxInfoModal, TaxYearSelect } from "./components/CompanyTaxInfoModal";
+import { VerifyBooksDrawer } from "./components/VerifyBooksDrawer";
 import { useAccountantPackage } from "./components/AccountantPackage";
 import { formatReportDates, useReportPeriod } from "./reportPeriod";
 import {
@@ -1050,6 +1051,7 @@ function CompanyReports() {
   const sample = orchard.books;
   const [trace, setTrace] = useState<AccountTrace | null>(null);
   const [taxInfoOpen, setTaxInfoOpen] = useState(false);
+  const [verifyBooksOpen, setVerifyBooksOpen] = useState(false);
   type ReportTabId =
     | "counter-sales"
     | "pnl"
@@ -2706,6 +2708,18 @@ function CompanyReports() {
           </button>}
           </>
           )}
+          {!sample && reportTab !== "cpa-close" && !nothingRecorded && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setVerifyBooksOpen(true)}
+              data-testid="books-verify-btn"
+              title="Replay journals, stock layers, deposits, and closed periods from the ledger"
+            >
+              <ShieldCheck size={13} />
+              <span>Verify books</span>
+            </button>
+          )}
           {!sample && reportTab !== "cpa-close" && caps.can_export_financials && !nothingRecorded && (
             <button
               type="button"
@@ -2911,6 +2925,17 @@ function CompanyReports() {
                   >
                     <Building2 size={13} />
                     <span>{isAgFarm ? "Farm tax info" : "Company tax info"}</span>
+                  </button>
+                )}
+                {!sample && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setVerifyBooksOpen(true)}
+                    data-testid="cpa-verify-books-btn"
+                  >
+                    <ShieldCheck size={13} />
+                    <span>Verify books</span>
                   </button>
                 )}
                 {caps.can_export_financials && (
@@ -6017,6 +6042,13 @@ function CompanyReports() {
       </DrawerModal>
 
       <CompanyTaxInfoModal open={taxInfoOpen} onClose={() => setTaxInfoOpen(false)} />
+      <VerifyBooksDrawer
+        open={verifyBooksOpen}
+        onClose={() => setVerifyBooksOpen(false)}
+        tenant={activeTenant}
+        company={activeCompany}
+        companyName={companyName}
+      />
     </>
   );
 }

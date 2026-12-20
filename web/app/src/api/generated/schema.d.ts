@@ -5420,6 +5420,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Verify ledger balances, period locks, checkpoint hashes, stock layers, deposits, and subledgers */
+        get: operations["verify_tenant_workspace"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/webhooks/{provider}": {
         parameters: {
             query?: never;
@@ -8430,6 +8447,14 @@ export type components = {
             plant: string;
             qty?: string;
         };
+        VerificationCheck: {
+            count: number;
+            id: string;
+            issues: string[];
+            label: string;
+            passed: boolean;
+            summary: string;
+        };
         VerifyCloseCapaBody: {
             company?: string;
             effective?: boolean;
@@ -8490,6 +8515,21 @@ export type components = {
             remnant_id?: string;
             return_date?: string;
             unit_cost_per_in?: unknown;
+        };
+        WorkspaceVerificationReport: {
+            audit_digest_sha256: string;
+            bomcad_version: string;
+            checks: components["schemas"]["VerificationCheck"][];
+            closed_periods: string[];
+            company_code: string;
+            company_name: string;
+            currency: string;
+            /** Format: uint64 */
+            event_count: number;
+            /** Format: uint64 */
+            latest_seq: number;
+            passed: boolean;
+            verified_at: string;
         };
     };
     responses: never;
@@ -22479,6 +22519,41 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["DeletedReply"];
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    verify_tenant_workspace: {
+        parameters: {
+            query?: {
+                company?: string;
+            };
+            header?: never;
+            path: {
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["WorkspaceVerificationReport"];
                     };
                 };
             };

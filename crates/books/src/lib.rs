@@ -23,6 +23,7 @@ pub mod receipts;
 pub mod reports;
 pub mod tax_payroll;
 pub mod types;
+pub mod verify;
 pub mod workspace;
 
 pub use accounts::*;
@@ -40,6 +41,7 @@ pub use receipts::*;
 pub use reports::*;
 pub use tax_payroll::*;
 pub use types::*;
+pub use verify::*;
 pub use workspace::*;
 
 #[cfg(test)]

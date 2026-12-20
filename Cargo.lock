@@ -409,6 +409,7 @@ name = "bomcad"
 version = "2.4.44"
 dependencies = [
  "anyhow",
+ "bomcad-books",
  "bomcad-compliance",
  "bomcad-configurator",
  "bomcad-erp-core",
@@ -1328,6 +1329,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "jsonschema",
+ "proptest",
  "rusqlite",
  "rust_decimal",
  "serde",

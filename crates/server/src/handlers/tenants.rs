@@ -12,6 +12,7 @@ use bomcad_auth::{
     AVAILABLE_MEMBER_ROLES, GrantMemberInput, GrantMemberOutcome, MemberError, TenantMemberView,
     UpdateMemberInput,
 };
+use bomcad_books::WorkspaceVerificationReport;
 use bomcad_erp_core::{Actor, CompanyCode, Currency, EventStore, Permission, PlantId, Role};
 use bomcad_master::BusinessProfile;
 use bomcad_platform_db::{TenantHealthStats, validate_tenant_slug};
@@ -518,6 +519,42 @@ pub async fn seed_sample(
     })
 }
 
+#[derive(Debug, Deserialize)]
+pub struct VerifyWorkspaceQuery {
+    #[serde(default)]
+    pub company: Option<String>,
+}
+
+pub async fn verify_workspace(
+    ctx: TenantContext,
+    QueryParams(params): QueryParams<VerifyWorkspaceQuery>,
+) -> ApiResult<WorkspaceVerificationReport> {
+    let requested = params
+        .company
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompanyCode::new)
+        .or_else(|| ctx.actor().allowed_companies.first().cloned());
+    if let Some(ref company) = requested
+        && !ctx.actor().can_access_scope(company, None)
+    {
+        return Err(ApiError::forbidden(
+            "FORBIDDEN",
+            format!("company '{company}' is outside caller scope"),
+        ));
+    }
+    let report = bomcad_books::verify_tenant_db(&ctx.db, requested.as_ref())?;
+    let resolved = CompanyCode::new(&report.company_code);
+    if !ctx.actor().can_access_scope(&resolved, None) {
+        return Err(ApiError::forbidden(
+            "FORBIDDEN",
+            format!("company '{resolved}' is outside caller scope"),
+        ));
+    }
+    Ok(ApiOk::ok(report).with_tenant(ctx.tenant()))
+}
+
 pub async fn get_overview(
     ctx: TenantContext,
     QueryParams(params): QueryParams<TenantOverviewParams>,
@@ -536,6 +573,12 @@ pub async fn stream_events(ctx: TenantContext) -> Result<SseReply, ApiError> {
         ctx.subscribe_events(),
         ctx.actor().clone(),
     ))
+}
+
+impl QuerySchema for VerifyWorkspaceQuery {
+    fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
+        vec![qp_str(reg, "company")]
+    }
 }
 
 impl QuerySchema for TenantOverviewParams {

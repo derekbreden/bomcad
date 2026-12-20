@@ -4053,13 +4053,42 @@ impl LedgerService {
             m.lot_id.clone(),
             m.serial_no.clone(),
         );
-        let avail = ledger.available(&key);
-        if avail < base_qty.value {
-            return Err(ErpError::Validation(format!(
-                "insufficient available stock to reserve for part '{}': available={}, requested={}",
-                m.part_id, avail, base_qty.value
-            )));
-        }
+        let on_hand = ledger.on_hand(&key);
+        let reserved = ledger.reserved(&key);
+        let avail = ledger
+            .position(&key)
+            .map(|p| p.verified_available())
+            .transpose()?
+            .unwrap_or(Decimal::ZERO);
+        let scale = on_hand
+            .normalize()
+            .scale()
+            .max(reserved.normalize().scale())
+            .max(base_qty.value.normalize().scale());
+        let next = bomcad_erp_kernel::reservation::reserve(
+            dec_to_u128(on_hand, scale, "reserve on_hand", m.part_id.as_str())?,
+            dec_to_u128(reserved, scale, "reserve reserved", m.part_id.as_str())?,
+            dec_to_u128(base_qty.value, scale, "reserve qty", m.part_id.as_str())?,
+        )
+        .map_err(|err| match err {
+            bomcad_erp_kernel::reservation::ReservationError::ZeroQuantity => {
+                ErpError::Validation(format!("reserve quantity must be positive for part '{}'", m.part_id))
+            }
+            bomcad_erp_kernel::reservation::ReservationError::CorruptState { .. } => {
+                ErpError::Validation(format!(
+                    "corrupt reservation state for part '{}': reserved={} exceeds on_hand={}",
+                    m.part_id, reserved, on_hand
+                ))
+            }
+            bomcad_erp_kernel::reservation::ReservationError::InsufficientAvailable { .. }
+            | bomcad_erp_kernel::reservation::ReservationError::InsufficientReserved { .. } => {
+                ErpError::Validation(format!(
+                    "insufficient available stock to reserve for part '{}': available={}, requested={}",
+                    m.part_id, avail, base_qty.value
+                ))
+            }
+        })?;
+        debug_assert!(next.reserved() <= next.on_hand() && next.available() == next.on_hand() - next.reserved());
 
         let res_delta = ReservationDelta {
             stock_key: key.clone(),
@@ -4119,13 +4148,37 @@ impl LedgerService {
             m.lot_id.clone(),
             m.serial_no.clone(),
         );
+        let on_hand = ledger.on_hand(&key);
         let currently_reserved = ledger.reserved(&key);
-        if currently_reserved < base_qty.value {
-            return Err(ErpError::Validation(format!(
-                "cannot unreserve {} for part '{}': only {} reserved",
-                base_qty.value, m.part_id, currently_reserved
-            )));
-        }
+        let scale = on_hand
+            .normalize()
+            .scale()
+            .max(currently_reserved.normalize().scale())
+            .max(base_qty.value.normalize().scale());
+        let next = bomcad_erp_kernel::reservation::release(
+            dec_to_u128(on_hand, scale, "unreserve on_hand", m.part_id.as_str())?,
+            dec_to_u128(currently_reserved, scale, "unreserve reserved", m.part_id.as_str())?,
+            dec_to_u128(base_qty.value, scale, "unreserve qty", m.part_id.as_str())?,
+        )
+        .map_err(|err| match err {
+            bomcad_erp_kernel::reservation::ReservationError::ZeroQuantity => {
+                ErpError::Validation(format!("unreserve quantity must be positive for part '{}'", m.part_id))
+            }
+            bomcad_erp_kernel::reservation::ReservationError::CorruptState { .. } => {
+                ErpError::Validation(format!(
+                    "corrupt reservation state for part '{}': reserved={} exceeds on_hand={}",
+                    m.part_id, currently_reserved, on_hand
+                ))
+            }
+            bomcad_erp_kernel::reservation::ReservationError::InsufficientReserved { .. }
+            | bomcad_erp_kernel::reservation::ReservationError::InsufficientAvailable { .. } => {
+                ErpError::Validation(format!(
+                    "cannot unreserve {} for part '{}': only {} reserved",
+                    base_qty.value, m.part_id, currently_reserved
+                ))
+            }
+        })?;
+        debug_assert!(next.reserved() <= next.on_hand());
 
         let res_delta = ReservationDelta {
             stock_key: key.clone(),
@@ -5245,6 +5298,22 @@ fn compute_receipt_valuation_from_total(
     })
 }
 
+fn dec_to_u128(d: Decimal, scale: u32, label: &str, part_id: &str) -> ErpResult<u128> {
+    let norm = d.normalize();
+    if norm.is_sign_negative() {
+        return Err(ErpError::Validation(format!(
+            "negative {label} ({d}) for part '{part_id}'"
+        )));
+    }
+    let factor = 10u128.checked_pow(scale - norm.scale()).ok_or_else(|| {
+        ErpError::Validation(format!("{label} scale overflow for '{part_id}'"))
+    })?;
+    norm.mantissa()
+        .unsigned_abs()
+        .checked_mul(factor)
+        .ok_or_else(|| ErpError::Validation(format!("{label} numeric overflow for '{part_id}'")))
+}
+
 fn deplete_stock(
     ledger: &StockLedger,
     source_key: &StockKey,
@@ -5301,12 +5370,24 @@ fn deplete_stock(
         } else {
             qty_base
         };
-        if pos.reserved < res_consume {
-            return Err(ErpError::Validation(format!(
+        let scale = pos
+            .on_hand
+            .normalize()
+            .scale()
+            .max(pos.reserved.normalize().scale())
+            .max(res_consume.normalize().scale());
+        let next = bomcad_erp_kernel::reservation::fulfill_reserved(
+            dec_to_u128(pos.on_hand, scale, "fulfill on_hand", source_key.part_id.as_str())?,
+            dec_to_u128(pos.reserved, scale, "fulfill reserved", source_key.part_id.as_str())?,
+            dec_to_u128(res_consume, scale, "fulfill qty", source_key.part_id.as_str())?,
+        )
+        .map_err(|_| {
+            ErpError::Validation(format!(
                 "insufficient reserved stock for part '{}': reserved={}, requested={}",
                 source_key.part_id, pos.reserved, qty_base
-            )));
-        }
+            ))
+        })?;
+        debug_assert!(next.reserved() <= next.on_hand());
         reservation_deltas.push(ReservationDelta {
             stock_key: source_key.clone(),
             reserved_delta: -res_consume,
@@ -5316,20 +5397,34 @@ fn deplete_stock(
             valuation_method: pos.valuation_method,
         });
     } else if source_key.bucket.can_reserve() {
-        let avail = pos.available();
+        let avail = pos.verified_available()?;
         let within_dust = allow_uom_dust && (avail - qty_base).abs() <= UOM_DUST_TOLERANCE;
-        if avail < qty_base && !within_dust {
-            return Err(ErpError::Validation(format!(
-                "insufficient available stock for part '{}' in {:?} at {}/{}: available={} (on_hand={}, reserved={}), requested={}",
-                source_key.part_id,
-                source_key.bucket,
-                source_key.plant,
-                source_key.storage_location,
-                avail,
-                pos.on_hand,
-                pos.reserved,
-                qty_base
-            )));
+        if !within_dust {
+            let scale = pos
+                .on_hand
+                .normalize()
+                .scale()
+                .max(pos.reserved.normalize().scale())
+                .max(qty_base.normalize().scale());
+            let next = bomcad_erp_kernel::reservation::issue_unreserved(
+                dec_to_u128(pos.on_hand, scale, "issue on_hand", source_key.part_id.as_str())?,
+                dec_to_u128(pos.reserved, scale, "issue reserved", source_key.part_id.as_str())?,
+                dec_to_u128(qty_base, scale, "issue qty", source_key.part_id.as_str())?,
+            )
+            .map_err(|_| {
+                ErpError::Validation(format!(
+                    "insufficient available stock for part '{}' in {:?} at {}/{}: available={} (on_hand={}, reserved={}), requested={}",
+                    source_key.part_id,
+                    source_key.bucket,
+                    source_key.plant,
+                    source_key.storage_location,
+                    avail,
+                    pos.on_hand,
+                    pos.reserved,
+                    qty_base
+                ))
+            })?;
+            debug_assert!(next.reserved() <= next.on_hand());
         }
     }
 
@@ -5355,24 +5450,6 @@ fn deplete_stock(
                 .iter()
                 .map(|l| l.remaining_value.normalize().scale())
                 .fold(dp, u32::max);
-            let dec_to_u128 = |d: Decimal, scale: u32, label: &str| -> ErpResult<u128> {
-                let norm = d.normalize();
-                if norm.is_sign_negative() {
-                    return Err(ErpError::Validation(format!(
-                        "negative {label} ({d}) on FIFO layer for part '{}'",
-                        source_key.part_id
-                    )));
-                }
-                let factor = 10u128.checked_pow(scale - norm.scale()).ok_or_else(|| {
-                    ErpError::Validation(format!("{label} scale overflow for '{}'", source_key.part_id))
-                })?;
-                norm.mantissa()
-                    .unsigned_abs()
-                    .checked_mul(factor)
-                    .ok_or_else(|| {
-                        ErpError::Validation(format!("{label} numeric overflow for '{}'", source_key.part_id))
-                    })
-            };
             let u128_to_dec = |units: u128, scale: u32, label: &str| -> ErpResult<Decimal> {
                 let m = i128::try_from(units).map_err(|_| {
                     ErpError::Validation(format!("{label} numeric overflow for '{}'", source_key.part_id))
@@ -5382,12 +5459,12 @@ fn deplete_stock(
                     .map_err(|e| ErpError::Validation(format!("{label} decimal overflow: {e}")))
             };
 
-            let req_u = dec_to_u128(qty_base, qty_scale, "FIFO request quantity")?;
+            let req_u = dec_to_u128(qty_base, qty_scale, "FIFO request quantity", source_key.part_id.as_str())?;
             let mut kernel_layers = Vec::with_capacity(active_layers.len());
             for layer in &active_layers {
                 kernel_layers.push(FifoLayer {
-                    qty: dec_to_u128(layer.remaining_qty, qty_scale, "FIFO layer quantity")?,
-                    value: dec_to_u128(layer.remaining_value, val_scale, "FIFO layer value")?,
+                    qty: dec_to_u128(layer.remaining_qty, qty_scale, "FIFO layer quantity", source_key.part_id.as_str())?,
+                    value: dec_to_u128(layer.remaining_value, val_scale, "FIFO layer value", source_key.part_id.as_str())?,
                 });
             }
 

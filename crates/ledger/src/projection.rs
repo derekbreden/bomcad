@@ -5,8 +5,9 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
-    AccountCode, CompanyCode, Currency, ErpResult, EventEnvelope, EventFilter, EventId, EventStore,
-    JournalEntry, LotId, PartId, PlantId, SerialNo, StorageLocation, Unit, WbsId, accounts,
+    AccountCode, CompanyCode, Currency, ErpError, ErpResult, EventEnvelope, EventFilter, EventId,
+    EventStore, JournalEntry, LotId, PartId, PlantId, SerialNo, StorageLocation, Unit, WbsId,
+    accounts,
 };
 
 use crate::remnants::{
@@ -35,12 +36,47 @@ pub struct StockPosition {
 }
 
 impl StockPosition {
-    pub fn available(&self) -> Decimal {
-        if self.key.bucket.can_issue_or_deliver() {
-            (self.on_hand - self.reserved).max(Decimal::ZERO)
-        } else {
-            Decimal::ZERO
+    /// Verifies `reserved <= on_hand` through `bomcad_erp_kernel::reservation::available`
+    /// and returns exact available-to-promise quantity, failing closed on corrupt state.
+    pub fn verified_available(&self) -> ErpResult<Decimal> {
+        if !self.key.bucket.can_issue_or_deliver() {
+            return Ok(Decimal::ZERO);
         }
+        let oh = self.on_hand.normalize();
+        let res = self.reserved.normalize();
+        if oh < Decimal::ZERO || res < Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "corrupt negative stock balance for '{}': on_hand={}, reserved={}",
+                self.key.part_id, self.on_hand, self.reserved
+            )));
+        }
+        let scale = oh.scale().max(res.scale());
+        let to_u = |d: Decimal| -> ErpResult<u128> {
+            let factor = 10u128.checked_pow(scale - d.scale()).ok_or_else(|| {
+                ErpError::Validation(format!("stock quantity scale overflow for '{}'", self.key.part_id))
+            })?;
+            d.mantissa().unsigned_abs().checked_mul(factor).ok_or_else(|| {
+                ErpError::Validation(format!("stock quantity overflow for '{}'", self.key.part_id))
+            })
+        };
+        let state = bomcad_erp_kernel::reservation::available(to_u(oh)?, to_u(res)?).map_err(|_| {
+            ErpError::Validation(format!(
+                "corrupt reservation state for '{}': reserved ({}) exceeds on_hand ({})",
+                self.key.part_id, self.reserved, self.on_hand
+            ))
+        })?;
+        debug_assert_eq!(state.on_hand(), to_u(oh).unwrap_or(0));
+        debug_assert_eq!(state.reserved(), to_u(res).unwrap_or(0));
+        let avail_i128 = i128::try_from(state.available()).map_err(|_| {
+            ErpError::Validation(format!("available stock overflow for '{}'", self.key.part_id))
+        })?;
+        Decimal::try_from_i128_with_scale(avail_i128, scale).map_err(|err| {
+            ErpError::Validation(format!("available stock decimal error for '{}': {err}", self.key.part_id))
+        })
+    }
+
+    pub fn available(&self) -> Decimal {
+        self.verified_available().unwrap_or(Decimal::ZERO)
     }
 
     pub fn total_value(&self) -> Decimal {

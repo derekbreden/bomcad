@@ -33,6 +33,7 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/seed-sample", post(tenants::seed_sample), gate::signed_in_human(), doc("tenants", "seed_sample_tenant", "Provision a seeded sample workspace vault"))
         .route("/api/tenants/{tenant}", get(tenants::get_tenant), gate::tenant_read(), doc("tenants", "get_tenant", "Get tenant health and profile summary"))
         .route("/api/tenants/{tenant}/overview", get(tenants::get_overview), gate::tenant_read(), doc("tenants", "get_tenant_overview", "Cross-domain live tenant overview metrics"))
+        .route("/api/tenants/{tenant}/verify", get(tenants::verify_workspace), gate::tenant_read(), doc("tenants", "verify_tenant_workspace", "Verify ledger balances, period locks, checkpoint hashes, stock layers, deposits, and subledgers"))
         .route("/api/tenants/{tenant}/events", get(tenants::stream_events), gate::tenant_read(), doc("tenants", "stream_tenant_events", "Stream live Server-Sent Events for a tenant"))
         .route("/api/tenants/{tenant}/backup", get(tenants::download_backup), gate::tenant_human_any(tenants::BACKUP_DOWNLOAD_PERMS), doc("tenants", "download_tenant_backup", "Download a portable tenant backup archive"))
         .route("/api/tenants/{tenant}/backups/restore", post(tenants::restore_backup), gate::tenant_admin(), doc("tenants", "restore_tenant_backup", "Restore a tenant vault in place from a backup archive"))

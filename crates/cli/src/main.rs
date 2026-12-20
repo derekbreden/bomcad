@@ -12,6 +12,7 @@ mod project;
 mod sandbox;
 mod say;
 mod tools;
+mod verify;
 
 use anyhow::{Context, Result, bail};
 use bomcad_query::Query;
@@ -184,6 +185,8 @@ enum Action {
     Migrate(migrate::MigrateArgs),
     /// Import and inspect SAP HANA SQL full-copy production sandboxes.
     Sandbox(sandbox::SandboxArgs),
+    /// Verify a workspace's ledger balances, closed periods, checkpoint hashes, stock layers, deposits, and subledgers.
+    Verify(verify::VerifyArgs),
     /// The resident daemon's state, if one is running.
     Status,
     /// Stop the resident daemon.
@@ -480,6 +483,9 @@ fn run() -> Result<i32> {
                 started,
             );
         }
+        Action::Verify(verify_args) => {
+            return verify::run_verify(verify_args, &cwd, args.root.as_deref(), args.json);
+        }
         other => other,
     };
     let start = match &args.root {
@@ -519,7 +525,7 @@ fn run() -> Result<i32> {
         config: args.config,
     };
     let query = match command {
-        Action::Migrate(_) | Action::Sandbox(_) => {
+        Action::Migrate(_) | Action::Sandbox(_) | Action::Verify(_) => {
             unreachable!("handled before --root canonicalize")
         }
         Action::Daemon => {

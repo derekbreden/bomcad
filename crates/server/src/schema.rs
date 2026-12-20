@@ -4,6 +4,7 @@ use bomcad_auth::{
     ApiTokenRecord, AuthMethod, GrantMemberInput, GrantMemberOutcome, TenantMemberView,
     UpdateMemberInput,
 };
+use bomcad_books::{VerificationCheck, WorkspaceVerificationReport};
 use bomcad_erp_core::{CapabilityMap, CompanyCode, PlantId, Role};
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -735,4 +736,27 @@ impl_object_schema!(GrantMemberOutcome, "MemberCreatedReply", {
 
 impl_object_schema!(MemberUpdatedReply, "MemberUpdatedReply", {
     "member": TenantMemberView,
+});
+
+impl_object_schema!(VerificationCheck, "VerificationCheck", {
+    "id": String,
+    "label": String,
+    "passed": bool,
+    "summary": String,
+    "count": usize,
+    "issues": Vec<String>,
+});
+
+impl_object_schema!(WorkspaceVerificationReport, "WorkspaceVerificationReport", {
+    "passed": bool,
+    "company_code": String,
+    "company_name": String,
+    "currency": String,
+    "verified_at": String,
+    "bomcad_version": String,
+    "event_count": u64,
+    "latest_seq": u64,
+    "closed_periods": Vec<String>,
+    "audit_digest_sha256": String,
+    "checks": Vec<VerificationCheck>,
 });

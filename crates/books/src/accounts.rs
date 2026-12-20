@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
+use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -774,9 +775,20 @@ pub fn resolve_account_by_role(
 /// populated (`ProfileOwned`), loads the tenant's canonical profile COA directly without
 /// silently overlaying `default_books_accounts()` (preventing cross-industry code collisions).
 pub fn load_accounts_catalog(ws: &BooksWorkspace) -> ErpResult<BTreeMap<AccountCode, BooksAccount>> {
-    let master_rows = ws
-        .store()
-        .with_reader(|conn| MasterStore::list_accounts(conn, ws.company().as_str(), true))?;
+    let master_rows = ws.store().with_reader(|conn| {
+        let has_accounts: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'master_accounts' LIMIT 1",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_accounts {
+            return Ok(Vec::new());
+        }
+        MasterStore::list_accounts(conn, ws.company().as_str(), true)
+    })?;
     let mut accounts_map: BTreeMap<AccountCode, BooksAccount> = if master_rows.is_empty() {
         default_books_accounts()
     } else {

@@ -1,0 +1,1024 @@
+//! Live workspace integrity verification.
+//!
+//! Replays a company's event log and checkpoints through `bomcad-erp-kernel`, `bomcad-finance`,
+//! `bomcad-ledger`, and Books subledgers, returning a deterministic SHA-256 audit digest and
+//! per-check findings.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use chrono::{NaiveDate, Utc};
+use rusqlite::{OptionalExtension, params};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use bomcad_erp_core::{
+    CompanyCode, ErpResult, EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod,
+    JournalEntry, PeriodStatus, apply_period_event, is_period_event_aggregate,
+    is_period_transition_event, period_closing_range,
+};
+use bomcad_ledger::StockLedger;
+use bomcad_platform_db::TenantDb;
+
+use crate::accounts::build_finance_engine;
+use crate::builds_sales::{
+    CustomerDepositRecognitionRecord, list_customer_deposits, list_customer_invoices,
+};
+use crate::purchasing::list_vendor_bills;
+use crate::types::fmt_money_2;
+use crate::workspace::{BooksWorkspace, sha256_hex};
+
+fn fmt_money_grouped(amount: Decimal) -> String {
+    let raw = fmt_money_2(amount);
+    let (sign, rest) = match raw.strip_prefix('-') {
+        Some(stripped) => ("-", stripped),
+        None => ("", raw.as_str()),
+    };
+    let (whole, frac) = match rest.split_once('.') {
+        Some((w, f)) => (w, Some(f)),
+        None => (rest, None),
+    };
+    let mut grouped = String::with_capacity(whole.len() + whole.len() / 3);
+    for (idx, ch) in whole.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let whole_grouped: String = grouped.chars().rev().collect();
+    match frac {
+        Some(f) => format!("{sign}{whole_grouped}.{f}"),
+        None => format!("{sign}{whole_grouped}"),
+    }
+}
+
+/// Result of one verification check against the live ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationCheck {
+    pub id: String,
+    pub label: String,
+    pub passed: bool,
+    pub summary: String,
+    pub count: usize,
+    pub issues: Vec<String>,
+}
+
+/// Complete verification summary for one company in a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceVerificationReport {
+    pub passed: bool,
+    pub company_code: String,
+    pub company_name: String,
+    pub currency: String,
+    pub verified_at: String,
+    pub bomcad_version: String,
+    pub event_count: u64,
+    pub latest_seq: u64,
+    pub closed_periods: Vec<String>,
+    pub audit_digest_sha256: String,
+    pub checks: Vec<VerificationCheck>,
+}
+
+#[derive(Debug)]
+struct StoredCheckpointRow {
+    period_year: i32,
+    period_num: u8,
+    cutoff_event_id: String,
+    state_hash: String,
+    state_json: String,
+}
+
+/// Verifies a company inside `db` in read-only mode. When `company` is omitted, uses the
+/// workspace's first known company (falling back to `"1000"` for an empty database).
+pub fn verify_tenant_db(
+    db: &Arc<TenantDb>,
+    company: Option<&CompanyCode>,
+) -> ErpResult<WorkspaceVerificationReport> {
+    let resolved = resolve_verify_company(db, company)?;
+    let ws = BooksWorkspace::open_read_only(Arc::clone(db), resolved)?;
+    verify_workspace(&ws)
+}
+
+/// Verifies every ledger, period lock, checkpoint hash, stock layer, deposit, and subledger
+/// invariant for `ws` without mutating the database.
+pub fn verify_workspace(ws: &BooksWorkspace) -> ErpResult<WorkspaceVerificationReport> {
+    let company = ws.company();
+    let details = ws.company_details();
+    let currency = details.currency.as_str().to_string();
+
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(company.clone()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq.unwrap_or(0));
+
+    let event_count = events.len() as u64;
+    let latest_seq = events
+        .last()
+        .and_then(|e| e.seq)
+        .unwrap_or_else(|| ws.store().latest_seq().unwrap_or(0));
+
+    let checkpoints = load_company_checkpoints(ws.store(), company)?;
+
+    let journal_check = check_journals(&events);
+    let trial_balance_check = check_trial_balance(ws, &currency);
+    let (periods_check, closed_periods) = check_closed_periods(&events, &checkpoints);
+    let inventory_check = check_inventory(company, &events, &currency);
+    let deposits_check = check_deposits(ws, &events, &currency);
+    let subledgers_check = check_subledgers(ws, &currency);
+
+    let checks = vec![
+        journal_check,
+        trial_balance_check,
+        periods_check,
+        inventory_check,
+        deposits_check,
+        subledgers_check,
+    ];
+    let passed = checks.iter().all(|c| c.passed);
+
+    let audit_digest_sha256 = compute_audit_digest(&DigestInput {
+        company_code: company.as_str(),
+        currency: &currency,
+        event_count,
+        latest_seq,
+        closed_periods: &closed_periods,
+        events: &events,
+        checkpoints: &checkpoints,
+        checks: &checks,
+    });
+
+    Ok(WorkspaceVerificationReport {
+        passed,
+        company_code: company.as_str().to_string(),
+        company_name: details.legal_name.clone(),
+        currency,
+        verified_at: Utc::now().to_rfc3339(),
+        bomcad_version: env!("CARGO_PKG_VERSION").to_string(),
+        event_count,
+        latest_seq,
+        closed_periods,
+        audit_digest_sha256,
+        checks,
+    })
+}
+
+fn resolve_verify_company(
+    db: &TenantDb,
+    requested: Option<&CompanyCode>,
+) -> ErpResult<CompanyCode> {
+    if let Some(code) = requested {
+        let trimmed = code.as_str().trim();
+        if !trimmed.is_empty() {
+            return Ok(CompanyCode::new(trimmed));
+        }
+    }
+    let known = db.known_companies()?;
+    if let Some(first) = known.into_iter().next() {
+        return Ok(first);
+    }
+    let from_events = db.with_reader(|conn| {
+        conn.query_row(
+            "SELECT company FROM events ORDER BY seq ASC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    })?;
+    if let Some(code) = from_events.filter(|s| !s.trim().is_empty()) {
+        return Ok(CompanyCode::new(code));
+    }
+    Ok(CompanyCode::new("1000"))
+}
+
+fn load_company_checkpoints(
+    db: &TenantDb,
+    company: &CompanyCode,
+) -> ErpResult<Vec<StoredCheckpointRow>> {
+    db.with_reader(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT period_year, period_num, cutoff_event_id, state_hash, state_json
+             FROM checkpoints
+             WHERE company = ?1
+             ORDER BY period_year ASC, period_num ASC",
+        )?;
+        let rows = stmt.query_map(params![company.as_str()], |r| {
+            Ok(StoredCheckpointRow {
+                period_year: r.get(0)?,
+                period_num: r.get(1)?,
+                cutoff_event_id: r.get(2)?,
+                state_hash: r.get(3)?,
+                state_json: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    })
+}
+
+fn check_journals(events: &[EventEnvelope]) -> VerificationCheck {
+    let mut count = 0usize;
+    let mut issues = Vec::new();
+
+    for ev in events {
+        if !matches!(ev.event_type.as_str(), "journal.posted" | "journal.reversed") {
+            continue;
+        }
+        count += 1;
+        let seq = ev.seq.unwrap_or(0);
+        match serde_json::from_value::<JournalEntry>(ev.payload.clone()) {
+            Ok(entry) => match entry.verify_balanced_posting() {
+                Ok((tx, func)) => {
+                    if tx.line_count() == 0
+                        || tx.currency_count() == 0
+                        || func.currency_count() == 0
+                    {
+                        issues.push(format!(
+                            "Entry {} (seq #{seq}) has no balanced lines",
+                            entry.id
+                        ));
+                    }
+                }
+                Err(err) => {
+                    issues.push(format!("Entry {} (seq #{seq}): {err}", entry.id));
+                }
+            },
+            Err(err) => {
+                issues.push(format!(
+                    "Unreadable journal payload on {} (seq #{seq}): {err}",
+                    ev.aggregate_id
+                ));
+            }
+        }
+    }
+
+    let passed = issues.is_empty();
+    let summary = if !passed {
+        format!("{} of {count} journal entries failed balance check", issues.len())
+    } else if count == 0 {
+        "No journal entries posted yet".to_string()
+    } else {
+        format!("All {count} journal entries balance to 0.00 in every currency")
+    };
+
+    VerificationCheck {
+        id: "journals".to_string(),
+        label: "Journal entries".to_string(),
+        passed,
+        summary,
+        count,
+        issues,
+    }
+}
+
+fn check_trial_balance(ws: &BooksWorkspace, currency: &str) -> VerificationCheck {
+    let engine = match build_finance_engine(ws) {
+        Ok(engine) => engine,
+        Err(err) => {
+            return VerificationCheck {
+                id: "trial_balance".to_string(),
+                label: "Trial balance".to_string(),
+                passed: false,
+                summary: "Could not load chart of accounts".to_string(),
+                count: 0,
+                issues: vec![err.to_string()],
+            };
+        }
+    };
+
+    match engine.trial_balance(ws.store(), ws.company(), NaiveDate::MAX) {
+        Ok(tb) => {
+            let mut issues = Vec::new();
+            if !tb.is_balanced || tb.total_debits != tb.total_credits {
+                issues.push(format!(
+                    "Gross debits ({}) differ from gross credits ({}) by {}",
+                    fmt_money_grouped(tb.total_debits),
+                    fmt_money_grouped(tb.total_credits),
+                    fmt_money_grouped(tb.total_debits - tb.total_credits)
+                ));
+            }
+            if tb.total_net_debits != tb.total_net_credits {
+                issues.push(format!(
+                    "Net debits ({}) differ from net credits ({})",
+                    fmt_money_grouped(tb.total_net_debits),
+                    fmt_money_grouped(tb.total_net_credits)
+                ));
+            }
+            let passed = issues.is_empty();
+            let summary = if !passed {
+                format!(
+                    "Out of balance: debits {} vs credits {} {currency}",
+                    fmt_money_grouped(tb.total_debits),
+                    fmt_money_grouped(tb.total_credits)
+                )
+            } else if tb.total_debits.is_zero() && tb.total_credits.is_zero() {
+                "Balanced at 0.00 (no ledger activity yet)".to_string()
+            } else {
+                format!(
+                    "Debits and credits tie at {} {currency}",
+                    fmt_money_grouped(tb.total_debits)
+                )
+            };
+            VerificationCheck {
+                id: "trial_balance".to_string(),
+                label: "Trial balance".to_string(),
+                passed,
+                summary,
+                count: tb.lines.len(),
+                issues,
+            }
+        }
+        Err(err) => VerificationCheck {
+            id: "trial_balance".to_string(),
+            label: "Trial balance".to_string(),
+            passed: false,
+            summary: "Trial balance replay failed".to_string(),
+            count: 0,
+            issues: vec![err.to_string()],
+        },
+    }
+}
+
+fn check_closed_periods(
+    events: &[EventEnvelope],
+    checkpoints: &[StoredCheckpointRow],
+) -> (VerificationCheck, Vec<String>) {
+    let mut issues = Vec::new();
+    let mut states: BTreeMap<String, PeriodStatus> = BTreeMap::new();
+    let mut event_ids: BTreeSet<EventId> = BTreeSet::new();
+
+    for ev in events {
+        event_ids.insert(ev.id);
+        let seq = ev.seq.unwrap_or(0);
+        if is_period_event_aggregate(&ev.aggregate_type)
+            && is_period_transition_event(&ev.event_type)
+        {
+            let entry = states
+                .entry(ev.aggregate_id.clone())
+                .or_insert(PeriodStatus::Open);
+            *entry = apply_period_event(*entry, &ev.event_type, &ev.payload);
+            continue;
+        }
+        if matches!(ev.event_type.as_str(), "journal.posted" | "journal.reversed")
+            && let Some(period) = ev
+                .payload
+                .get("period")
+                .and_then(|v| serde_json::from_value::<FiscalPeriod>(v.clone()).ok())
+        {
+            let (first, last) = period_closing_range(period);
+            for (agg_id, status) in &states {
+                if agg_id.as_str() >= first.as_str()
+                    && agg_id.as_str() <= last.as_str()
+                    && !status.writable(true)
+                {
+                    issues.push(format!(
+                        "Journal '{}' (seq #{seq}) was recorded into closed period {agg_id}",
+                        ev.aggregate_id
+                    ));
+                }
+            }
+        }
+    }
+
+    for cp in checkpoints {
+        let period_key = format!("{:04}-{:02}", cp.period_year, cp.period_num);
+        match serde_json::from_str::<serde_json::Value>(&cp.state_json) {
+            Ok(parsed) => match serde_json::to_vec(&parsed) {
+                Ok(canonical) => {
+                    let recomputed = sha256_hex(&canonical);
+                    if recomputed != cp.state_hash {
+                        let stored_short: String = cp.state_hash.chars().take(12).collect();
+                        let actual_short: String = recomputed.chars().take(12).collect();
+                        issues.push(format!(
+                            "Period {period_key} checkpoint hash mismatch (stored {stored_short}..., recomputed {actual_short}...)"
+                        ));
+                    }
+                }
+                Err(err) => {
+                    issues.push(format!(
+                        "Period {period_key} checkpoint could not be canonicalized: {err}"
+                    ));
+                }
+            },
+            Err(err) => {
+                issues.push(format!("Period {period_key} checkpoint JSON is invalid: {err}"));
+            }
+        }
+
+        match uuid::Uuid::parse_str(&cp.cutoff_event_id) {
+            Ok(uid) => {
+                if !event_ids.contains(&EventId(uid)) {
+                    issues.push(format!(
+                        "Period {period_key} checkpoint references missing cutoff event {}",
+                        cp.cutoff_event_id
+                    ));
+                }
+            }
+            Err(_) => {
+                issues.push(format!(
+                    "Period {period_key} checkpoint has invalid cutoff event id '{}'",
+                    cp.cutoff_event_id
+                ));
+            }
+        }
+    }
+
+    let closed_periods: Vec<String> = states
+        .into_iter()
+        .filter_map(|(k, status)| (status == PeriodStatus::Closed).then_some(k))
+        .collect();
+
+    let passed = issues.is_empty();
+    let count = closed_periods.len();
+    let summary = if !passed {
+        format!("{} period lock or checkpoint issue(s) found", issues.len())
+    } else if closed_periods.is_empty() && checkpoints.is_empty() {
+        "No periods closed yet".to_string()
+    } else {
+        format!(
+            "{} closed period(s) locked; {} checkpoint hash(es) verified",
+            closed_periods.len(),
+            checkpoints.len()
+        )
+    };
+
+    (
+        VerificationCheck {
+            id: "closed_periods".to_string(),
+            label: "Closed periods".to_string(),
+            passed,
+            summary,
+            count,
+            issues,
+        },
+        closed_periods,
+    )
+}
+
+fn check_inventory(
+    company: &CompanyCode,
+    events: &[EventEnvelope],
+    currency: &str,
+) -> VerificationCheck {
+    let ledger = match StockLedger::project_events(company, events) {
+        Ok(ledger) => ledger,
+        Err(err) => {
+            return VerificationCheck {
+                id: "inventory".to_string(),
+                label: "Inventory & stock".to_string(),
+                passed: false,
+                summary: "Stock ledger replay failed".to_string(),
+                count: 0,
+                issues: vec![err.to_string()],
+            };
+        }
+    };
+
+    let mut count = 0usize;
+    let mut issues = Vec::new();
+    for pos in ledger.positions() {
+        count += 1;
+        if pos.on_hand < Decimal::ZERO || pos.reserved < Decimal::ZERO {
+            issues.push(format!(
+                "Negative stock balance on '{}': on_hand={}, reserved={}",
+                pos.key.part_id, pos.on_hand, pos.reserved
+            ));
+        } else if let Err(err) = pos.verified_available() {
+            issues.push(err.to_string());
+        }
+        for layer in &pos.layers {
+            if layer.remaining_qty < Decimal::ZERO || layer.remaining_value < Decimal::ZERO {
+                issues.push(format!(
+                    "Negative FIFO layer '{}' on '{}': qty={}, value={}",
+                    layer.layer_id, pos.key.part_id, layer.remaining_qty, layer.remaining_value
+                ));
+            } else if layer.remaining_qty.is_zero() && !layer.remaining_value.is_zero() {
+                issues.push(format!(
+                    "Zero-quantity FIFO layer '{}' on '{}' still holds value {}",
+                    layer.layer_id,
+                    pos.key.part_id,
+                    fmt_money_grouped(layer.remaining_value)
+                ));
+            }
+        }
+    }
+
+    let recon = ledger.reconcile();
+    if !recon.is_reconciled {
+        issues.push(format!(
+            "Inventory subledger ({}) differs from GL ({}) by {}",
+            fmt_money_grouped(recon.subledger_total_value),
+            fmt_money_grouped(recon.gl_inventory_total),
+            fmt_money_grouped(recon.difference)
+        ));
+    }
+
+    let passed = issues.is_empty();
+    let summary = if !passed {
+        format!("{} inventory valuation or reservation issue(s) found", issues.len())
+    } else if count == 0 && recon.subledger_total_value.is_zero() {
+        "No inventory positions recorded".to_string()
+    } else {
+        format!(
+            "{count} position(s) verified; subledger matches GL at {} {currency}",
+            fmt_money_grouped(recon.subledger_total_value)
+        )
+    };
+
+    VerificationCheck {
+        id: "inventory".to_string(),
+        label: "Inventory & stock".to_string(),
+        passed,
+        summary,
+        count,
+        issues,
+    }
+}
+
+fn check_deposits(
+    ws: &BooksWorkspace,
+    events: &[EventEnvelope],
+    currency: &str,
+) -> VerificationCheck {
+    let mut issues = Vec::new();
+    for ev in events {
+        if ev.event_type == "books.customer_deposit_recognized"
+            && let Err(err) =
+                serde_json::from_value::<CustomerDepositRecognitionRecord>(ev.payload.clone())
+        {
+            issues.push(format!(
+                "Unreadable deposit recognition on '{}' (seq #{}): {err}",
+                ev.aggregate_id,
+                ev.seq.unwrap_or(0)
+            ));
+        }
+    }
+
+    match list_customer_deposits(ws) {
+        Ok(deposits) => {
+            let mut remaining_total = Decimal::ZERO;
+            for dep in &deposits {
+                if dep.original_amount < Decimal::ZERO
+                    || dep.recognized_amount < Decimal::ZERO
+                    || dep.remaining_amount < Decimal::ZERO
+                {
+                    issues.push(format!(
+                        "Deposit '{}' has a negative balance (original {}, recognized {}, remaining {})",
+                        dep.deposit_id,
+                        fmt_money_grouped(dep.original_amount),
+                        fmt_money_grouped(dep.recognized_amount),
+                        fmt_money_grouped(dep.remaining_amount)
+                    ));
+                }
+                if dep.recognized_amount + dep.remaining_amount != dep.original_amount {
+                    issues.push(format!(
+                        "Deposit '{}' recognized ({}) + remaining ({}) does not equal original ({})",
+                        dep.deposit_id,
+                        fmt_money_grouped(dep.recognized_amount),
+                        fmt_money_grouped(dep.remaining_amount),
+                        fmt_money_grouped(dep.original_amount)
+                    ));
+                }
+                remaining_total += dep.remaining_amount;
+            }
+            let passed = issues.is_empty();
+            let count = deposits.len();
+            let summary = if !passed {
+                format!("{} customer deposit issue(s) found", issues.len())
+            } else if count == 0 {
+                "No customer deposits recorded".to_string()
+            } else {
+                format!(
+                    "{count} deposit(s) verified; {} {currency} unearned remaining",
+                    fmt_money_grouped(remaining_total)
+                )
+            };
+            VerificationCheck {
+                id: "deposits".to_string(),
+                label: "Customer deposits".to_string(),
+                passed,
+                summary,
+                count,
+                issues,
+            }
+        }
+        Err(err) => {
+            issues.push(err.to_string());
+            VerificationCheck {
+                id: "deposits".to_string(),
+                label: "Customer deposits".to_string(),
+                passed: false,
+                summary: "Customer deposit replay failed".to_string(),
+                count: 0,
+                issues,
+            }
+        }
+    }
+}
+
+fn check_subledgers(ws: &BooksWorkspace, currency: &str) -> VerificationCheck {
+    let mut issues = Vec::new();
+    let mut count = 0usize;
+    let mut open_ap = Decimal::ZERO;
+    let mut open_ar = Decimal::ZERO;
+
+    match list_vendor_bills(ws, NaiveDate::MAX) {
+        Ok(report) => {
+            count += report.bills.len();
+            open_ap = report.total_open_bills;
+            if !report.reconciles_to_gl {
+                issues.push(format!(
+                    "Open payables ({}) differ from GL 2100 ({})",
+                    fmt_money_grouped(report.total_open_bills),
+                    fmt_money_grouped(report.gl_ap_balance)
+                ));
+            }
+        }
+        Err(err) => {
+            issues.push(format!("Payables subledger replay failed: {err}"));
+        }
+    }
+
+    match list_customer_invoices(ws, NaiveDate::MAX) {
+        Ok(report) => {
+            count += report.invoices.len();
+            open_ar = report.total_open_invoices;
+            if !report.reconciles_to_gl {
+                issues.push(format!(
+                    "Open receivables ({}) differ from GL 1200 ({})",
+                    fmt_money_grouped(report.total_open_invoices),
+                    fmt_money_grouped(report.gl_ar_balance)
+                ));
+            }
+        }
+        Err(err) => {
+            issues.push(format!("Receivables subledger replay failed: {err}"));
+        }
+    }
+
+    let passed = issues.is_empty();
+    let summary = if !passed {
+        format!("{} payables or receivables tie-out issue(s) found", issues.len())
+    } else if count == 0 {
+        "Payables and receivables match the general ledger (no open documents)".to_string()
+    } else {
+        format!(
+            "AR {} and AP {} {currency} tie out to the general ledger",
+            fmt_money_grouped(open_ar),
+            fmt_money_grouped(open_ap)
+        )
+    };
+
+    VerificationCheck {
+        id: "subledgers".to_string(),
+        label: "Payables & receivables".to_string(),
+        passed,
+        summary,
+        count,
+        issues,
+    }
+}
+
+struct DigestInput<'a> {
+    company_code: &'a str,
+    currency: &'a str,
+    event_count: u64,
+    latest_seq: u64,
+    closed_periods: &'a [String],
+    events: &'a [EventEnvelope],
+    checkpoints: &'a [StoredCheckpointRow],
+    checks: &'a [VerificationCheck],
+}
+
+fn compute_audit_digest(input: &DigestInput<'_>) -> String {
+    let mut hasher = Sha256::new();
+    let feed = |h: &mut Sha256, label: &str, bytes: &[u8]| {
+        h.update(label.as_bytes());
+        h.update(b":");
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+        h.update(b"\n");
+    };
+
+    feed(&mut hasher, "company", input.company_code.as_bytes());
+    feed(&mut hasher, "currency", input.currency.as_bytes());
+    feed(&mut hasher, "event_count", &input.event_count.to_be_bytes());
+    feed(&mut hasher, "latest_seq", &input.latest_seq.to_be_bytes());
+    for period in input.closed_periods {
+        feed(&mut hasher, "closed_period", period.as_bytes());
+    }
+    for ev in input.events {
+        let seq = ev.seq.unwrap_or(0);
+        feed(&mut hasher, "ev_seq", &seq.to_be_bytes());
+        feed(&mut hasher, "ev_id", ev.id.to_string().as_bytes());
+        feed(&mut hasher, "ev_type", ev.event_type.as_bytes());
+        feed(&mut hasher, "ev_agg", ev.aggregate_id.as_bytes());
+        if let Ok(payload_bytes) = serde_json::to_vec(&ev.payload) {
+            feed(&mut hasher, "ev_payload", &payload_bytes);
+        }
+    }
+    for cp in input.checkpoints {
+        let key = format!("{:04}-{:02}", cp.period_year, cp.period_num);
+        feed(&mut hasher, "cp_period", key.as_bytes());
+        feed(&mut hasher, "cp_hash", cp.state_hash.as_bytes());
+    }
+    for check in input.checks {
+        feed(&mut hasher, "check_id", check.id.as_bytes());
+        feed(&mut hasher, "check_ok", &[u8::from(check.passed)]);
+        feed(&mut hasher, "check_count", &(check.count as u64).to_be_bytes());
+        feed(&mut hasher, "check_summary", check.summary.as_bytes());
+        for issue in &check.issues {
+            feed(&mut hasher, "check_issue", issue.as_bytes());
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{Currency, FiscalPeriod, JournalEntry, JournalLine};
+    use chrono::NaiveDate;
+
+    use crate::accounts::{OpeningBalanceLine, OpeningBalanceRequest, record_opening_balances};
+    use crate::builds_sales::{
+        RecordCustomerDepositRequest, RecognizeCustomerDepositRequest, record_customer_deposit,
+        recognize_customer_deposit,
+    };
+    use crate::reports::{CloseMonthRequest, close_month};
+    use crate::types::ActionSignOff;
+    use crate::workspace::testing;
+
+    fn owner() -> ActionSignOff {
+        ActionSignOff {
+            confirmed: true,
+            actor_id: Some("owner".into()),
+            display_name: Some("Shop Owner".into()),
+            role: Some("Owner".into()),
+        }
+    }
+
+    fn d(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    }
+
+    #[test]
+    fn clean_workspace_passes_with_deterministic_audit_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = testing::books(dir.path(), testing::company("SHOP", "Maple Bike Shop")).unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-1".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: Decimal::new(250000, 2),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: Decimal::new(250000, 2),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        record_customer_deposit(
+            &ws,
+            RecordCustomerDepositRequest {
+                deposit_id: "DEP-1".into(),
+                date: d(2026, 1, 10),
+                customer_id: "CUST-1".into(),
+                customer_name: "Ada".into(),
+                amount: Decimal::new(50000, 2),
+                deposit_account: "1100".into(),
+                deferred_revenue_account: Some("2400".into()),
+                target_revenue_account: Some("4000".into()),
+                reference_order_id: None,
+                description: "Custom build deposit".into(),
+                dimensions: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        recognize_customer_deposit(
+            &ws,
+            RecognizeCustomerDepositRequest {
+                recognition_id: "REC-1".into(),
+                deposit_id: "DEP-1".into(),
+                date: d(2026, 1, 15),
+                amount: Decimal::new(20000, 2),
+                revenue_account: Some("4000".into()),
+                apply_to_invoice_id: None,
+                memo: "Milestone 1".into(),
+                dimensions: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        close_month(
+            &ws,
+            CloseMonthRequest {
+                year: 2026,
+                month: 1,
+                require_bank_reconciliation: false,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let first = verify_workspace(&ws).unwrap();
+        let second = verify_workspace(&ws).unwrap();
+
+        assert!(first.passed, "expected clean workspace to pass: {first:#?}");
+        assert_eq!(first.company_code, "SHOP");
+        assert_eq!(first.company_name, "Maple Bike Shop");
+        assert_eq!(first.closed_periods, vec!["2026-01"]);
+        assert_eq!(first.checks.len(), 6);
+        assert!(first.checks.iter().all(|c| c.passed));
+        assert_eq!(first.audit_digest_sha256.len(), 64);
+        assert_eq!(first.audit_digest_sha256, second.audit_digest_sha256);
+    }
+
+    #[test]
+    fn detects_tampered_checkpoint_hash_and_unbalanced_raw_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = testing::books(dir.path(), testing::company("SHOP", "Maple Bike Shop")).unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-1".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: Decimal::new(100000, 2),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: Decimal::new(100000, 2),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        close_month(
+            &ws,
+            CloseMonthRequest {
+                year: 2026,
+                month: 1,
+                require_bank_reconciliation: false,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // Tamper directly with the SQLite database bypassing EventStore invariants.
+        let bad_entry = JournalEntry {
+            id: "JE-TAMPER".into(),
+            company: CompanyCode::new("SHOP"),
+            posting_date: d(2026, 1, 20),
+            document_date: d(2026, 1, 20),
+            period: FiscalPeriod::new(2026, 1).unwrap(),
+            reference: "TAMPER".into(),
+            source_event_id: None,
+            reverses_entry_id: None,
+            posted_by: "attacker".into(),
+            lines: vec![JournalLine::debit(
+                "1100",
+                Decimal::new(5000, 2),
+                Currency::USD,
+                "Raw SQLite tamper",
+            )],
+        };
+        let bad_json = serde_json::to_string(&bad_entry).unwrap();
+
+        ws.store()
+            .with_writer_tx(|tx| {
+                tx.execute(
+                    "UPDATE checkpoints SET state_hash = 'deadbeef' WHERE company = 'SHOP'",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO events (
+                        event_id, schema_version, occurred_at, recorded_at, company, plant,
+                        actor_id, writer_id, aggregate_type, aggregate_id, correlation_id,
+                        causation_id, reverses, git_commit, event_type, payload_json
+                    ) VALUES (
+                        ?1, 1, '2026-01-20T00:00:00Z', '2026-01-20T00:00:00Z', 'SHOP', NULL,
+                        'attacker', 'raw', 'journal', 'JE-TAMPER', NULL, NULL, NULL, NULL,
+                        'journal.posted', ?2
+                    )",
+                    params![uuid::Uuid::now_v7().to_string(), bad_json],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let report = verify_workspace(&ws).unwrap();
+        assert!(!report.passed);
+
+        let journals = report.checks.iter().find(|c| c.id == "journals").unwrap();
+        assert!(!journals.passed);
+        assert!(journals.issues.iter().any(|m| m.contains("JE-TAMPER")));
+
+        let tb = report.checks.iter().find(|c| c.id == "trial_balance").unwrap();
+        assert!(!tb.passed);
+
+        let periods = report
+            .checks
+            .iter()
+            .find(|c| c.id == "closed_periods")
+            .unwrap();
+        assert!(!periods.passed);
+        assert!(periods.issues.iter().any(|m| m.contains("checkpoint hash mismatch")));
+        assert!(periods.issues.iter().any(|m| m.contains("recorded into closed period 2026-01")));
+    }
+
+    #[test]
+    fn detects_raw_overspent_deposit_in_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = testing::books(dir.path(), testing::company("SHOP", "Maple Bike Shop")).unwrap();
+
+        record_customer_deposit(
+            &ws,
+            RecordCustomerDepositRequest {
+                deposit_id: "DEP-OVER".into(),
+                date: d(2026, 2, 1),
+                customer_id: "CUST-1".into(),
+                customer_name: "Ada".into(),
+                amount: Decimal::new(10000, 2),
+                deposit_account: "1100".into(),
+                deferred_revenue_account: Some("2400".into()),
+                target_revenue_account: Some("4000".into()),
+                reference_order_id: None,
+                description: "Deposit".into(),
+                dimensions: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let bad_rec = CustomerDepositRecognitionRecord {
+            recognition_id: "REC-BAD".into(),
+            deposit_id: "DEP-OVER".into(),
+            date: d(2026, 2, 2),
+            amount: Decimal::new(15000, 2),
+            offset_account: bomcad_erp_core::AccountCode::from("4000"),
+            applied_invoice_id: None,
+            memo: "Tampered overspend".into(),
+            journal_entry_id: "JE-DEP-BAD".into(),
+        };
+        let bad_rec_json = serde_json::to_string(&bad_rec).unwrap();
+        ws.store()
+            .with_writer_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO events (
+                        event_id, schema_version, occurred_at, recorded_at, company, plant,
+                        actor_id, writer_id, aggregate_type, aggregate_id, correlation_id,
+                        causation_id, reverses, git_commit, event_type, payload_json
+                    ) VALUES (
+                        ?1, 1, '2026-02-02T00:00:00Z', '2026-02-02T00:00:00Z', 'SHOP', NULL,
+                        'attacker', 'raw', 'books_customer_deposit', 'DEP-OVER', NULL, NULL,
+                        NULL, NULL, 'books.customer_deposit_recognized', ?2
+                    )",
+                    params![uuid::Uuid::now_v7().to_string(), bad_rec_json],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let report = verify_workspace(&ws).unwrap();
+        assert!(!report.passed);
+        let dep = report.checks.iter().find(|c| c.id == "deposits").unwrap();
+        assert!(!dep.passed);
+        assert!(dep.issues.iter().any(|m| m.contains("exceed original deposit")));
+    }
+}

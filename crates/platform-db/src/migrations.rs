@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use bomcad_erp_core::{ErpError, ErpResult};
 
 /// Current built-in schema version applied by `bomcad-platform-db`.
-pub const LATEST_SCHEMA_VERSION: u32 = 3;
+pub const LATEST_SCHEMA_VERSION: u32 = 4;
 
 /// Static versioned SQL migration definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -600,6 +600,23 @@ CREATE INDEX IF NOT EXISTS idx_drawing_balloons_company_file
     ON drawing_balloons(company, file_id, page, balloon_no);
 "#;
 
+/// Migration 4: persisted HTTP `Idempotency-Key` response cache for mutating tenant routes.
+pub const MIGRATION_HTTP_IDEMPOTENCY_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS http_idempotency (
+    actor_id        TEXT    NOT NULL,
+    method          TEXT    NOT NULL,
+    path_query      TEXT    NOT NULL,
+    idem_key        TEXT    NOT NULL,
+    request_sha256  TEXT    NOT NULL,
+    status          TEXT    NOT NULL,
+    response_status INTEGER,
+    content_type    TEXT,
+    response_body   BLOB,
+    created_at      TEXT    NOT NULL,
+    PRIMARY KEY (actor_id, method, path_query, idem_key)
+);
+"#;
+
 /// Ordered built-in schema migrations.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -616,6 +633,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 3,
         name: "v3_eco_workflows_cad_fit_balloons_and_pdm",
         sql: MIGRATION_V3_SQL,
+    },
+    Migration {
+        version: 4,
+        name: "http_idempotency_keys",
+        sql: MIGRATION_HTTP_IDEMPOTENCY_SQL,
     },
 ];
 

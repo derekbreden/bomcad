@@ -1283,3 +1283,95 @@ async fn member_deactivation_via_http_persists_and_blocks_login_and_api_access()
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{denied_login}");
 }
+
+#[tokio::test]
+async fn tenant_verify_endpoint_returns_deterministic_openapi_verified_report() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let booted = boot_local_workspace(&ServerConfig::local(tmp.path(), 3477)).expect("boot");
+    let owner_auth = format!("Bearer {}", booted.loopback_token);
+    let router = build_router(booted.app);
+    let spec = openapi_json(&route_table());
+
+    let (st, _, created) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants",
+            Some(&owner_auth),
+            None,
+            Some(json!({
+                "slug": "verify-shop",
+                "legal_name": "Verify Bike Shop LLC",
+                "company_code": "SHOP",
+                "business_profile": "smb_general",
+                "currency": "USD"
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+
+    let (st, _, posted) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/verify-shop/finance/journal",
+            Some(&owner_auth),
+            None,
+            Some(json!({
+                "company": "SHOP",
+                "posting_date": "2026-03-01",
+                "reference": "OPEN-1",
+                "lines": [
+                    { "account": "1100", "debit": "1000.00", "credit": "0.00", "memo": "Cash" },
+                    { "account": "3000", "debit": "0.00", "credit": "1000.00", "memo": "Equity" }
+                ]
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{posted}");
+
+    // Anonymous requests are rejected.
+    let (st, _, anon) = send_json(
+        &router,
+        json_req(Method::GET, "/api/tenants/verify-shop/verify", None, None, None),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{anon}");
+
+    let (st, _, first) = send_json(
+        &router,
+        json_req(
+            Method::GET,
+            "/api/tenants/verify-shop/verify?company=SHOP",
+            Some(&owner_auth),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{first}");
+    assert_matches_openapi(&spec, "/api/tenants/{tenant}/verify", Method::GET, st, &first);
+    assert_eq!(first["data"]["passed"], true);
+    assert_eq!(first["data"]["company_code"], "SHOP");
+    assert_eq!(first["data"]["company_name"], "Verify Bike Shop LLC");
+    assert_eq!(first["data"]["checks"].as_array().map(|a| a.len()), Some(6));
+
+    let (st, _, second) = send_json(
+        &router,
+        json_req(
+            Method::GET,
+            "/api/tenants/verify-shop/verify",
+            Some(&owner_auth),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{second}");
+    assert_eq!(
+        first["data"]["audit_digest_sha256"],
+        second["data"]["audit_digest_sha256"]
+    );
+}

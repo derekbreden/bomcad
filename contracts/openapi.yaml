@@ -7313,6 +7313,31 @@ components:
         - material
         - plant
       type: object
+    VerificationCheck:
+      properties:
+        count:
+          minimum: 0
+          type: integer
+        id:
+          type: string
+        issues:
+          items:
+            type: string
+          type: array
+        label:
+          type: string
+        passed:
+          type: boolean
+        summary:
+          type: string
+      required:
+        - id
+        - label
+        - passed
+        - summary
+        - count
+        - issues
+      type: object
     VerifyCloseCapaBody:
       properties:
         company:
@@ -7455,6 +7480,51 @@ components:
       required:
         - name
         - to
+      type: object
+    WorkspaceVerificationReport:
+      properties:
+        audit_digest_sha256:
+          type: string
+        bomcad_version:
+          type: string
+        checks:
+          items:
+            $ref: "#/components/schemas/VerificationCheck"
+          type: array
+        closed_periods:
+          items:
+            type: string
+          type: array
+        company_code:
+          type: string
+        company_name:
+          type: string
+        currency:
+          type: string
+        event_count:
+          format: uint64
+          minimum: 0
+          type: integer
+        latest_seq:
+          format: uint64
+          minimum: 0
+          type: integer
+        passed:
+          type: boolean
+        verified_at:
+          type: string
+      required:
+        - passed
+        - company_code
+        - company_name
+        - currency
+        - verified_at
+        - bomcad_version
+        - event_count
+        - latest_seq
+        - closed_periods
+        - audit_digest_sha256
+        - checks
       type: object
   securitySchemes:
     bearerAuth:
@@ -26022,6 +26092,49 @@ paths:
         kind: tenant
         permissions:
           - admin
+  /api/tenants/{tenant}/verify:
+    get:
+      operationId: verify_tenant_workspace
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: company
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        $ref: "#/components/schemas/WorkspaceVerificationReport"
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: "Verify ledger balances, period locks, checkpoint hashes, stock layers, deposits, and subledgers"
+      tags:
+        - tenants
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
   /api/tenants/{tenant}/webhooks/{provider}:
     post:
       operationId: receive_tenant_webhook

@@ -12,6 +12,7 @@ pub mod contract;
 pub mod envelope;
 pub mod gate;
 pub mod handlers;
+pub mod idempotency;
 pub mod router;
 pub mod routes;
 pub mod schema;
@@ -24,7 +25,7 @@ use std::sync::Arc;
 use axum::extract::Request;
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_ALLOW_ORIGIN, ORIGIN, VARY,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ORIGIN, VARY,
 };
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
@@ -397,7 +398,11 @@ fn attach_cors_headers(resp: &mut Response, origin: &str) {
     );
     headers.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type, X-Request-Id"),
+        HeaderValue::from_static("Authorization, Content-Type, X-Request-Id, Idempotency-Key"),
+    );
+    headers.insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("X-Request-Id, Idempotency-Replayed"),
     );
     headers.insert(VARY, HeaderValue::from_static("Origin"));
 }
