@@ -19,11 +19,12 @@ Run `golden-critiques gallery --open` for the side-by-side visual gallery.
 **Failure classes (each bullet in Derek's feedback is one sample of a category):**
 - **Spatial mental model broken** — Arrange people, objects, and state in the physical geometry of the real activity so the screen reads like the place itself rather than an admin strip.
 - **Literally printing the goal instead of designing the signal** — Show active state directly where it belongs (on May's seat and the felt) and let the action prompt ask only for the player's choice — never paste the requirement into a heading.
-- **Document chrome inside an active session (zero exit friction)** — Once a user is inside an active game or session, strip away casual navigation bars and place exit/switching behind deliberate pause or menu friction.
+- **One-tap exit inside an active game (zero exit friction)** — Once a player is inside an active game or session, place leaving behind deliberate pause/menu friction so a stray tap cannot end the session.
+- **App/document navigation bar inside a real game** — Meet ordinary expectations of game software and meeting software — disappear into the room instead of hovering a live app-navigation chrome bar over an active table.
 - **Core capability disappears completely when offline/solo** — When a defining capability is temporarily turned off, keep its quiet disabled slot visible so the interface still shows what belongs there.
-- **Treating specific observations as the whole task** — Read every user critique item as one example of a whole category of concern; fix the root cause in the layout, chrome, and component architecture so the whole class disappears.
 
 **Design truths:**
+- **The software is only here for the distance — keep what already works at the kitchen table, repair what distance broke, and disappear into the room.** Honors Zero translation and Faithful medium translation without smuggling in software-widget clichés (Pole A) or decorative skeuomorphic costumes (Pole B).
 - **Keep participant video small and crisp while the shared cards hold center focus.** When nobody's face is the stage and the cards hold everyone's attention, hanging out stays socially comfortable in a way face-first video calls are not.
 - **Dedicate ONE unmistakable, unoverloaded indicator to whose bid or turn it is — and land that exact same indicator on your own seat when the turn reaches you.** Digital card tables lose physical nonverbal cues (eye gaze, leaning back, head turns); one singular turn beacon traveling across every chair including yours replaces them cleanly so you never wonder whether the table is waiting on you or a peer.
 
