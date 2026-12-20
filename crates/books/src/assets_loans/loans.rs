@@ -389,6 +389,7 @@ pub fn register_loan(ws: &BooksWorkspace, req: RegisterLoanRequest) -> ErpResult
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let mut batch: Vec<EventEnvelope> = Vec::new();
     let mut orig_je_id = None;
     if let Some(ref proc_code) = req
         .proceeds_account
@@ -426,8 +427,9 @@ pub fn register_loan(ws: &BooksWorkspace, req: RegisterLoanRequest) -> ErpResult
             posted_by: actor.id.clone(),
         };
         let engine = build_finance_engine(ws)?;
-        let posted = engine.post_journal(ws.store(), &actor, entry)?;
+        let (posted, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
         orig_je_id = Some(posted.entry.id);
+        batch.push(je_ev);
     }
 
     let payload = LoanRegisteredPayload {
@@ -458,7 +460,8 @@ pub fn register_loan(ws: &BooksWorkspace, req: RegisterLoanRequest) -> ErpResult
         serde_json::to_value(&payload)?,
     )
     .with_occurred_at(date_to_utc(req.origination_date));
-    ws.store().append(&[ev])?;
+    batch.push(ev);
+    ws.store().append(&batch)?;
 
     let loan_rec = LoanRecord::from(payload);
     sync_loan_to_master(ws, &loan_rec);
@@ -663,7 +666,7 @@ pub fn record_loan_draw(ws: &BooksWorkspace, req: RecordLoanDrawRequest) -> ErpR
         posted_by: actor.id.clone(),
     };
     let engine = build_finance_engine(ws)?;
-    let posted = engine.post_journal(ws.store(), &actor, entry)?;
+    let (posted, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
 
     let rec = LoanDrawRecord {
         draw_id: did.to_string(),
@@ -687,7 +690,7 @@ pub fn record_loan_draw(ws: &BooksWorkspace, req: RecordLoanDrawRequest) -> ErpR
         serde_json::to_value(&rec)?,
     )
     .with_occurred_at(date_to_utc(req.date));
-    ws.store().append(&[ev])?;
+    ws.store().append(&[je_ev, ev])?;
     if let Ok(updated) = list_loans(ws) {
         if let Some(l) = updated.into_iter().find(|x| x.loan_id == rec.loan_id) {
             sync_loan_to_master(ws, &l);
@@ -943,7 +946,7 @@ pub fn record_loan_payment(
         posted_by: actor.id.clone(),
     };
     let engine = build_finance_engine(ws)?;
-    let posted = engine.post_journal(ws.store(), &actor, entry)?;
+    let (posted, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
 
     let remaining = round_ccy(loan.current_principal_balance - principal, ccy);
     let rec = LoanPaymentRecord {
@@ -961,7 +964,7 @@ pub fn record_loan_payment(
         memo,
     };
     let ev = payments::payment_event(ws, &actor.id, &rec)?;
-    ws.store().append(&[ev])?;
+    ws.store().append(&[je_ev, ev])?;
     if let Ok(updated) = list_loans(ws) {
         if let Some(l) = updated.into_iter().find(|x| x.loan_id == rec.loan_id) {
             sync_loan_to_master(ws, &l);

@@ -48,6 +48,7 @@ pub fn bank_statement_document(
         (None, None)
     };
     let mut notes = Vec::new();
+    let mut has_open_exceptions = false;
     if paper.is_none() && bank.lines.values().any(|l| !l.removed && l.date <= date) {
         let feed = reconciliation_status(
             ws,
@@ -59,6 +60,9 @@ pub fn bank_statement_document(
             },
         )?;
         notes = feed.review_notes();
+        if !feed.is_reconciled && !feed.unmatched_statement_lines.is_empty() {
+            has_open_exceptions = true;
+        }
     }
     let checks: BTreeMap<_, _> = list_checks(ws)?
         .into_iter()
@@ -83,6 +87,7 @@ pub fn bank_statement_document(
         reviewed_by: None,
         reconciled_date,
         notes,
+        has_open_exceptions,
         page_size_a4: false,
     };
     for entry in report.all_entries {

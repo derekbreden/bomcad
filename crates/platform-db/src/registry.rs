@@ -680,55 +680,18 @@ impl TenantRegistry {
         let db_path = self.tenant_db_path(slug)?;
 
         let nonce = Uuid::now_v7();
-        let staging_path = canon_dir.join(format!(".restore-staging-{nonce}.sqlite"));
-        let verify_result: ErpResult<()> = (|| {
-            fs::write(&staging_path, sqlite_bytes)?;
-            set_private_file_perms(&staging_path)?;
-            {
-                let conn =
-                    Connection::open_with_flags(&staging_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                        .map_err(|e| {
-                            ErpError::Validation(format!(
-                                "backup workspace.sqlite could not be opened by SQLite: {e}"
-                            ))
-                        })?;
-                let mut stmt = conn.prepare("PRAGMA integrity_check")?;
-                let rows: Vec<String> = stmt
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                if rows.len() != 1 || !rows[0].eq_ignore_ascii_case("ok") {
-                    return Err(ErpError::Validation(format!(
-                        "backup workspace.sqlite failed PRAGMA integrity_check: {}",
-                        rows.join("; ")
-                    )));
-                }
-                let has_events: i64 = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events')",
-                    [],
-                    |r| r.get(0),
-                )?;
-                if has_events == 0 {
-                    return Err(ErpError::Validation(
-                        "backup workspace.sqlite is missing the events table".into(),
-                    ));
-                }
-                crate::event_chain::require_valid_event_hash_chain(&conn)?;
-            }
-            verify_staged(&staging_path)?;
-            Ok(())
-        })();
-        if let Err(err) = verify_result {
-            let _ = fs::remove_file(&staging_path);
-            return Err(err);
-        }
-
-        // Stage every supporting file into isolated per-root staging directories BEFORE touching
-        // the live database or existing attachments so replacement is a directory-level swap and
-        // rollback restores both SQLite and supporting directories with zero mixed versions.
+        let stage_bundle_dir = canon_dir.join(format!(".restore-stage-{nonce}"));
+        let staging_path = stage_bundle_dir.join(TENANT_DB_FILENAME);
         let asset_roots = ["attachments", "files"];
         let mut staged_trees: Vec<(&'static str, PathBuf)> = Vec::new();
         let mut restored_attachments = 0usize;
-        let stage_attachments_result: ErpResult<()> = (|| {
+
+        let stage_and_verify_result: ErpResult<()> = (|| {
+            fs::create_dir_all(&stage_bundle_dir)?;
+            set_private_dir_perms(&stage_bundle_dir)?;
+            fs::write(&staging_path, sqlite_bytes)?;
+            set_private_file_perms(&staging_path)?;
+
             let mut created_roots: BTreeMap<&'static str, PathBuf> = BTreeMap::new();
             for (rel, data) in &extracted {
                 let Some(root_name) = asset_roots
@@ -745,7 +708,7 @@ impl TenantRegistry {
                 let stage_root = match created_roots.get(root_name) {
                     Some(p) => p.clone(),
                     None => {
-                        let dir = canon_dir.join(format!(".restore-tree-{root_name}-{nonce}"));
+                        let dir = stage_bundle_dir.join(root_name);
                         fs::create_dir_all(&dir)?;
                         set_private_dir_perms(&dir)?;
                         created_roots.insert(root_name, dir.clone());
@@ -780,23 +743,48 @@ impl TenantRegistry {
             for (root_name, stage_root) in created_roots {
                 staged_trees.push((root_name, stage_root));
             }
+
+            {
+                let conn =
+                    Connection::open_with_flags(&staging_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(|e| {
+                            ErpError::Validation(format!(
+                                "backup workspace.sqlite could not be opened by SQLite: {e}"
+                            ))
+                        })?;
+                let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+                let rows: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if rows.len() != 1 || !rows[0].eq_ignore_ascii_case("ok") {
+                    return Err(ErpError::Validation(format!(
+                        "backup workspace.sqlite failed PRAGMA integrity_check: {}",
+                        rows.join("; ")
+                    )));
+                }
+                let has_events: i64 = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if has_events == 0 {
+                    return Err(ErpError::Validation(
+                        "backup workspace.sqlite is missing the events table".into(),
+                    ));
+                }
+                crate::event_chain::require_valid_event_hash_chain(&conn)?;
+            }
+            verify_staged(&staging_path)?;
             Ok(())
         })();
-        let cleanup_staged_trees = |trees: &[(&'static str, PathBuf)]| {
-            for (_, dir) in trees {
-                let _ = fs::remove_dir_all(dir);
-            }
-        };
-        if let Err(err) = stage_attachments_result {
-            let _ = fs::remove_file(&staging_path);
-            cleanup_staged_trees(&staged_trees);
+        if let Err(err) = stage_and_verify_result {
+            let _ = fs::remove_dir_all(&stage_bundle_dir);
             return Err(err);
         }
 
         let pre_restore_dir = canon_dir.join(".pre-restore-backups");
         if let Err(err) = fs::create_dir_all(&pre_restore_dir) {
-            let _ = fs::remove_file(&staging_path);
-            cleanup_staged_trees(&staged_trees);
+            let _ = fs::remove_dir_all(&stage_bundle_dir);
             return Err(err.into());
         }
         set_private_dir_perms(&pre_restore_dir)?;
@@ -809,15 +797,13 @@ impl TenantRegistry {
         let snapshot_report = match self.backup_tenant(slug, &snapshot_path) {
             Ok(report) => report,
             Err(err) => {
-                let _ = fs::remove_file(&staging_path);
-                cleanup_staged_trees(&staged_trees);
+                let _ = fs::remove_dir_all(&stage_bundle_dir);
                 return Err(err);
             }
         };
 
         if let Err(err) = self.evict_cached(slug) {
-            let _ = fs::remove_file(&staging_path);
-            cleanup_staged_trees(&staged_trees);
+            let _ = fs::remove_dir_all(&stage_bundle_dir);
             return Err(err);
         }
         for suffix in ["-wal", "-shm", "-journal"] {
@@ -904,10 +890,7 @@ impl TenantRegistry {
                     rollback_errors.push(format!("chmod restored db: {e}"));
                 }
             }
-            if staging_path.exists() {
-                let _ = fs::remove_file(&staging_path);
-            }
-            cleanup_staged_trees(&staged_trees);
+            let _ = fs::remove_dir_all(&stage_bundle_dir);
 
             let detail = if rollback_errors.is_empty() {
                 format!("restore swap failed and rolled back cleanly: {swap_err}")
@@ -929,6 +912,7 @@ impl TenantRegistry {
                 let _ = fs::remove_dir_all(prev_dir);
             }
         }
+        let _ = fs::remove_dir_all(&stage_bundle_dir);
 
         let restored_db = self.open_tenant(slug)?;
         let stats = restored_db.health_stats()?;
@@ -1420,6 +1404,50 @@ fn decode_and_verify_backup_entries(
         }
     }
     Ok(extracted)
+}
+
+/// Verifies backup archive manifest checksums and stages `workspace.sqlite` together with all
+/// archived `attachments/` and `files/` assets into `dest_dir`, returning the staged SQLite path.
+pub fn stage_verified_backup_bundle(archive_bytes: &[u8], dest_dir: &Path) -> ErpResult<PathBuf> {
+    if archive_bytes.is_empty() {
+        return Err(ErpError::Validation("backup archive is empty".into()));
+    }
+    let extracted = decode_and_verify_backup_entries(archive_bytes)?;
+    let sqlite_bytes = extracted.get(TENANT_DB_FILENAME).ok_or_else(|| {
+        ErpError::Validation(format!(
+            "backup archive missing required '{TENANT_DB_FILENAME}'"
+        ))
+    })?;
+    if sqlite_bytes.len() < 16 || &sqlite_bytes[..16] != b"SQLite format 3\0" {
+        return Err(ErpError::Validation(
+            "backup workspace.sqlite does not have a valid SQLite 3 header".into(),
+        ));
+    }
+    fs::create_dir_all(dest_dir)?;
+    let canon_dest = fs::canonicalize(dest_dir)?;
+    let sqlite_path = canon_dest.join(TENANT_DB_FILENAME);
+    fs::write(&sqlite_path, sqlite_bytes)?;
+    set_private_file_perms(&sqlite_path)?;
+    for (rel, data) in &extracted {
+        if !rel.starts_with("attachments/") && !rel.starts_with("files/") {
+            continue;
+        }
+        validate_backup_entry_name(rel)?;
+        let target = canon_dest.join(rel);
+        let parent = target.parent().ok_or_else(|| {
+            ErpError::Validation(format!("backup asset '{rel}' has no parent directory"))
+        })?;
+        fs::create_dir_all(parent)?;
+        if !fs::canonicalize(parent)?.starts_with(&canon_dest) {
+            return Err(ErpError::Validation(format!(
+                "backup asset path escapes staging directory: '{rel}'"
+            )));
+        }
+        reject_symlink_path(&target, "staged backup asset")?;
+        fs::write(&target, data)?;
+        set_private_file_perms(&target)?;
+    }
+    Ok(sqlite_path)
 }
 
 /// Verifies backup archive manifest checksums and extracts `workspace.sqlite` bytes.

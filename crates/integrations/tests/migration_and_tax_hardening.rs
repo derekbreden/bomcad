@@ -616,4 +616,92 @@ fn overlapping_iif_multi_invoice_cash_rounding_eur_roundtrip_and_spraying_chemic
     assert_eq!(bills_eu2.bills[0].currency, Some(Currency::EUR));
     assert_eq!(bills_eu2.bills[0].amount, dec("1240.50"));
     assert_eq!(bills_eu2.bills[0].functional_amount, Some(dec("1488.60")));
+
+    // 4. Explicit-zero Trial Balance CSV without a TOTAL row must reject a $640 AR/Sales mismatch.
+    let mismatch_dir = dir.path().join("salestb");
+    std::fs::create_dir_all(&mismatch_dir).unwrap();
+    std::fs::write(
+        mismatch_dir.join("ledger.iif"),
+        concat!(
+            "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n",
+            "ACCNT\tChecking\tBANK\t1100\n",
+            "ACCNT\tAccounts Receivable\tAR\t1200\n",
+            "ACCNT\tOrchard Sales\tINC\t4100\n",
+            "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+            "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+            "!ENDTRNS\n",
+            "TRNS\t1\tINVOICE\t01/10/2026\tAccounts Receivable\tBuyer\t640.00\tINV-1\tApples\n",
+            "SPL\t2\tINVOICE\t01/10/2026\tOrchard Sales\tBuyer\t-640.00\tINV-1\tApples\n",
+            "ENDTRNS\n",
+            "TRNS\t3\tDEPOSIT\t01/15/2026\tChecking\tBuyer\t640.00\tDEP-1\tMisclassified cash sale\n",
+            "SPL\t4\tDEPOSIT\t01/15/2026\tOrchard Sales\tBuyer\t-640.00\tDEP-1\tMisclassified cash sale\n",
+            "ENDTRNS\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        mismatch_dir.join("trial_balance.csv"),
+        "Account Number,Account,Debit,Credit\n\
+         1100,Checking,640.00,0.00\n\
+         1200,Accounts Receivable,0.00,0.00\n\
+         4100,Orchard Sales,0.00,640.00\n",
+    )
+    .unwrap();
+    let db_tb = Arc::new(TenantDb::open(dir.path().join("salestb.sqlite")).unwrap());
+    let rep_tb = QuickBooksImporter::import_path(&mismatch_dir, &db_tb, &opts("TB1")).unwrap();
+    assert!(!rep_tb.committed, "conflicting explicit-zero TB must block commit: {rep_tb:#?}");
+    assert!(!rep_tb.source_trial_balance_verified);
+    assert_eq!(rep_tb.journals_persisted, 0);
+
+    // 5. Cash-only 2026 collection of a Dec 2025 invoice must still surface inferred Schedule F
+    //    mapping in manifest.json review_exceptions and map "Orchard Spray Services" to Line 7.
+    let season_path = dir.path().join("season.iif");
+    std::fs::write(
+        &season_path,
+        concat!(
+            "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n",
+            "ACCNT\tChecking\tBANK\t1100\n",
+            "ACCNT\tAccounts Receivable\tAR\t1200\n",
+            "ACCNT\tOrchard Spray Services\tINC\t4000\n",
+            "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+            "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+            "!ENDTRNS\n",
+            "TRNS\t1\tINVOICE\t12/20/2025\tAccounts Receivable\tNeighbor\t640.00\tINV-25\tSpray\n",
+            "SPL\t2\tINVOICE\t12/20/2025\tOrchard Spray Services\tNeighbor\t-640.00\tINV-25\tSpray\n",
+            "ENDTRNS\n",
+            "TRNS\t3\tPAYMENT\t01/15/2026\tChecking\tNeighbor\t640.00\tPMT-26\tPayment for INV-25\n",
+            "SPL\t4\tPAYMENT\t01/15/2026\tAccounts Receivable\tNeighbor\t-640.00\tPMT-26\tPayment for INV-25\n",
+            "ENDTRNS\n",
+        ),
+    )
+    .unwrap();
+    let db_sea = Arc::new(TenantDb::open(dir.path().join("season.sqlite")).unwrap());
+    let rep_sea = QuickBooksImporter::import_path(&season_path, &db_sea, &opts("SEA1")).unwrap();
+    assert!(rep_sea.committed, "{rep_sea:#?}");
+    let ws_sea = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_sea),
+        CompanyCode::new("SEA1"),
+        dir.path().join("sea-att"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+    let sea_zip = build_accountant_zip_bytes_extended(
+        &ws_sea,
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+        "ag_farm",
+        true,
+    )
+    .unwrap();
+    let sea_files = unpack_zip(&sea_zip.zip_bytes);
+    let sea_sched_f = String::from_utf8(sea_files["06_schedule_f_form_1040.csv"].clone()).unwrap();
+    assert!(
+        sea_sched_f.contains("7,Custom hire (machine work) income,640.00"),
+        "Orchard Spray Services should map to Line 7:\n{sea_sched_f}"
+    );
+    let sea_manifest = String::from_utf8(sea_files["manifest.json"].clone()).unwrap();
+    assert!(
+        sea_manifest.contains("Account 4000"),
+        "cash-only 2026 receipt on account 4000 without explicit tax_line_hint must appear in review_exceptions:\n{sea_manifest}"
+    );
 }

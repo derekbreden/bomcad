@@ -325,11 +325,12 @@ fn print_quickbooks_report(tenant: &str, path: &Path, r: &MigrationTieOutReport)
         r.journal_lines
     );
     println!(
-        "  trial balance: DR {} · CR {} · variance {} · source_tie_out={}",
+        "  trial balance: DR {} · CR {} · variance {} · source_tb_verified={} ({})",
         r.trial_balance_debits,
         r.trial_balance_credits,
         r.trial_balance_variance,
-        r.tied_out_to_source
+        r.source_trial_balance_verified,
+        r.source_tie_out_status
     );
     if r.committed {
         println!(

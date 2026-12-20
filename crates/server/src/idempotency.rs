@@ -66,10 +66,61 @@ async fn recover_committed_response(
     let response = if is_books_op {
         let domain_ev = events
             .iter()
-            .find(|e| e.event_type != "journal.posted")
+            .find(|e| {
+                matches!(
+                    e.event_type.as_str(),
+                    "books.invoice_recorded"
+                        | "books.customer_deposit_recorded"
+                        | "books.customer_deposit_recognized"
+                        | "books.bill_recorded"
+                        | "books.check_written"
+                        | "books.depreciation_posted"
+                        | "books.loan_registered"
+                        | "books.fixed_asset_registered"
+                )
+            })
+            .or_else(|| {
+                events
+                    .iter()
+                    .find(|e| e.event_type.starts_with("books."))
+            })
+            .or_else(|| events.iter().find(|e| e.event_type != "journal.posted"))
             .or_else(|| events.first());
+        let recovered_from_live = |ev: &bomcad_erp_core::EventEnvelope| -> Option<serde_json::Value> {
+            let db_path = db.path()?;
+            let ro_db = Arc::new(TenantDb::open_read_only(db_path).ok()?);
+            let ws = bomcad_books::BooksWorkspace::open_read_only(ro_db, ev.company.clone()).ok()?;
+            match ev.event_type.as_str() {
+                "books.invoice_recorded" => {
+                    let inv_id = ev.payload.get("invoice_id").and_then(|v| v.as_str())?;
+                    let report =
+                        bomcad_books::list_customer_invoices(&ws, chrono::NaiveDate::MAX).ok()?;
+                    let inv = report.invoices.into_iter().find(|i| i.invoice_id == inv_id)?;
+                    serde_json::to_value(inv).ok()
+                }
+                "books.customer_deposit_recorded" | "books.customer_deposit_recognized" => {
+                    let dep_id = ev.payload.get("deposit_id").and_then(|v| v.as_str())?;
+                    let deps = bomcad_books::list_customer_deposits(&ws).ok()?;
+                    let dep = deps.into_iter().find(|d| d.deposit_id == dep_id)?;
+                    serde_json::to_value(dep).ok()
+                }
+                "books.bill_recorded" => {
+                    let bill_id = ev.payload.get("internal_bill_id").and_then(|v| v.as_str())?;
+                    let report =
+                        bomcad_books::list_vendor_bills(&ws, chrono::NaiveDate::MAX).ok()?;
+                    let bill = report
+                        .bills
+                        .into_iter()
+                        .find(|b| b.internal_bill_id == bill_id)?;
+                    serde_json::to_value(bill).ok()
+                }
+                _ => None,
+            }
+        };
         let payload = if let Some(ev) = domain_ev {
-            if ev.event_type == "books.customer_deposit_recorded" {
+            if let Some(live) = recovered_from_live(ev) {
+                live
+            } else if ev.event_type == "books.customer_deposit_recorded" {
                 let mut obj = ev.payload.clone();
                 if let Some(map) = obj.as_object_mut() {
                     let orig = map

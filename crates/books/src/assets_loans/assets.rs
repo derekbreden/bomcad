@@ -56,25 +56,6 @@ pub fn register_fixed_asset(
         }
     };
 
-    if let Some(existing) = list_fixed_assets(ws)?
-        .into_iter()
-        .find(|a| a.asset_id == aid)
-    {
-        if existing.cost_basis != cost_basis
-            || existing.salvage_value != salvage_value
-            || existing.in_service_date != req.in_service_date
-            || existing.acquisition_date != req.acquisition_date
-            || existing.method != resolved_method
-            || existing.name != req.name.trim()
-        {
-            return Err(ErpError::Validation(format!(
-                "asset_id '{aid}' already exists with different financial terms (cost {}, in_service {}, method {:?}); use a new asset_id",
-                existing.cost_basis, existing.in_service_date, existing.method
-            )));
-        }
-        return Ok(existing);
-    }
-
     if let Some(hc) = req.head_count
         && hc == 0
     {
@@ -163,6 +144,31 @@ pub fn register_fixed_asset(
         ));
     }
 
+    if let Some(existing) = list_fixed_assets(ws)?
+        .into_iter()
+        .find(|a| a.asset_id == aid)
+    {
+        if existing.cost_basis != cost_basis
+            || existing.salvage_value != salvage_value
+            || existing.in_service_date != req.in_service_date
+            || existing.acquisition_date != req.acquisition_date
+            || existing.method != resolved_method
+            || existing.useful_life_months != useful_life_months
+            || existing.section_179_election != sec179
+            || existing.bonus_depreciation_elected != req.bonus_depreciation_elected
+            || existing.bonus_depreciation_rate_override != req.bonus_depreciation_rate_override
+            || existing.is_real_property != is_real_property
+            || existing.livestock_class != req.livestock_class
+            || existing.name != req.name.trim()
+        {
+            return Err(ErpError::Validation(format!(
+                "asset_id '{aid}' already exists with different financial terms (cost {}, in_service {}, method {:?}, sec179 {}); use a new asset_id",
+                existing.cost_basis, existing.in_service_date, existing.method, existing.section_179_election
+            )));
+        }
+        return Ok(existing);
+    }
+
     let resolved_asset_code = if req.asset_account.trim() == accounts::FIXED_ASSETS {
         ensure_role_account(
             ws,
@@ -186,6 +192,7 @@ pub fn register_fixed_asset(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let mut batch: Vec<EventEnvelope> = Vec::new();
     let mut acq_je_id = None;
     if let Some(ref fund_code) = req
         .funding_account
@@ -221,8 +228,9 @@ pub fn register_fixed_asset(
             posted_by: actor.id.clone(),
         };
         let engine = build_finance_engine(ws)?;
-        let posted = engine.post_journal(ws.store(), &actor, entry)?;
+        let (posted, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
         acq_je_id = Some(posted.entry.id);
+        batch.push(je_ev);
     }
 
     let payload = FixedAssetRegisteredPayload {
@@ -264,7 +272,8 @@ pub fn register_fixed_asset(
         serde_json::to_value(&payload)?,
     )
     .with_occurred_at(date_to_utc(req.in_service_date));
-    ws.store().append(&[ev])?;
+    batch.push(ev);
+    ws.store().append(&batch)?;
 
     let asset = FixedAsset {
         asset_id: payload.asset_id,
@@ -495,8 +504,13 @@ pub(super) fn compute_asset_year_depreciation_with_carryforward(
 
     match asset.method {
         DepreciationMethod::Section179 => {
+            let fallback_179 = if asset.section_179_election > Decimal::ZERO {
+                asset.section_179_election
+            } else {
+                asset.cost_basis
+            };
             let desired = if recovery_year == 1 {
-                sec179_allowed_override.unwrap_or(asset.cost_basis)
+                sec179_allowed_override.unwrap_or(fallback_179)
             } else {
                 sec179_allowed_override.unwrap_or(Decimal::ZERO)
             };
@@ -861,7 +875,11 @@ pub fn preview_depreciation(
         let (allowed_179_opt, elected_basis_reduction, line_carryforward) =
             if req.tax_year == asset.in_service_date.year() && !same_year_personal_disposal {
                 let desired_179 = if asset.method == DepreciationMethod::Section179 {
-                    as_of_cost
+                    if as_of_asset.section_179_election > Decimal::ZERO {
+                        as_of_asset.section_179_election
+                    } else {
+                        as_of_cost
+                    }
                 } else {
                     as_of_asset.section_179_election
                 };
@@ -887,7 +905,12 @@ pub fn preview_depreciation(
                     if let Some(h) = hist.filter(|h| !h.lines.is_empty()) {
                         scaled_prior_sec179_state(&h.lines, as_of_cost, original_cost, ccy)
                     } else if asset.method == DepreciationMethod::Section179 {
-                        (as_of_cost, Decimal::ZERO)
+                        let elected = if as_of_asset.section_179_election > Decimal::ZERO {
+                            as_of_asset.section_179_election
+                        } else {
+                            as_of_cost
+                        };
+                        (elected, Decimal::ZERO)
                     } else {
                         (as_of_asset.section_179_election, Decimal::ZERO)
                     };
@@ -1068,6 +1091,7 @@ pub(crate) fn post_reviewed_depreciation(
         );
     }
 
+    let mut batch: Vec<EventEnvelope> = Vec::new();
     if !je_lines.is_empty() {
         let je_id = format!("DEPR-{run_id}");
         let entry = JournalEntry {
@@ -1083,8 +1107,9 @@ pub(crate) fn post_reviewed_depreciation(
             posted_by: actor.id.clone(),
         };
         let engine = build_finance_engine(ws)?;
-        let posted = engine.post_journal(ws.store(), &actor, entry)?;
+        let (posted, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
         result.journal_entry_id = Some(posted.entry.id);
+        batch.push(je_ev);
     }
 
     let ev = EventEnvelope::new(
@@ -1098,7 +1123,8 @@ pub(crate) fn post_reviewed_depreciation(
         serde_json::to_value(&result)?,
     )
     .with_occurred_at(date_to_utc(req.posting_date));
-    ws.store().append(&[ev])?;
+    batch.push(ev);
+    ws.store().append(&batch)?;
 
     if let Ok(updated) = list_fixed_assets(ws) {
         let touched: BTreeSet<&str> =

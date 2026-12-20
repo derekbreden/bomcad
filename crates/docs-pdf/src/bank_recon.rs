@@ -63,6 +63,10 @@ pub struct BankReconPdfDoc {
     pub reconciled_date: Option<NaiveDate>,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// True when the signed period has open post-close bank feed exceptions (e.g., late imported
+    /// or revised statement lines not yet matched), preventing a false `RECONCILED` headline.
+    #[serde(default)]
+    pub has_open_exceptions: bool,
     #[serde(default)]
     pub page_size_a4: bool,
 }
@@ -204,7 +208,8 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
     let oc_total = data.outstanding_checks_total();
     let uncleared_net = data.uncleared_net_total();
     let missing_statement = !data.statement_on_file;
-    let is_reconciled = data.reconciled_date.is_some() && !missing_statement && diff.is_zero();
+    let is_reconciled =
+        data.reconciled_date.is_some() && !missing_statement && diff.is_zero() && !data.has_open_exceptions;
 
     let fmt_ccy = |val: Decimal| format_recon_money(val, data.currency);
     let diff_text = if missing_statement {
@@ -219,6 +224,8 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         ("UNRECONCILED", BadgeStyle::Neutral)
     } else if !diff.is_zero() {
         ("UNRECONCILED", BadgeStyle::Fail)
+    } else if data.has_open_exceptions {
+        ("RECONCILED WITH EXCEPTIONS", BadgeStyle::Fail)
     } else {
         ("NOT FINALIZED", BadgeStyle::Warn)
     };
@@ -599,6 +606,7 @@ mod tests {
             reviewed_by: None,
             reconciled_date: None,
             notes: vec!["No bank statement was imported for this account through the cutoff date.".into()],
+            has_open_exceptions: false,
             page_size_a4: false,
         };
 
@@ -691,6 +699,7 @@ mod tests {
             reviewed_by: None,
             reconciled_date: Some(NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()),
             notes: vec![],
+            has_open_exceptions: false,
             page_size_a4: false,
         };
 

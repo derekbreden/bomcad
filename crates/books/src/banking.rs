@@ -1216,6 +1216,15 @@ pub fn import_statement_with_options(
                 && (prev.amount != amt || prev.date != raw_line.date)
                 && let Some(ref ext) = ext_opt
             {
+                if prev.date == raw_line.date && prev.amount != amt {
+                    warnings.push(format!(
+                        "Reference '{}' on {} already exists with amount {}; imported revised amount {} separately for reconciliation review",
+                        ext,
+                        raw_line.date,
+                        fmt_money_2(prev.amount),
+                        fmt_money_2(amt)
+                    ));
+                }
                 dedup_key = format!(
                     "ext_dated|{}|{}|{}|{}|1",
                     acct.code.as_str(),

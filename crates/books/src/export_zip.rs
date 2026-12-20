@@ -149,7 +149,7 @@ pub fn build_accountant_zip_bytes_extended(
     }
 
     let verification = crate::verify::verify_workspace(ws)?;
-    let blocking_failures: Vec<String> = verification
+    let mut blocking_failures: Vec<String> = verification
         .checks
         .iter()
         .filter(|c| !c.passed)
@@ -158,6 +158,7 @@ pub fn build_accountant_zip_bytes_extended(
             format!("{}: {}", c.label, first)
         })
         .collect();
+    blocking_failures.extend(crate::verify::check_period_cutoff_controls(ws, to)?);
     if !blocking_failures.is_empty() {
         return Err(ErpError::Validation(format!(
             "refusing CPA export because workspace verification failed ({})",

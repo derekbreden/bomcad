@@ -1541,7 +1541,7 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
         }
 
         // ---- Checks ----
-        "check.issued" | "books.check_issued" => {
+        "check.issued" | "books.check_issued" | "books.check_written" => {
             let doc_id = get_str(p, &["check_id", "check_num", "id"])
                 .unwrap_or(&ev.aggregate_id)
                 .to_string();
@@ -1550,7 +1550,8 @@ pub(crate) fn extract_document_projections(ev: &EventEnvelope) -> Vec<DocumentPr
                 doc_id,
                 doc_kind: "check".to_string(),
                 company,
-                party_id: get_str(p, &["payee_id", "vendor_id", "payee"]).map(ToOwned::to_owned),
+                party_id: get_str(p, &["payee_id", "vendor_id", "payee_name", "payee"])
+                    .map(ToOwned::to_owned),
                 status: Some(get_str(p, &["status"]).unwrap_or("issued").to_string()),
                 doc_date: get_str(p, &["date", "issue_date"]).map(ToOwned::to_owned),
                 due_date: None,

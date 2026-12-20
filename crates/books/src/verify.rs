@@ -153,7 +153,7 @@ pub fn verify_workspace(ws: &BooksWorkspace) -> ErpResult<WorkspaceVerificationR
     let accounts = crate::accounts::load_accounts_catalog(ws)?;
     let trial_balance_check = check_trial_balance(ws, &currency, tb_as_of);
     let (periods_check, closed_periods) = check_closed_periods(&events, &checkpoints, &accounts);
-    let inventory_check = check_inventory(ws, company, &events, &currency);
+    let inventory_check = check_inventory(ws, company, &events, &accounts, &currency, NaiveDate::MAX);
     let deposits_check = check_deposits(ws, &events, &accounts, &currency, NaiveDate::MAX);
     let subledgers_check = check_subledgers(ws, &currency);
     let (attachments_check, verified_attachments) = check_attachments(ws, &events);
@@ -670,7 +670,32 @@ fn check_closed_periods(
     )
 }
 
-pub(crate) fn check_inventory_for_close(ws: &BooksWorkspace) -> ErpResult<VerificationCheck> {
+fn event_effective_date(ev: &EventEnvelope) -> NaiveDate {
+    if ev.event_type == "journal.posted"
+        && let Some(d) = ev
+            .payload
+            .get("posting_date")
+            .and_then(|v| v.as_str())
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+    {
+        return d;
+    }
+    if ev.event_type.starts_with("stock.")
+        && let Some(d) = ev
+            .payload
+            .get("posting_date")
+            .and_then(|v| v.as_str())
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+    {
+        return d;
+    }
+    ev.occurred_at.date_naive()
+}
+
+pub(crate) fn check_period_cutoff_controls(
+    ws: &BooksWorkspace,
+    cutoff: NaiveDate,
+) -> ErpResult<Vec<String>> {
     let company = ws.company();
     let currency = ws.company_details().currency.as_str().to_string();
     let mut events = ws.store().query(&EventFilter {
@@ -678,16 +703,75 @@ pub(crate) fn check_inventory_for_close(ws: &BooksWorkspace) -> ErpResult<Verifi
         ..Default::default()
     })?;
     events.sort_by_key(|ev| ev.seq.unwrap_or(0));
-    Ok(check_inventory(ws, company, &events, &currency))
+    let accounts = crate::accounts::load_accounts_catalog(ws)?;
+    let mut failures = Vec::new();
+
+    let inv = check_inventory(ws, company, &events, &accounts, &currency, cutoff);
+    if !inv.passed {
+        let first = inv.issues.first().map(String::as_str).unwrap_or(&inv.summary);
+        failures.push(format!("{} (as of {cutoff}): {first}", inv.label));
+    }
+    let dep = check_deposits(ws, &events, &accounts, &currency, cutoff);
+    if !dep.passed {
+        let first = dep.issues.first().map(String::as_str).unwrap_or(&dep.summary);
+        failures.push(format!("{} (as of {cutoff}): {first}", dep.label));
+    }
+    if let Ok(ar) = list_customer_invoices(ws, cutoff)
+        && !ar.reconciles_to_gl
+    {
+        failures.push(format!(
+            "Receivables (as of {cutoff}): open AR ({}) differs from GL 1200 ({})",
+            fmt_money_grouped(ar.total_open_invoices),
+            fmt_money_grouped(ar.gl_ar_balance)
+        ));
+    }
+    if let Ok(ap) = list_vendor_bills(ws, cutoff)
+        && !ap.reconciles_to_gl
+    {
+        failures.push(format!(
+            "Payables (as of {cutoff}): open AP ({}) differs from GL 2100 ({})",
+            fmt_money_grouped(ap.total_open_bills),
+            fmt_money_grouped(ap.gl_ap_balance)
+        ));
+    }
+    Ok(failures)
+}
+
+pub(crate) fn check_inventory_for_close(
+    ws: &BooksWorkspace,
+    cutoff: NaiveDate,
+) -> ErpResult<VerificationCheck> {
+    let company = ws.company();
+    let currency = ws.company_details().currency.as_str().to_string();
+    let mut events = ws.store().query(&EventFilter {
+        company: Some(company.clone()),
+        ..Default::default()
+    })?;
+    events.sort_by_key(|ev| ev.seq.unwrap_or(0));
+    let accounts = crate::accounts::load_accounts_catalog(ws)?;
+    Ok(check_inventory(ws, company, &events, &accounts, &currency, cutoff))
 }
 
 fn check_inventory(
     ws: &BooksWorkspace,
     company: &CompanyCode,
     events: &[EventEnvelope],
+    accounts: &BTreeMap<AccountCode, BooksAccount>,
     currency: &str,
+    cutoff: NaiveDate,
 ) -> VerificationCheck {
-    let ledger = match StockLedger::project_events(company, events) {
+    let scoped_events_owned: Vec<EventEnvelope>;
+    let scoped_events: &[EventEnvelope] = if cutoff < NaiveDate::MAX {
+        scoped_events_owned = events
+            .iter()
+            .filter(|ev| event_effective_date(ev) <= cutoff)
+            .cloned()
+            .collect();
+        &scoped_events_owned
+    } else {
+        events
+    };
+    let ledger = match StockLedger::project_events(company, scoped_events) {
         Ok(ledger) => ledger,
         Err(err) => {
             return VerificationCheck {
@@ -738,14 +822,50 @@ fn check_inventory(
             fmt_money_grouped(recon.gl_inventory_total),
             fmt_money_grouped(recon.difference)
         ));
+    } else if let Ok(engine) = build_finance_engine(ws)
+        && let Ok(tb) = engine.trial_balance(ws.store(), company, cutoff)
+    {
+        let mut extra_gl_inv = Decimal::ZERO;
+        let mut extra_codes = Vec::new();
+        for (code, acct) in accounts {
+            let is_std = matches!(
+                code.as_str(),
+                accounts::INVENTORY_RAW
+                    | accounts::INVENTORY_WIP
+                    | accounts::INVENTORY_AT_SUBCONTRACTOR
+                    | accounts::INVENTORY_FG
+                    | accounts::INVENTORY_Q_STOCK
+                    | accounts::INVENTORY_QUARANTINE
+                    | accounts::INTERCOMPANY_IN_TRANSIT
+            );
+            if !is_std && acct.role == AccountRole::Inventory {
+                let bal = tb.account_debit_minus_credit(code.as_str());
+                if !bal.is_zero() {
+                    extra_gl_inv += bal;
+                    extra_codes.push(code.as_str().to_string());
+                }
+            }
+        }
+        if !extra_gl_inv.is_zero() {
+            let combined_gl = recon.gl_inventory_total + extra_gl_inv;
+            issues.push(format!(
+                "Inventory subledger ({}) differs from mapped GL inventory accounts [{}] ({}) by {}",
+                fmt_money_grouped(recon.subledger_total_value),
+                extra_codes.join(", "),
+                fmt_money_grouped(combined_gl),
+                fmt_money_grouped(recon.subledger_total_value - combined_gl)
+            ));
+        }
     }
 
     // Reconcile work-order job WIP (issued quantities, material cost, FG receipts) against
     // stock movements and GL 1310 (Work in Process) whenever work orders exist.
     let mut ops = bomcad_ops::OpsEngine::new("verify");
-    if let Err(err) = ops.replay_orders_from_store(ws.store(), Some(company)) {
+    if cutoff == NaiveDate::MAX
+        && let Err(err) = ops.replay_orders_from_store(ws.store(), Some(company))
+    {
         issues.push(format!("Work-order replay failed: {err}"));
-    } else if !ops.work_orders().is_empty() {
+    } else if cutoff == NaiveDate::MAX && !ops.work_orders().is_empty() {
         let reversed_ids: BTreeSet<EventId> = events.iter().filter_map(|e| e.reverses).collect();
         let mut stock_issue_qty: BTreeMap<(String, PartId), Decimal> = BTreeMap::new();
         let mut stock_issue_unit_match: BTreeMap<(String, PartId), bool> = BTreeMap::new();
@@ -965,7 +1085,13 @@ fn check_deposits(
                 bomcad_erp_core::accounts::DEFERRED_REVENUE,
             ));
             for (code, acct) in accounts {
-                if acct.role == AccountRole::DeferredRevenue {
+                let lower_name = acct.name.to_ascii_lowercase();
+                let is_named_dep = acct.account_type == bomcad_erp_core::AccountType::Liability
+                    && (lower_name.contains("customer deposit")
+                        || lower_name.contains("deferred revenue")
+                        || lower_name.contains("unearned revenue")
+                        || lower_name.contains("customer advance"));
+                if acct.role == AccountRole::DeferredRevenue || is_named_dep {
                     accounts_to_check.insert(code.clone());
                 }
             }

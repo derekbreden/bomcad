@@ -377,6 +377,7 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
             || lower.contains("custom harvest")
             || lower.contains("custom combin")
             || lower.contains("spraying")
+            || lower.contains("spray service")
             || lower.contains("machine work")
         {
             return Some("Schedule F Line 7");

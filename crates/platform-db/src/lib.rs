@@ -35,7 +35,8 @@ pub use projections::{
 pub use registry::{
     InPlaceRestoreReport, MAX_ATTACHED_TENANTS, PreRestoreSnapshotInfo,
     TENANT_BACKUP_FORMAT_VERSION, TENANT_DB_FILENAME, TenantBackupManifest, TenantBackupReport,
-    TenantDescriptor, TenantRegistry, extract_verified_backup_sqlite, validate_tenant_slug,
+    TenantDescriptor, TenantRegistry, extract_verified_backup_sqlite, stage_verified_backup_bundle,
+    validate_tenant_slug,
 };
 pub use sqlite_pool::{
     DEFAULT_READER_POOL_SIZE, MAX_READER_POOL_SIZE, MIN_READER_POOL_SIZE, ReadConnGuard, TenantDb,

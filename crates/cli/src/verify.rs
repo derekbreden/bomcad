@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use bomcad_books::{WorkspaceVerificationReport, verify_tenant_db};
 use bomcad_erp_core::CompanyCode;
-use bomcad_platform_db::{TenantDb, extract_verified_backup_sqlite, validate_tenant_slug};
+use bomcad_platform_db::{TenantDb, stage_verified_backup_bundle, validate_tenant_slug};
 use clap::Args;
 use serde::Serialize;
 
@@ -88,6 +88,7 @@ fn trust_boundary_manifest() -> TrustBoundaryManifest {
             "inventory",
             "deposits",
             "subledgers",
+            "attachments",
         ],
         financial_clippy_locked_crates: &[
             "bomcad-erp-kernel",
@@ -102,7 +103,7 @@ fn trust_boundary_manifest() -> TrustBoundaryManifest {
             "Mandatory manifest.json + SHA-256 + atomic directory-swap restore with rollback error propagation (standard & stored gzip)",
             "Migration v6 commit-bound SQLite http_idempotency_keys: ledger commits atomically transition keys to durable committed recovery; read-only verify/export never clears active claims",
             "CPA ZIP and QuickBooks IIF exports fail closed if live ledger verification fails, and flag GL balances lacking supporting subledger registers in manifest.json",
-            "Least-privilege Role::Cashier separated from GL posting, period close, and COA mutation",
+            "Least-privilege Role::Cashier separated from stock write-offs/reversals (AdjustStock), GL posting, period close, and COA mutation",
         ],
         out_of_scope: &[
             "rustc/LLVM code generation, SQLite C engine, OS kernel, and disk hardware under power loss",
@@ -143,11 +144,9 @@ pub fn run_verify(
     let open_path = if is_archive {
         let bytes = std::fs::read(&db_path)
             .with_context(|| format!("reading backup archive {}", db_path.display()))?;
-        let sqlite_bytes = extract_verified_backup_sqlite(&bytes)
-            .with_context(|| format!("validating backup archive {}", db_path.display()))?;
         let tmp = tempfile::tempdir().context("creating temporary archive verification dir")?;
-        let staged = tmp.path().join("workspace.sqlite");
-        std::fs::write(&staged, sqlite_bytes)?;
+        let staged = stage_verified_backup_bundle(&bytes, tmp.path())
+            .with_context(|| format!("validating backup archive {}", db_path.display()))?;
         _staged_dir = Some(tmp);
         staged
     } else {

@@ -29,7 +29,23 @@ function twoWeeksBefore(endIso: string): string {
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
 }
 
-const cents = (value: string) => Math.round(parseDecimal(value) * 100);
+function parseStrictCents(value: string, allowBlank = false): number | null {
+  const trimmed = value.trim();
+  if (!trimmed) return allowBlank ? 0 : null;
+  const cleaned = trimmed.replace(/^\$\s*/, "").replace(/,/g, "");
+  const m = /^(\d+)(?:\.(\d{1,2}))?$/.exec(cleaned);
+  if (!m) return null;
+  const whole = Number(m[1]);
+  const frac = m[2] ? Number(m[2].padEnd(2, "0")) : 0;
+  if (!Number.isSafeInteger(whole)) return null;
+  return whole * 100 + frac;
+}
+
+function formatCents(centsVal: number): string {
+  const sign = centsVal < 0 ? "-" : "";
+  const abs = Math.abs(centsVal);
+  return `${sign}${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, "0")}`;
+}
 
 /** Payroll for the year: what the 941 or 943 will report, each posted payroll, and importing the next. */
 export function PayrollPanel({ isAgFarm, defaultForm, defaultCostCenter }: PayrollPanelProps) {
@@ -111,10 +127,19 @@ export function PayrollPanel({ isAgFarm, defaultForm, defaultCostCenter }: Payro
   >;
   const figure = (key: string, flat: string) => formatMoney(String(totals[key] ?? summary?.[flat] ?? "0"));
 
-  const grossCents = cents(grossWages);
-  const h2aCents = cents(h2aWages);
-  const withholdingCents = cents(withholdings);
-  const employerCents = cents(employerTaxes);
+  const grossParsed = parseStrictCents(grossWages, false);
+  const h2aParsed = parseStrictCents(h2aWages, true);
+  const withholdingParsed = parseStrictCents(withholdings, true);
+  const employerParsed = parseStrictCents(employerTaxes, true);
+  const grossCents = grossParsed ?? 0;
+  const h2aCents = h2aParsed ?? 0;
+  const withholdingCents = withholdingParsed ?? 0;
+  const employerCents = employerParsed ?? 0;
+  const hasInvalidAmount =
+    (grossWages.trim().length > 0 && grossParsed === null) ||
+    h2aParsed === null ||
+    withholdingParsed === null ||
+    employerParsed === null;
   const netCents = grossCents - withholdingCents;
   const bankName = bankAccounts.find((a) => a.code === bankAccount)?.name ?? bankAccount;
 
@@ -142,6 +167,14 @@ export function PayrollPanel({ isAgFarm, defaultForm, defaultCostCenter }: Payro
 
   const handlePost = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (grossParsed === null || h2aParsed === null || withholdingParsed === null || employerParsed === null) {
+      pushToast({
+        tone: "error",
+        title: "Enter valid dollar amounts",
+        detail: "Payroll amounts must be plain numbers with up to 2 decimal places (no letters or extra decimals).",
+      });
+      return;
+    }
     if (grossCents <= 0 || withholdingCents < 0 || employerCents < 0 || netCents < 0) {
       pushToast({
         tone: "error",
@@ -172,12 +205,12 @@ export function PayrollPanel({ isAgFarm, defaultForm, defaultCostCenter }: Payro
       lines: [
         {
           cost_center: costCenter.trim() || (isForm943 ? "FARM-OPS" : "OPS-MAIN"),
-          gross_wages: (grossCents / 100).toFixed(2),
-          employer_taxes: (employerCents / 100).toFixed(2),
-          employee_withholdings: (withholdingCents / 100).toFixed(2),
-          net_pay: (netCents / 100).toFixed(2),
+          gross_wages: formatCents(grossCents),
+          employer_taxes: formatCents(employerCents),
+          employee_withholdings: formatCents(withholdingCents),
+          net_pay: formatCents(netCents),
           ...(h2aCents > 0
-            ? { is_h2a_exempt: h2aCents >= grossCents, h2a_exempt_wages: (h2aCents / 100).toFixed(2) }
+            ? { is_h2a_exempt: h2aCents >= grossCents, h2a_exempt_wages: formatCents(h2aCents) }
             : {}),
           ...(enterpriseTag.trim() ? { enterprise_tag: enterpriseTag.trim() } : {}),
         },
@@ -450,7 +483,12 @@ export function PayrollPanel({ isAgFarm, defaultForm, defaultCostCenter }: Payro
             </div>
             <div className="field">
               <label htmlFor="pr-net">Net pay</label>
-              <input id="pr-net" className="input num" value={(Math.max(0, netCents) / 100).toFixed(2)} readOnly />
+              <input
+                id="pr-net"
+                className="input num"
+                value={hasInvalidAmount ? "Invalid amount" : formatCents(Math.max(0, netCents))}
+                readOnly
+              />
             </div>
           </div>
 

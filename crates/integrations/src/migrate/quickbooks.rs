@@ -2479,7 +2479,7 @@ fn parse_trial_balance_csv(
             staged.source_tb_credits = Some(cr);
             continue;
         }
-        if acct_name.is_empty() || (dr.is_zero() && cr.is_zero()) {
+        if acct_name.is_empty() || (dr_raw.is_empty() && cr_raw.is_empty()) {
             continue;
         }
 
@@ -6222,6 +6222,7 @@ fn finalize_and_maybe_commit(
         all_tb_codes.insert(k.clone());
     }
 
+    let has_source_tb_lines = !staged.source_account_nets.is_empty();
     let mut tb_lines = Vec::with_capacity(all_tb_codes.len());
     for code in all_tb_codes {
         let (dr, cr) = per_account
@@ -6232,14 +6233,19 @@ fn finalize_and_maybe_commit(
         let exp_net = staged.source_account_nets.get(&code).copied();
         let line_var = match exp_net {
             Some(exp) => (net - exp).round_dp(2),
+            None if has_source_tb_lines => net,
             None => Decimal::ZERO,
         };
         if !line_var.is_zero() {
             tied_out_to_source = false;
-            staged.errors.push(format!(
-                "Account '{code}' net balance ({net}) does not tie out to source expected net ({:?}); variance={line_var}",
-                exp_net
-            ));
+            match exp_net {
+                Some(exp) => staged.errors.push(format!(
+                    "Account '{code}' net balance ({net}) does not tie out to source expected net ({exp}); variance={line_var}"
+                )),
+                None => staged.errors.push(format!(
+                    "Account '{code}' net balance ({net}) is missing from supplied source Trial Balance (expected 0.00); variance={line_var}"
+                )),
+            }
         }
         let (name, account_type) = match acct_meta.get(&code) {
             Some(a) => (a.name.clone(), a.account_type),
@@ -6260,6 +6266,9 @@ fn finalize_and_maybe_commit(
     let balanced = variance.is_zero()
         && staged.journals.iter().all(|j| j.validate_balanced().is_ok())
         && staged.errors.is_empty();
+    if !balanced {
+        tied_out_to_source = false;
+    }
     let has_source_tb = !staged.source_account_nets.is_empty()
         || staged.source_tb_debits.is_some()
         || staged.source_tb_credits.is_some();
@@ -6351,7 +6360,36 @@ fn finalize_and_maybe_commit(
 
     // Persist Chart of Accounts, counterparties, items, journals, and subledgers in ONE atomic
     // SQLite transaction so any failure rolls back the entire migration cleanly.
-    let (accts_n, custs_n, vends_n, items_n) = db.with_writer_tx(|tx| {
+    let (accts_n, custs_n, vends_n, items_n, persisted_journals) = db.with_writer_tx(|tx| {
+        // Re-check existing journals inside the serialized writer transaction so two concurrent
+        // imports with conflicting amounts under the same ID cannot both report success.
+        let mut tx_existing_journals: BTreeMap<String, JournalEntry> = BTreeMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT aggregate_id, payload_json FROM events
+                 WHERE company = ?1 AND aggregate_type = 'journal' AND event_type = 'journal.posted'",
+            )?;
+            let rows = stmt.query_map([options.company.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (agg_id, payload_json) = row?;
+                if let Ok(je) = serde_json::from_str::<JournalEntry>(&payload_json) {
+                    tx_existing_journals.insert(agg_id, je);
+                }
+            }
+        }
+        for je in &staged.journals {
+            if let Some(existing) = tx_existing_journals.get(&je.id)
+                && journal_financial_fingerprint(existing) != journal_financial_fingerprint(je)
+            {
+                return Err(ErpError::Validation(format!(
+                    "Concurrent re-import conflict: journal '{}' already exists in company '{}' with different date, reference, accounts, or amounts",
+                    je.id, options.company
+                )));
+            }
+        }
+
         MasterStore::init_schema(tx)?;
 
         macro_rules! upsert_master {
@@ -6427,18 +6465,36 @@ fn finalize_and_maybe_commit(
             i_count += 1;
         }
 
-        if !all_envelopes.is_empty() {
-            TenantDb::append_events_in_tx(tx, &all_envelopes)?;
+        let mut new_envelopes = Vec::with_capacity(all_envelopes.len());
+        for ev in &all_envelopes {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE event_id = ?1)",
+                    [ev.id.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)?;
+            if !exists {
+                new_envelopes.push(ev.clone());
+            }
+        }
+        let actual_journals = new_envelopes
+            .iter()
+            .filter(|e| e.event_type == "journal.posted")
+            .count();
+        if !new_envelopes.is_empty() {
+            TenantDb::append_events_in_tx(tx, &new_envelopes)?;
         }
 
-        Ok((a_count, c_count, v_count, i_count))
+        Ok((a_count, c_count, v_count, i_count, actual_journals))
     })?;
 
+    let _ = appended_journals;
     report.accounts_persisted = accts_n;
     report.customers_persisted = custs_n;
     report.vendors_persisted = vends_n;
     report.items_persisted = items_n;
-    report.journals_persisted = appended_journals;
+    report.journals_persisted = persisted_journals;
     report.invoices_hydrated = sub_counts.invoices;
     report.bills_hydrated = sub_counts.bills;
     report.checks_hydrated = sub_counts.checks;
@@ -7227,7 +7283,11 @@ fn map_qb_account_type(raw_type: &str, name: &str) -> (AccountType, Option<&'sta
         "OCASSET" | "OTHER CURRENT ASSET" | "OTHER CURRENT ASSETS" => {
             let role = if lower_name.contains("undeposited") {
                 Some("undeposited_funds")
-            } else if lower_name.contains("inventory") {
+            } else if lower_name.contains("inventory")
+                || lower_name.contains("work in process")
+                || lower_name.contains("raw material")
+                || lower_name.contains("finished goods")
+            {
                 Some("inventory")
             } else {
                 None
@@ -7249,7 +7309,12 @@ fn map_qb_account_type(raw_type: &str, name: &str) -> (AccountType, Option<&'sta
                 Some("payroll_liability")
             } else if lower_name.contains("tax") {
                 Some("tax_payable")
-            } else if lower_name.contains("deferred") || lower_name.contains("unearned") {
+            } else if lower_name.contains("deferred")
+                || lower_name.contains("unearned")
+                || lower_name.contains("customer deposit")
+                || lower_name.contains("customer advance")
+                || lower_name.contains("retainer")
+            {
                 Some("deferred_revenue")
             } else {
                 None

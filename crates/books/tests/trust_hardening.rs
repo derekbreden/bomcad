@@ -7,13 +7,14 @@ use bomcad_books::{
     OpeningBalanceRequest, PostDepreciationRunV2Request, RecordCustomerDepositRequest,
     RegisterFixedAssetRequest, StatementFormat, build_accountant_zip_bytes, close_month,
     create_account, create_and_match_from_statement, import_statement_with_options, list_accounts,
-    list_statement_lines, post_depreciation_run, record_customer_deposit, record_opening_balances,
-    register_fixed_asset, verify_workspace,
+    list_statement_lines, post_depreciation_run, preview_depreciation, record_customer_deposit,
+    record_opening_balances, register_fixed_asset, verify_all_companies_in_db, verify_tenant_db,
+    verify_workspace,
 };
 use bomcad_erp_core::{AccountType, Actor, CompanyCode, PlantId, Qty, Role, accounts};
 use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest, MovementType};
 use bomcad_master::{BusinessProfile, CompanyRecord, MasterStore};
-use bomcad_platform_db::TenantDb;
+use bomcad_platform_db::{TenantDb, TenantRegistry, stage_verified_backup_bundle};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde_json::{from_value, json};
@@ -548,4 +549,205 @@ fn annual_depreciation_rejects_stale_replay_when_assets_change() {
         conflict.to_string().contains("already posted"),
         "expected stale depreciation run conflict, got {conflict}"
     );
+}
+
+#[test]
+fn backup_archive_with_attachments_verifies_and_restores_over_missing_live_attachments() {
+    let tmp = TempDir::new().unwrap();
+    let reg = TenantRegistry::open(tmp.path()).unwrap();
+    let db = reg.create_tenant("maple", Some("Maple Spoke Bikes")).unwrap();
+    db.with_writer_tx(|tx| {
+        MasterStore::init_schema(tx)?;
+        let co: CompanyRecord = from_value(json!({
+            "company_code": "US01",
+            "legal_name": "Maple Spoke Bikes",
+            "business_profile": BusinessProfile::SmbGeneral,
+            "base_currency": "USD"
+        }))?;
+        MasterStore::create(tx, &co)?;
+        Ok(())
+    })
+    .unwrap();
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        CompanyCode::from("US01"),
+        reg.tenant_dir("maple").unwrap().join("attachments"),
+        Some(BusinessProfile::SmbGeneral),
+    )
+    .unwrap();
+
+    let csv = "Date,Description,Amount,Reference\n2026-01-10,Deposit,25000.00,DEP-1\n";
+    let imp = import_statement_with_options(
+        &ws,
+        ImportStatementOptionsRequest {
+            account_code: "1100".into(),
+            format: StatementFormat::Csv,
+            source_label: "bank.csv".into(),
+            sign_convention: None,
+            statement_id: None,
+            period_start: None,
+            period_end: None,
+            opening_balance: None,
+            closing_balance: None,
+            raw_content: Some(csv.into()),
+            lines: vec![],
+            invert_signs: None,
+            csv_column_map: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(imp.imported_count, 1);
+
+    let archive_path = tmp.path().join("maple.tar.gz");
+    reg.backup_tenant("maple", &archive_path).unwrap();
+    let archive_bytes = std::fs::read(&archive_path).unwrap();
+
+    // 1. CLI-equivalent bundle verification stages SQLite + attachments together and passes all 8 checks.
+    let stage_tmp = TempDir::new().unwrap();
+    let staged_db_path = stage_verified_backup_bundle(&archive_bytes, stage_tmp.path()).unwrap();
+    let staged_db = Arc::new(TenantDb::open_read_only(&staged_db_path).unwrap());
+    let archive_report = verify_tenant_db(&staged_db, None).unwrap();
+    assert!(archive_report.passed, "{archive_report:#?}");
+    assert_eq!(archive_report.checks.len(), 8);
+
+    // 2. Delete the live attachments directory to simulate evidence loss, then restore in place
+    //    with the server's verification callback: restore must succeed and repair the attachment.
+    let live_att_dir = reg.tenant_dir("maple").unwrap().join("attachments");
+    std::fs::remove_dir_all(&live_att_dir).unwrap();
+    assert!(!verify_workspace(&ws).unwrap().passed);
+
+    reg.restore_tenant_in_place_verified("maple", &archive_bytes, |staged_sqlite| {
+        let sdb = Arc::new(TenantDb::open_read_only(staged_sqlite)?);
+        let reports = verify_all_companies_in_db(&sdb)?;
+        assert!(reports.iter().all(|r| r.passed), "{reports:#?}");
+        Ok(())
+    })
+    .unwrap();
+
+    let restored_db = reg.open_tenant("maple").unwrap();
+    let post_restore = verify_tenant_db(&restored_db, None).unwrap();
+    assert!(post_restore.passed, "{post_restore:#?}");
+}
+
+#[test]
+fn february_reversal_cannot_hide_january_unsupported_inventory_or_deposits_and_mapped_roles_checked() {
+    let tmp = TempDir::new().unwrap();
+    let (_db, ws) = open_ws(&tmp, BusinessProfile::EnterpriseMfg);
+    create_account(
+        &ws,
+        CreateAccountV2Request {
+            code: "1350".into(),
+            name: "Custom Inventory".into(),
+            account_type: AccountType::Asset,
+            role: AccountRole::Inventory,
+            parent_code: None,
+            tax_line_hint: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    record_opening_balances(
+        &ws,
+        OpeningBalanceRequest {
+            entry_id: "JAN-INV".into(),
+            date: d(2026, 1, 15),
+            memo: "Unsupported Jan inventory on 1350".into(),
+            lines: vec![
+                OpeningBalanceLine { account: "1350".into(), amount: dec("8400.00"), side: Some("debit".into()) },
+                OpeningBalanceLine { account: "3000".into(), amount: dec("8400.00"), side: Some("credit".into()) },
+            ],
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    // Unreversed 1350 Inventory must fail verify_workspace.
+    assert!(!verify_workspace(&ws).unwrap().passed);
+
+    // Reversing in February zeroes current balance so latest verify passes, yet January CPA export must refuse!
+    record_opening_balances(
+        &ws,
+        OpeningBalanceRequest {
+            entry_id: "FEB-REV".into(),
+            date: d(2026, 2, 2),
+            memo: "Feb reversal".into(),
+            lines: vec![
+                OpeningBalanceLine { account: "3000".into(), amount: dec("8400.00"), side: Some("debit".into()) },
+                OpeningBalanceLine { account: "1350".into(), amount: dec("8400.00"), side: Some("credit".into()) },
+            ],
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert!(verify_workspace(&ws).unwrap().passed);
+    let jan_err = build_accountant_zip_bytes(&ws, d(2026, 1, 1), d(2026, 1, 31), "enterprise_mfg")
+        .unwrap_err();
+    assert!(
+        jan_err.to_string().contains("2026-01-31"),
+        "expected January cutoff refusal after Feb reversal, got {jan_err}"
+    );
+}
+
+#[test]
+fn partial_section_179_election_honored_and_changed_asset_retry_rejected() {
+    let tmp = TempDir::new().unwrap();
+    let (_db, ws) = open_ws(&tmp, BusinessProfile::AgFarm);
+    register_fixed_asset(
+        &ws,
+        serde_json::from_value::<RegisterFixedAssetRequest>(serde_json::json!({
+            "asset_id": "SPRAY-179",
+            "name": "Orchard Sprayer",
+            "category": "Machinery",
+            "in_service_date": "2026-04-01",
+            "cost_basis": "52000.00",
+            "salvage_value": "0.00",
+            "useful_life_months": 60,
+            "method": "section179",
+            "section_179_election": "10000.00",
+            "bonus_depreciation_rate_override": "0.00",
+            "asset_account": "1500",
+            "funding_account": "1100",
+            "sign_off": owner()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Re-registering the same asset_id with a changed Section 179 election must fail closed.
+    let retry_err = register_fixed_asset(
+        &ws,
+        serde_json::from_value::<RegisterFixedAssetRequest>(serde_json::json!({
+            "asset_id": "SPRAY-179",
+            "name": "Orchard Sprayer",
+            "category": "Machinery",
+            "in_service_date": "2026-04-01",
+            "cost_basis": "52000.00",
+            "salvage_value": "0.00",
+            "useful_life_months": 60,
+            "method": "section179",
+            "section_179_election": "20000.00",
+            "bonus_depreciation_rate_override": "0.00",
+            "asset_account": "1500",
+            "funding_account": "1100",
+            "sign_off": owner()
+        }))
+        .unwrap(),
+    )
+    .unwrap_err();
+    assert!(retry_err.to_string().contains("already exists"), "{retry_err}");
+
+    let preview = preview_depreciation(
+        &ws,
+        &PostDepreciationRunV2Request {
+            run_id: "DEPR-PARTIAL-179".into(),
+            tax_year: 2026,
+            posting_date: d(2026, 12, 31),
+            asset_ids: vec![],
+            business_income_limit: None,
+            tax_regime: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(preview.total_depreciation, dec("10000.00"));
 }

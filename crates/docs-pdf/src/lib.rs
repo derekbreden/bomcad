@@ -507,6 +507,7 @@ mod w1_1d_tests {
             reviewed_by: None,
             reconciled_date: None,
             notes: vec!["No bank statement imported for this period.".into()],
+            has_open_exceptions: false,
             page_size_a4: false,
         };
         let bytes = render_bank_recon_pdf(&doc).expect("render bank recon");

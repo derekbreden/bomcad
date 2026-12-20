@@ -637,12 +637,22 @@ pub(super) fn collect_cpa_review_exceptions(
         }
     }
 
-    // 4. Farm accounts mapped onto Schedule F without an explicit tax_line_hint.
+    // 4. Farm accounts mapped onto Schedule F without an explicit tax_line_hint (both accrual and cash).
     if is_ag_farm {
+        let mut combined_balances: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
         for (code, amt) in &is.account_balances {
-            if amt.is_zero() {
-                continue;
+            if !amt.is_zero() {
+                combined_balances.insert(code.clone(), *amt);
             }
+        }
+        if let Ok(cash_is) = crate::reports::compute_cash_basis_income_statement(ws, from, to) {
+            for (code, amt) in &cash_is.account_balances {
+                if !amt.is_zero() {
+                    combined_balances.entry(code.clone()).or_insert(*amt);
+                }
+            }
+        }
+        for (code, amt) in &combined_balances {
             if let Some(acct) = catalog.get(code)
                 && acct.tax_line_hint.as_deref().map(str::trim).unwrap_or("").is_empty()
                 && !crate::reports::account_matches_farm_template(acct)

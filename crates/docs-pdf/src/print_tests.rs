@@ -448,6 +448,7 @@ fn bank_reconciliation_pdf_shows_zero_difference_and_cpa_signoff() {
         reviewed_by: Some("Delbert CPA".into()),
         reconciled_date: Some(nd(2026, 5, 2)),
         notes: vec![],
+        has_open_exceptions: false,
         page_size_a4: false,
     };
 

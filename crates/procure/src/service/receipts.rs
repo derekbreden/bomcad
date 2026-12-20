@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 
 use bomcad_erp_core::{
-    Actor, CostCenter, Currency, EventEnvelope, EventStore, FiscalPeriod, JournalEntry,
-    JournalLine, LotId, PartId, Permission, PlantId, Qty, StorageLocation, Unit, WbsId, accounts,
+    Actor, CostCenter, Currency, EventEnvelope, EventFilter, EventStore, FiscalPeriod,
+    JournalEntry, JournalLine, LotId, PartId, Permission, PlantId, Qty, StagingEventStore,
+    StorageLocation, Unit, WbsId, accounts,
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, append_journal_entries_to_db, build_tenant_ledger_policy, default_plant_for_company,
@@ -423,9 +424,9 @@ pub fn receive_po(
     }
 
     staging.record_expected("po", &po.id, po_version)?;
-    staging.commit()?;
+    let (staged_events, expected_versions) = staging.into_parts()?;
 
-    // Mirror updated qty_received, status, and WO outside costs into MasterStore.
+    // Commit receipt events, stock movements, and PO / WO master mirrors inside ONE atomic SQLite transaction.
     let master_status = match po.status {
         PoStatus::Draft => PurchaseOrderStatus::Draft,
         PoStatus::Approved => PurchaseOrderStatus::Issued,
@@ -434,7 +435,14 @@ pub fn receive_po(
         PoStatus::Closed => PurchaseOrderStatus::Closed,
         PoStatus::Cancelled => PurchaseOrderStatus::Cancelled,
     };
-    let _ = db.with_writer_tx(|tx| {
+    let expected_slice: Vec<(&str, &str, u64)> = expected_versions
+        .iter()
+        .map(|((agg_type, agg_id), ver)| (agg_type.as_str(), agg_id.as_str(), *ver))
+        .collect();
+    db.with_writer_tx(|tx| {
+        if !staged_events.is_empty() {
+            TenantDb::append_expected_in_tx(tx, &expected_slice, &staged_events)?;
+        }
         if let Some(mut stored) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.id)? {
             for pl in &mut stored.data.lines {
                 if let Some(updated_line) = po.lines.iter().find(|l| l.line_no == pl.line_no) {
@@ -459,18 +467,24 @@ pub fn receive_po(
             } else {
                 master_status
             };
-            let _ = MasterStore::update(tx, &stored.data, stored.version);
+            MasterStore::update(tx, &stored.data, stored.version)
+                .map_err(|e| bomcad_erp_core::ErpError::Storage(format!("updating PO master record '{}': {e}", po.id)))?;
         }
         for (wo_id, outside_delta) in &wo_outside_cost_deltas {
             if let Some(mut wo_stored) = MasterStore::get::<WorkOrderRecord>(tx, wo_id)?
                 && wo_stored.data.company == po.company
             {
                 wo_stored.data.actual_outside_cost += *outside_delta;
-                let _ = MasterStore::update(tx, &wo_stored.data, wo_stored.version);
+                MasterStore::update(tx, &wo_stored.data, wo_stored.version).map_err(|e| {
+                    bomcad_erp_core::ErpError::Storage(format!(
+                        "updating work order '{}' outside cost: {e}",
+                        wo_id
+                    ))
+                })?;
             }
         }
         Ok(())
-    });
+    })?;
 
     let wo_wip_charged: BTreeMap<String, String> = wo_outside_cost_deltas
         .iter()
@@ -519,8 +533,17 @@ pub fn capitalize_landed_cost(
         req.gr_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
     ) {
         let po = PurchaseOrder::replay_from_store_for_company(db, &company, po_id)?;
-        enforce_write(lc, &po.company, Some(&po.plant), Permission::PostStock)?;
+        enforce_write(lc, &po.company, Some(&po.plant), Permission::AdjustStock)?;
         let fx = parse_decimal_opt(req.fx_rate_to_functional.as_deref(), "fx_rate_to_functional")?;
+        let staging = StagingEventStore::new(db);
+        let po_version = db
+            .query(&EventFilter {
+                company: Some(po.company.clone()),
+                aggregate_type: Some("po".to_string()),
+                aggregate_id: Some(po.id.clone()),
+                ..Default::default()
+            })?
+            .len() as u64;
         let res = capitalize_landed_cost_to_receipt(
             &po,
             gr_id,
@@ -528,13 +551,12 @@ pub fn capitalize_landed_cost(
             posting_date,
             fx,
             caller.actor,
-            db,
+            &staging,
             "landed-cost",
         )?;
 
         let policy = build_tenant_ledger_policy(db, &po.company, "landed-cost")?;
         let mut fifo_capitalized = Vec::new();
-        let mut posted_gl_via_ledger = false;
         let receipt = po
             .receipts
             .iter()
@@ -600,25 +622,16 @@ pub fn capitalize_landed_cost(
             {
                 mvt.qty = Qty::new(line.quantity_received, u);
             }
-            if let Ok(mvt_res) = LedgerService::post_movement(db, caller.actor, &policy, mvt) {
-                posted_gl_via_ledger = true;
-                fifo_capitalized.push(json!({
-                    "part_id": line.part_id.as_str(),
-                    "stock_event_id": mvt_res.stock_event_id,
-                    "journal_event_id": mvt_res.journal_events.first().map(|e| e.id),
-                    "capitalized_amount": charge.amount.to_string(),
-                }));
-            }
+            let mvt_res = LedgerService::post_movement(&staging, caller.actor, &policy, mvt)?;
+            fifo_capitalized.push(json!({
+                "part_id": line.part_id.as_str(),
+                "stock_event_id": mvt_res.stock_event_id,
+                "journal_event_id": mvt_res.journal_events.first().map(|e| e.id),
+                "capitalized_amount": charge.amount.to_string(),
+            }));
         }
-        if !posted_gl_via_ledger {
-            append_journal_entries_to_db(
-                db,
-                &caller.actor.id,
-                "landed-cost",
-                Some(&po.plant),
-                std::slice::from_ref(&res.journal_entry),
-            )?;
-        }
+        staging.record_expected("po", &po.id, po_version)?;
+        staging.commit()?;
 
         let event = json!({
             "kind": "procure.landed_cost_capitalized",
