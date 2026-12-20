@@ -119,16 +119,26 @@ export function PauseModal({ target, catalog, busy, onClose, onSubmit }: PauseMo
           />
         </label>
 
-        {!selected.planned && (
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={reportBreakdown}
-              onChange={e => setReportBreakdown(e.target.checked)}
-            />
-            Report machine breakdown on {target.op.workCenterId}
-          </label>
-        )}
+        <label
+          aria-hidden={selected.planned}
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 8,
+            fontSize: 13,
+            cursor: selected.planned ? "default" : "pointer",
+            visibility: selected.planned ? "hidden" : "visible",
+          }}
+        >
+          <input
+            type="checkbox"
+            disabled={selected.planned}
+            tabIndex={selected.planned ? -1 : 0}
+            checked={!selected.planned && reportBreakdown}
+            onChange={e => setReportBreakdown(e.target.checked)}
+          />
+          Report machine breakdown on {target.op.workCenterId}
+        </label>
       </div>
     </DrawerModal>
   );

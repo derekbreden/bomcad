@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Download } from "lucide-react";
 import {
@@ -71,6 +71,10 @@ function MeasuredModel({
   const [stlScopeAll, setStlScopeAll] = useState(false);
   const [stlNotice, setStlNotice] = useState("");
   const [stlError, setStlError] = useState("");
+  const stlPanelRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (stlOpen) stlPanelRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+  }, [stlOpen]);
   const [inputUnit, setInputUnit] = useState<"m" | "mm" | "in" | undefined>(
     /\.glb$/i.test(file.name) ? "m" : /\.stl$/i.test(file.name) ? "mm" : undefined,
   );
@@ -114,7 +118,7 @@ function MeasuredModel({
 
   return <>
     <div className="model-viewport">
-      <BomcadViewer3D bytes={model.bytes} fileName={model.name} height="clamp(230px, 55dvh, 640px)"
+      <BomcadViewer3D bytes={model.bytes} fileName={model.name} height={allowStlExport ? "clamp(230px, 46dvh, 520px)" : "clamp(230px, 55dvh, 640px)"}
         className="local-preview" inputUnit={inputUnit} mode={openingMode}
         theme={theme} onLoad={setInfo} selectedSolid={selection?.solid} isolatedSolid={choosePart ? isolated : undefined}
         measuredPoints={dimension?.points} onMeasure={onSizeChange && (reading => {
@@ -180,7 +184,7 @@ function MeasuredModel({
       )}
     </div>}
     {allowStlExport && stlOpen && stlInfo && stlInfo.triangleCount > 0 && (
-      <div className="local-model-stl" role="region" aria-label="Export STL">
+      <div ref={stlPanelRef} className="local-model-stl" role="region" aria-label="Export STL">
         <div className="local-model-stl-facts">
           <strong className="local-model-stl-scope">
             {stlTargetSolid || (solids.length > 1

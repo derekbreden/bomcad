@@ -169,6 +169,10 @@ describe("OeeCalculator", () => {
     await waitFor(() => {
       expect(screen.getByLabelText("Unplanned downtime 4 reason")).toBeTruthy();
     });
+
+    // Saved shifts heading uses proper pluralization ("Saved shift summaries").
+    fireEvent.click(screen.getByRole("button", { name: "Saved shifts" }));
+    expect(await screen.findByRole("heading", { name: "Saved shift summaries" })).toBeTruthy();
   });
 
   it("embeds the editable shift record inside its generated PDF so it can be reopened", async () => {

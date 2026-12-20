@@ -5,6 +5,11 @@ import { keptWorkOf } from "./store";
 import type { KeptWork, WorkKind } from "./work";
 import "./kept.css";
 
+function pluralizeNoun(noun: string): string {
+  if (/[^aeiou]y$/i.test(noun)) return noun.slice(0, -1) + "ies";
+  return noun + "s";
+}
+
 /** The work of one kind this device keeps, latest first, to find and open again. */
 export function SavedWork<Fields>({ kind, detail, state, onOpen }: {
   kind: WorkKind<Fields>;
@@ -21,7 +26,7 @@ export function SavedWork<Fields>({ kind, detail, state, onOpen }: {
     void keptWorkOf(kind).then(found => { if (live) setSaved(found); });
     return () => { live = false; };
   }, [kind]);
-  const plural = kind.noun + "s";
+  const plural = pluralizeNoun(kind.noun);
   const wanted = search.trim().toLowerCase();
   const matching = saved?.filter(work => [kind.title(work.draft), detail(work.draft), work.id]
     .some(value => value.toLowerCase().includes(wanted))) ?? [];

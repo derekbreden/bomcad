@@ -71,7 +71,7 @@ function RecoveryLinkAction({ link }: { link?: string }) {
   </div>;
 }
 
-export function GuestSalesReview({ record, revision, actionsRef, aside, onRevise, onConvert, invoice, onSelectRevision }: {
+export function GuestSalesReview({ record, revision, actionsRef, aside, onRevise, onConvert, invoice, onSelectRevision, onPreviewCustomer }: {
   record: GuestSalesRecord;
   revision: GuestSalesRevision;
   actionsRef: Ref<HTMLDivElement>;
@@ -80,6 +80,7 @@ export function GuestSalesReview({ record, revision, actionsRef, aside, onRevise
   onConvert?: () => void;
   invoice?: GuestSalesRecord;
   onSelectRevision: (revision: number) => void;
+  onPreviewCustomer?: (link: string) => void;
 }) {
   const paper = usePaper(record, revision);
   const { copy } = paper;
@@ -120,6 +121,8 @@ export function GuestSalesReview({ record, revision, actionsRef, aside, onRevise
           <ShareWork link={paper.customerLink} title={copy.job || salesCopyHeading(copy)} subtitle={salesCopyHeading(copy)}
             noun={salesKind(record.kind).noun}
             labels={{ share: "Share with customer", copy: "Copy customer link", copied: "Customer link copied" }}
+            previewLabel="Preview customer view"
+            onPreview={onPreviewCustomer}
             codeOpen={codeOpen} onCodeOpen={setCodeOpen} />
         </div>
         <RecoveryLinkAction link={paper.recoveryLink} />

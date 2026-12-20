@@ -141,7 +141,7 @@
 
 .oee-tone-productive { background: #095d56; }
 .oee-tone-equipment { background: #b42318; }
-.oee-tone-setup { background: #c2610c; }
+.oee-tone-setup { background: #a85000; }
 .oee-tone-holds { background: #9a6700; }
 .oee-tone-speed { background: #1d4ed8; }
 .oee-tone-scrap { background: #6d28d9; }
@@ -347,7 +347,7 @@
 }
 
 .oee-stop-min {
-  text-align: right;
+  text-align: left;
 }
 
 .oee-remove {

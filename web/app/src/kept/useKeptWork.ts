@@ -19,6 +19,16 @@ function remember(id?: string) {
   window.history.replaceState(window.history.state, "", address);
 }
 
+function isEditingTextField(): boolean {
+  const el = document.activeElement;
+  if (!(el instanceof HTMLElement)) return false;
+  if (el instanceof HTMLTextAreaElement) return true;
+  if (el instanceof HTMLInputElement) {
+    return !["button", "submit", "reset", "checkbox", "radio", "range", "file"].includes(el.type);
+  }
+  return el.isContentEditable;
+}
+
 async function firstWork<Fields>(kinds: readonly WorkKind<Fields>[], kind: WorkKind<Fields>, blank: () => KeptWork<Fields>) {
   const address = window.location.href;
   const incoming = carriesWork(address) ? await readWorkLink(address, kinds) : undefined;
@@ -43,6 +53,48 @@ export function useKeptWork<Fields>(kinds: readonly WorkKind<Fields>[], kind: Wo
   const [unkept, setUnkept] = useState(false);
   const [unread, setUnread] = useState(false);
   const setup = useRef({ kinds, kind, blank });
+  const pendingRemember = useRef<{ id?: string; timer?: ReturnType<typeof setTimeout> }>({});
+
+  const flushRemember = useCallback(() => {
+    const pending = pendingRemember.current;
+    if (pending.timer !== undefined) {
+      clearTimeout(pending.timer);
+      pending.timer = undefined;
+      remember(pending.id);
+    }
+  }, []);
+
+  const scheduleRemember = useCallback((id?: string) => {
+    const pending = pendingRemember.current;
+    if (pending.timer !== undefined) {
+      clearTimeout(pending.timer);
+      pending.timer = undefined;
+    }
+    if (!isEditingTextField()) {
+      remember(id);
+      return;
+    }
+    pending.id = id;
+    pending.timer = setTimeout(() => {
+      pending.timer = undefined;
+      remember(pending.id);
+    }, 450);
+  }, []);
+
+  useEffect(() => {
+    const onFocusOut = () => {
+      if (pendingRemember.current.timer !== undefined) {
+        queueMicrotask(() => {
+          if (!isEditingTextField()) flushRemember();
+        });
+      }
+    };
+    window.addEventListener("focusout", onFocusOut);
+    return () => {
+      window.removeEventListener("focusout", onFocusOut);
+      flushRemember();
+    };
+  }, [flushRemember]);
 
   useEffect(() => {
     let live = true;
@@ -60,25 +112,25 @@ export function useKeptWork<Fields>(kinds: readonly WorkKind<Fields>[], kind: Wo
     setOpened({ work: next });
     const stored = await keepWork(next, previous);
     setUnkept(!stored);
-    if (stored) remember(next.id);
+    if (stored) scheduleRemember(next.id);
     return stored;
-  }, []);
+  }, [scheduleRemember]);
 
   const show = useCallback((work: KeptWork<Fields>) => {
     setOpened({ work });
     setUnkept(false);
     setUnread(false);
-    void keptWork(work.id, setup.current.kinds).then(found => remember(found && work.id));
-  }, []);
+    void keptWork(work.id, setup.current.kinds).then(found => scheduleRemember(found && work.id));
+  }, [scheduleRemember]);
 
   const accept = useCallback(async (incoming: KeptWork<Fields>) => {
     const { work, shown, stored } = await keepOpened(incoming, setup.current.kinds);
     setOpened({ work, shown });
     setUnkept(!stored);
     setUnread(false);
-    if (stored) remember(work.id);
+    if (stored) scheduleRemember(work.id);
     return { work, shown, stored };
-  }, []);
+  }, [scheduleRemember]);
 
   const open = useCallback(async (input: File | string) => {
     const incoming = await readWorkInput(input, setup.current.kinds);

@@ -90,6 +90,10 @@ class BomcadViewer extends HTMLElement {
           <button data-mode="measure" title="Measure an edge, diameter or gap">Measure</button>
           <button data-mode="pick" title="Click a face or edge to copy its geometry">Pick</button>
         </div>
+        <div class="seg" role="group" aria-label="Zoom">
+          <button data-act="zoom-in" aria-label="Zoom in" title="Zoom in (+)">+</button>
+          <button data-act="zoom-out" aria-label="Zoom out" title="Zoom out (−)">−</button>
+        </div>
         <div class="btn"><button data-act="fit" title="Frame everything (F)">Frame</button></div>
       </div>
       <div class="info" part="info"></div>
@@ -104,6 +108,8 @@ class BomcadViewer extends HTMLElement {
     this.state = { xray: new Set(), hidden: new Set(), lit: new Set() };
     this.layers = null;
     root.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", () => this.setAttribute("mode", b.dataset.mode)));
+    this.$("[data-act=zoom-in]").addEventListener("click", () => this.#zoomStep(0.78));
+    this.$("[data-act=zoom-out]").addEventListener("click", () => this.#zoomStep(1.28));
     this.$("[data-act=fit]").addEventListener("click", () => this.frame());
   }
 
@@ -611,6 +617,25 @@ class BomcadViewer extends HTMLElement {
     return ray.intersectPlane(plane, new THREE.Vector3()) || this.controls.target.clone();
   }
 
+  #zoomStep(factor) {
+    if (!this.scene) return;
+    this.#zoomAt(this.controls.target.clone(), factor);
+  }
+
+  #pageCanScroll() {
+    let node = this.parentNode;
+    while (node) {
+      if (node instanceof ShadowRoot) { node = node.host; continue; }
+      if (node instanceof Element && node !== document.documentElement && node !== document.body) {
+        const overflowY = getComputedStyle(node).overflowY;
+        if ((overflowY === "auto" || overflowY === "scroll") && node.scrollHeight > node.clientHeight + 2) return true;
+      }
+      node = node.parentNode;
+    }
+    const root = document.scrollingElement;
+    return Boolean(root && root.scrollHeight > root.clientHeight + 2);
+  }
+
   // --- input ---
 
   #wireInput() {
@@ -619,6 +644,7 @@ class BomcadViewer extends HTMLElement {
     let pinch = 0;
     canvas.addEventListener("wheel", (e) => {
       if (!this.scene) return;
+      if (!e.ctrlKey && !e.metaKey && this.#pageCanScroll()) return;
       e.preventDefault();
       const scale = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;
       const factor = Math.exp(THREE.MathUtils.clamp(e.deltaY * scale, -200, 200) * 0.0015);
@@ -671,6 +697,8 @@ class BomcadViewer extends HTMLElement {
     canvas.addEventListener("pointerleave", () => { this.hoverAt = null; this.#clearHover(); });
     canvas.addEventListener("keydown", (e) => {
       if (e.key === "f" || e.key === "F") this.frame();
+      else if (e.key === "+" || e.key === "=") this.#zoomStep(0.78);
+      else if (e.key === "-" || e.key === "_") this.#zoomStep(1.28);
       else if (e.key === "Escape") this.clear();
       else if (e.key === "p" || e.key === "P") this.mode = this.mode === "pick" ? "select" : "pick";
     });

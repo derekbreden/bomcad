@@ -91,7 +91,8 @@ pre code { background: none; padding: 0; font-size: 0.84rem; overflow-wrap: norm
 .soft, .lead { color: var(--soft); }
 .lead { font-size: clamp(1.04rem, 1.4vw, 1.16rem); line-height: 1.58; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.skip { position: absolute; left: 1rem; top: -3rem; background: var(--panel); padding: 0.5rem 0.75rem; border-radius: 0.5rem; z-index: 20; }
+.skip { position: absolute; left: 1rem; top: -6rem; white-space: nowrap; background: var(--panel); padding: 0.5rem 0.75rem; border-radius: 0.5rem; z-index: 20; }
+.skip:not(:focus) { clip-path: inset(50%); width: 1px; height: 1px; padding: 0; overflow: hidden; }
 .skip:focus { top: 0.75rem; }
 
 /* Header and footer */

@@ -16,6 +16,15 @@ export type ShopSort = "due_asc" | "due_desc" | "priority";
 
 export type ShopOpStatus = "Running" | "Paused" | "BlockedByNcr" | "Ready" | "Waiting" | "Completed";
 
+export interface ShopRoutingOpDraft {
+  seq: number;
+  description: string;
+  workCenterId: string;
+  setupMinutes: string;
+  runMinutesPerUnit: string;
+  minSendAhead: string;
+}
+
 export interface ShopComponentRow extends WorkOrderComponentRecord {
   onHand?: number;
   available?: number;

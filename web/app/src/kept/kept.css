@@ -19,6 +19,8 @@ a.work-code:focus-visible { outline: 2px solid var(--accent-ring, rgba(9, 93, 86
 .kept-code svg { width: min(100%, 340px); height: auto; border-radius: 4px; }
 .kept-code small { color: var(--ink-secondary); }
 .kept-code .input { width: 100%; }
+.kept-code-link { width: 100%; text-align: left; }
+.kept-code-link .input { font-size: 12px; }
 
 .kept-holding { outline: 2px dashed var(--accent-border); outline-offset: 10px; border-radius: 4px; }
 

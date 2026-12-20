@@ -369,6 +369,29 @@ pub fn list_work_orders(
     }))
 }
 
+/// Resolves work order start and due dates while tolerating local-evening requests where
+/// the client's calendar day is one day behind UTC when `start_date` is omitted.
+pub fn resolve_work_order_dates(
+    start_date_raw: Option<&str>,
+    due_date_raw: Option<&str>,
+    utc_today: NaiveDate,
+) -> OpsServiceResult<(NaiveDate, NaiveDate)> {
+    let explicit_start = parse_date_opt(start_date_raw, "start_date")?;
+    let explicit_due = parse_date_opt(due_date_raw, "due_date")?;
+    let start_date = match (explicit_start, explicit_due) {
+        (Some(start), _) => start,
+        (None, Some(due)) if due == utc_today - chrono::Duration::days(1) => due,
+        (None, _) => utc_today,
+    };
+    let due_date = explicit_due.unwrap_or(start_date + chrono::Duration::days(7));
+    if due_date < start_date {
+        return Err(OpsServiceError::Validation(
+            "due_date cannot precede start_date".into(),
+        ));
+    }
+    Ok((start_date, due_date))
+}
+
 pub fn create_work_order(
     db: &TenantDb,
     caller: OpsCaller<'_>,
@@ -403,15 +426,11 @@ pub fn create_work_order(
             "qty_ordered must be positive".into(),
         ));
     }
-    let today = Utc::now().date_naive();
-    let start_date = parse_date_opt(req.start_date.as_deref(), "start_date")?.unwrap_or(today);
-    let due_date = parse_date_opt(req.due_date.as_deref(), "due_date")?
-        .unwrap_or(start_date + chrono::Duration::days(7));
-    if due_date < start_date {
-        return Err(OpsServiceError::Validation(
-            "due_date cannot precede start_date".into(),
-        ));
-    }
+    let (start_date, due_date) = resolve_work_order_dates(
+        req.start_date.as_deref(),
+        req.due_date.as_deref(),
+        Utc::now().date_naive(),
+    )?;
 
     let part_id = PartId::new(item_str);
     let item_record = db.with_reader(|conn| {
@@ -1828,5 +1847,29 @@ mod tests {
         assert_eq!(ok_out.data["record"]["status"], "released");
         assert_eq!(ok_out.data["record"]["components"][0]["part_id"], "LEAF-B");
         assert_eq!(ok_out.data["record"]["components"][0]["qty_required"], "18");
+    }
+
+    #[test]
+    fn evening_utc_rollover_accepts_local_today_due_date() {
+        let utc_tomorrow = d(2026, 12, 20);
+        let (start, due) = resolve_work_order_dates(None, Some("2026-12-19"), utc_tomorrow)
+            .expect("local today one day behind UTC should be accepted when start_date is omitted");
+        assert_eq!(start, d(2026, 12, 19));
+        assert_eq!(due, d(2026, 12, 19));
+
+        let (exp_start, exp_due) =
+            resolve_work_order_dates(Some("2026-12-19"), Some("2026-12-19"), utc_tomorrow)
+                .expect("explicit local start_date matching due_date should succeed");
+        assert_eq!(exp_start, d(2026, 12, 19));
+        assert_eq!(exp_due, d(2026, 12, 19));
+
+        let explicit_err =
+            resolve_work_order_dates(Some("2026-12-20"), Some("2026-12-19"), utc_tomorrow)
+                .expect_err("explicit due_date before start_date should still fail");
+        assert!(explicit_err.to_string().contains("due_date cannot precede start_date"));
+
+        let stale_err = resolve_work_order_dates(None, Some("2026-12-17"), utc_tomorrow)
+            .expect_err("due_date multiple days before UTC today should fail");
+        assert!(stale_err.to_string().contains("due_date cannot precede start_date"));
     }
 }

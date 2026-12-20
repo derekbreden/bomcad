@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
+import { Plus, Trash2 } from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { parseDecimal, todayIsoDate } from "../../../lib/format";
-import type { ShopWorkOrder } from "./shopTypes";
+import type { ShopRoutingOpDraft, ShopWorkOrder } from "./shopTypes";
 
 export interface ReceiveFinishedModalProps {
   wo: ShopWorkOrder | null;
@@ -87,9 +88,40 @@ export function ReceiveFinishedModal({ wo, busy, onClose, onSubmit }: ReceiveFin
   );
 }
 
+function defaultNewWoOps(
+  itemId: string,
+  routings: Array<{ id: string; version: number; data: Record<string, unknown> }>,
+): ShopRoutingOpDraft[] {
+  const matched = itemId
+    ? routings.find(r => String(r.data.item_id ?? r.data.part_id ?? "") === itemId)
+    : undefined;
+  const rawOps = Array.isArray(matched?.data.ops) ? (matched.data.ops as Array<Record<string, unknown>>) : [];
+  if (rawOps.length > 0) {
+    return rawOps.map((op, idx) => ({
+      seq: Number(op.op_seq ?? op.seq ?? (idx + 1) * 10),
+      description: String(op.name ?? op.description ?? `Operation ${(idx + 1) * 10}`),
+      workCenterId: String(op.work_center_id ?? "WC-SHOP"),
+      setupMinutes: String(op.setup_minutes ?? "15"),
+      runMinutesPerUnit: String(op.run_minutes_per_unit ?? "10"),
+      minSendAhead: op.min_send_ahead ? String(op.min_send_ahead) : "",
+    }));
+  }
+  return [
+    {
+      seq: 10,
+      description: "Shop Operation",
+      workCenterId: "WC-SHOP",
+      setupMinutes: "15",
+      runMinutesPerUnit: "10",
+      minSendAhead: "",
+    },
+  ];
+}
+
 export interface NewWorkOrderModalProps {
   open: boolean;
   items: Array<{ id: string; data: Record<string, unknown> }>;
+  routings: Array<{ id: string; version: number; data: Record<string, unknown> }>;
   plants: string[];
   busy: boolean;
   onClose: () => void;
@@ -98,12 +130,15 @@ export interface NewWorkOrderModalProps {
     revision: string;
     plant_id: string;
     qty_ordered: string;
+    start_date: string;
     due_date: string;
     auto_release: boolean;
+    operations: ShopRoutingOpDraft[];
+    routingCustomized: boolean;
   }) => Promise<void> | void;
 }
 
-export function NewWorkOrderModal({ open, items, plants, busy, onClose, onSubmit }: NewWorkOrderModalProps) {
+export function NewWorkOrderModal({ open, items, routings, plants, busy, onClose, onSubmit }: NewWorkOrderModalProps) {
   const firstItem = items[0];
   const revOf = (itemId: string) => {
     const found = items.find(i => i.id === itemId)?.data;
@@ -113,8 +148,10 @@ export function NewWorkOrderModal({ open, items, plants, busy, onClose, onSubmit
   const [revision, setRevision] = useState(firstItem ? revOf(firstItem.id) : "A");
   const [plantId, setPlantId] = useState(plants[0] ?? "US01-01");
   const [qty, setQty] = useState("10");
-  const [dueDate, setDueDate] = useState(todayIsoDate());
+  const [dueDate, setDueDate] = useState(todayIsoDate(7));
   const [autoRelease, setAutoRelease] = useState(false);
+  const [operations, setOperations] = useState<ShopRoutingOpDraft[]>(() => defaultNewWoOps(firstItem?.id ?? "", routings));
+  const [routingCustomized, setRoutingCustomized] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -123,17 +160,54 @@ export function NewWorkOrderModal({ open, items, plants, busy, onClose, onSubmit
     setRevision(initial ? revOf(initial) : "A");
     setPlantId(plants[0] ?? "US01-01");
     setQty("10");
-    setDueDate(todayIsoDate());
+    setDueDate(todayIsoDate(7));
     setAutoRelease(false);
-  }, [open, items, plants]);
+    setOperations(defaultNewWoOps(initial, routings));
+    setRoutingCustomized(false);
+  }, [open, items, routings, plants]);
 
   if (!open) return null;
+
+  function addOperation() {
+    setRoutingCustomized(true);
+    setOperations(prev => {
+      const nextSeq = prev.length > 0 ? Math.max(...prev.map(o => o.seq)) + 10 : 10;
+      const updatedPrev = prev.map((op, idx) =>
+        idx === prev.length - 1 && !op.minSendAhead
+          ? { ...op, minSendAhead: String(Math.max(1, Math.min(3, Math.floor(parseDecimal(qty) / 2) || 1))) }
+          : op,
+      );
+      return [
+        ...updatedPrev,
+        {
+          seq: nextSeq,
+          description: nextSeq === 20 ? "Deburr & Inspect" : `Operation ${nextSeq}`,
+          workCenterId: nextSeq === 20 ? "WC-BENCH" : `WC-OP${nextSeq}`,
+          setupMinutes: "10",
+          runMinutesPerUnit: "5",
+          minSendAhead: "",
+        },
+      ];
+    });
+  }
+
+  function updateOperation(index: number, patch: Partial<ShopRoutingOpDraft>) {
+    setRoutingCustomized(true);
+    setOperations(prev => prev.map((op, idx) => (idx === index ? { ...op, ...patch } : op)));
+  }
+
+  function removeOperation(index: number) {
+    if (operations.length <= 1) return;
+    setRoutingCustomized(true);
+    setOperations(prev => prev.filter((_, idx) => idx !== index).map((op, idx) => ({ ...op, seq: (idx + 1) * 10 })));
+  }
 
   return (
     <DrawerModal
       open
       onClose={onClose}
       variant="modal"
+      width="lg"
       title="New Work Order"
       ariaLabel="New work order"
       footer={
@@ -149,8 +223,11 @@ export function NewWorkOrderModal({ open, items, plants, busy, onClose, onSubmit
               revision: revision.trim() || "A",
               plant_id: plantId.trim() || "US01-01",
               qty_ordered: qty.trim() || "1",
-              due_date: dueDate,
+              start_date: todayIsoDate(),
+              due_date: dueDate || todayIsoDate(7),
               auto_release: autoRelease,
+              operations,
+              routingCustomized,
             })}
           >
             {busy ? "Creating…" : "Create Work Order"}
@@ -158,48 +235,156 @@ export function NewWorkOrderModal({ open, items, plants, busy, onClose, onSubmit
         </>
       }
     >
-      <div className="shop-form-grid">
-        <label className="shop-form-span">
-          Part
-          <input
-            type="text"
-            className="input"
-            list="shop-new-wo-parts"
-            data-testid="new-wo-part-input"
-            value={partId}
-            onChange={e => {
-              const next = e.target.value;
-              setPartId(next);
-              const match = items.find(i => i.id === next);
-              if (match) setRevision(revOf(match.id));
-            }}
-          />
-          <datalist id="shop-new-wo-parts">
-            {items.map(item => (
-              <option key={item.id} value={item.id}>{String(item.data.name ?? item.id)}</option>
-            ))}
-          </datalist>
-        </label>
-        <label>
-          Revision
-          <input type="text" className="input" data-testid="new-wo-revision-input" value={revision} onChange={e => setRevision(e.target.value)} />
-        </label>
-        <label>
-          Quantity
-          <input type="number" min={1} className="input" value={qty} onChange={e => setQty(e.target.value)} />
-        </label>
-        <label>
-          Plant
-          <input type="text" className="input" value={plantId} onChange={e => setPlantId(e.target.value)} />
-        </label>
-        <label>
-          Due date
-          <input type="date" className="input" value={dueDate} onChange={e => setDueDate(e.target.value)} />
-        </label>
-        <label className="shop-form-span" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-          <input type="checkbox" data-testid="new-wo-auto-release-checkbox" checked={autoRelease} onChange={e => setAutoRelease(e.target.checked)} />
-          Release to shop floor immediately
-        </label>
+      <div style={{ display: "grid", gap: 16 }}>
+        <div className="shop-form-grid">
+          <label className="shop-form-span">
+            Part
+            <input
+              type="text"
+              className="input"
+              list="shop-new-wo-parts"
+              data-testid="new-wo-part-input"
+              value={partId}
+              onChange={e => {
+                const next = e.target.value;
+                setPartId(next);
+                const match = items.find(i => i.id === next);
+                if (match) setRevision(revOf(match.id));
+                if (!routingCustomized) setOperations(defaultNewWoOps(next, routings));
+              }}
+            />
+            <datalist id="shop-new-wo-parts">
+              {items.map(item => (
+                <option key={item.id} value={item.id}>{String(item.data.name ?? item.id)}</option>
+              ))}
+            </datalist>
+          </label>
+          <label>
+            Revision
+            <input type="text" className="input" data-testid="new-wo-revision-input" value={revision} onChange={e => setRevision(e.target.value)} />
+          </label>
+          <label>
+            Quantity
+            <input type="number" min={1} className="input" value={qty} onChange={e => setQty(e.target.value)} />
+          </label>
+          <label>
+            Plant
+            <input type="text" className="input" value={plantId} onChange={e => setPlantId(e.target.value)} />
+          </label>
+          <label>
+            Due date
+            <input type="date" className="input" data-testid="new-wo-due-date-input" value={dueDate} onChange={e => setDueDate(e.target.value)} />
+          </label>
+          <label className="shop-form-span" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <input type="checkbox" data-testid="new-wo-auto-release-checkbox" checked={autoRelease} onChange={e => setAutoRelease(e.target.checked)} />
+            Release to shop floor immediately
+          </label>
+        </div>
+
+        <section style={{ display: "grid", gap: 8, paddingTop: 10, borderTop: "1px solid var(--line-subtle)" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <strong style={{ fontSize: 13 }}>Routing operations &amp; send-ahead batch</strong>
+            <button type="button" className="btn" data-testid="new-wo-add-op-btn" onClick={addOperation}>
+              <Plus size={14} /> Add operation
+            </button>
+          </div>
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Op</th>
+                  <th>Description</th>
+                  <th>Work Center</th>
+                  <th>Setup (m)</th>
+                  <th>Run (m/ea)</th>
+                  <th>Send-ahead</th>
+                  <th aria-label="Remove" />
+                </tr>
+              </thead>
+              <tbody>
+                {operations.map((op, idx) => {
+                  const isLast = idx === operations.length - 1;
+                  return (
+                    <tr key={op.seq}>
+                      <td><strong>OP{op.seq}</strong></td>
+                      <td>
+                        <input
+                          type="text"
+                          className="input"
+                          aria-label={`OP${op.seq} description`}
+                          value={op.description}
+                          onChange={e => updateOperation(idx, { description: e.target.value })}
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="text"
+                          className="input"
+                          aria-label={`OP${op.seq} work center`}
+                          style={{ width: 108 }}
+                          value={op.workCenterId}
+                          onChange={e => updateOperation(idx, { workCenterId: e.target.value })}
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="number"
+                          min={0}
+                          step="any"
+                          className="input"
+                          aria-label={`OP${op.seq} setup minutes`}
+                          style={{ width: 64 }}
+                          value={op.setupMinutes}
+                          onChange={e => updateOperation(idx, { setupMinutes: e.target.value })}
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="number"
+                          min={0}
+                          step="any"
+                          className="input"
+                          aria-label={`OP${op.seq} run minutes`}
+                          style={{ width: 64 }}
+                          value={op.runMinutesPerUnit}
+                          onChange={e => updateOperation(idx, { runMinutesPerUnit: e.target.value })}
+                        />
+                      </td>
+                      <td>
+                        {isLast ? (
+                          <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>Final</span>
+                        ) : (
+                          <input
+                            type="number"
+                            min={0}
+                            step={1}
+                            className="input"
+                            aria-label={`OP${op.seq} send-ahead batch`}
+                            placeholder="Full"
+                            style={{ width: 68 }}
+                            value={op.minSendAhead}
+                            onChange={e => updateOperation(idx, { minSendAhead: e.target.value })}
+                          />
+                        )}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          disabled={operations.length <= 1}
+                          aria-label={`Remove OP${op.seq}`}
+                          onClick={() => removeOperation(idx)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
       </div>
     </DrawerModal>
   );
@@ -333,6 +518,7 @@ export function WorkOrderModals(props: {
   splitWo: ShopWorkOrder | null;
   rescheduleWos: ShopWorkOrder[];
   items: Array<{ id: string; data: Record<string, unknown> }>;
+  routings: Array<{ id: string; version: number; data: Record<string, unknown> }>;
   plants: string[];
   busy: boolean;
   onCloseComplete: () => void;
@@ -347,7 +533,15 @@ export function WorkOrderModals(props: {
   return (
     <>
       <ReceiveFinishedModal wo={props.completeWo} busy={props.busy} onClose={props.onCloseComplete} onSubmit={props.onSubmitComplete} />
-      <NewWorkOrderModal open={props.newWoOpen} items={props.items} plants={props.plants} busy={props.busy} onClose={props.onCloseNew} onSubmit={props.onSubmitNew} />
+      <NewWorkOrderModal
+        open={props.newWoOpen}
+        items={props.items}
+        routings={props.routings}
+        plants={props.plants}
+        busy={props.busy}
+        onClose={props.onCloseNew}
+        onSubmit={props.onSubmitNew}
+      />
       <SplitAndRescheduleModals
         splitWo={props.splitWo}
         rescheduleWos={props.rescheduleWos}

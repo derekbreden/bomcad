@@ -12,7 +12,7 @@ const sharesBySheet = () => typeof navigator.share === "function" && window.matc
  * computer, and the code shown large for someone in the room. Work nobody in the room could open
  * on a phone, such as a fit check whose model stays on a computer, shares its link alone.
  */
-export function ShareWork({ link, title, subtitle, noun, code: offersCode = true, labels, codeOpen, onCodeOpen }: {
+export function ShareWork({ link, title, subtitle, noun, code: offersCode = true, labels, previewLabel, onPreview, codeOpen, onCodeOpen }: {
   link?: string;
   /** What the person calls this work, such as the job. */
   title: string;
@@ -20,6 +20,8 @@ export function ShareWork({ link, title, subtitle, noun, code: offersCode = true
   noun: string;
   code?: boolean;
   labels?: { share: string; copy: string; copied: string };
+  previewLabel?: string;
+  onPreview?: (link: string) => void;
   codeOpen: boolean;
   onCodeOpen: (open: boolean) => void;
 }) {
@@ -33,27 +35,42 @@ export function ShareWork({ link, title, subtitle, noun, code: offersCode = true
     setManual(false);
   }, [link]);
 
-  const share = async () => {
-    if (!link) return;
-    if (sheet) {
-      try {
-        await navigator.share({ title, url: link });
-      } catch (error) {
-        if (!(error instanceof DOMException && error.name === "AbortError")) onCodeOpen(true);
-      }
-      return;
-    }
+  const copyLink = async () => {
+    if (!link) return false;
     try {
       await navigator.clipboard.writeText(link);
       setCopied(true);
+      setManual(false);
+      return true;
     } catch {
       setManual(true);
       onCodeOpen(true);
+      return false;
     }
   };
+
+  const share = async () => {
+    if (!link) return;
+    await copyLink();
+    if (sheet && code) onCodeOpen(true);
+  };
+
   const action = <button type="button" className="btn" disabled={!link} onClick={() => void share()}>
-    {sheet ? <><Share2 size={15} /> {text.share}</> : copied ? <><Check size={15} /> {text.copied}</> : <><Link2 size={15} /> {text.copy}</>}
+    {copied ? <><Check size={15} /> {text.copied}</>
+      : sheet ? <><Share2 size={15} /> {text.share}</>
+        : <><Link2 size={15} /> {text.copy}</>}
   </button>;
+
+  const modalFooter = <>
+    {onPreview && link && (
+      <button type="button" className="btn" onClick={() => { onCodeOpen(false); onPreview(link); }}>
+        {previewLabel ?? "Preview customer view"}
+      </button>
+    )}
+    <button type="button" className="btn btn-primary" disabled={!link} onClick={() => void copyLink()}>
+      {copied ? <><Check size={15} /> {text.copied}</> : <><Link2 size={15} /> {text.copy}</>}
+    </button>
+  </>;
 
   return <>
     {action}
@@ -61,15 +78,17 @@ export function ShareWork({ link, title, subtitle, noun, code: offersCode = true
       <QrCode size={15} /><span className="kept-wide"> QR code</span>
     </button>}
     {codeOpen && link && (code || manual) && <DrawerModal open variant="modal" width="sm" title={title} subtitle={subtitle}
-      onClose={() => onCodeOpen(false)} footer={action}>
+      onClose={() => onCodeOpen(false)} footer={modalFooter}>
       <figure className="kept-code">
         {code && <>
           <div dangerouslySetInnerHTML={{ __html: qrSvg(code) }} />
           <figcaption>{codeWords(noun, link).title}<br /><small>{codeWords(noun, link).address}</small></figcaption>
         </>}
-        {manual && <label className="sq-field">Select and copy the link
-          <input className="input" readOnly autoFocus value={link} onFocus={event => event.currentTarget.select()} />
-        </label>}
+        <label className="sq-field kept-code-link">
+          {manual ? "Select and copy the link" : `Link to this ${noun}`}
+          <input className="input" readOnly autoFocus={manual} value={link} onFocus={event => event.currentTarget.select()} />
+        </label>
+        {copied && <p className="kept-status" role="status">{text.copied}</p>}
       </figure>
     </DrawerModal>}
   </>;

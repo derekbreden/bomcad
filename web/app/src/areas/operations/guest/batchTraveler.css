@@ -146,11 +146,19 @@
 .trv-row-name {
   font-size: 13px;
   color: var(--ink-primary);
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
+  min-height: 28px;
+}
+
+.trv-row-label {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .trv-bn-tag {
@@ -161,6 +169,12 @@
   border-radius: 999px;
   background: var(--status-orange-bg);
   color: var(--warn-ink);
+  white-space: nowrap;
+  visibility: hidden;
+}
+
+.trv-bn-tag[data-active="true"] {
+  visibility: visible;
 }
 
 .trv-track {

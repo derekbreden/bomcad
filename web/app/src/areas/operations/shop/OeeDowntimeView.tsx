@@ -24,7 +24,7 @@ export interface OeeDowntimeViewProps {
 
 const LOSS_COLORS: Record<string, string> = {
   equipment_failure: "#b42318",
-  setup_and_adjustment: "#c2610c",
+  setup_and_adjustment: "#a85000",
   idling_and_minor_stops: "#9a6700",
   reduced_speed: "#1d4ed8",
   process_defects: "#6d28d9",

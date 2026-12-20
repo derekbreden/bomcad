@@ -78,7 +78,7 @@ export function useShopData(
     enabled: enabled && tab === "stations",
   });
   const oeeQuery = useQuery({
-    queryKey: ["mes-oee", activeTenant, wcFilter],
+    queryKey: liveAuth ? ["mes-oee", activeTenant, wcFilter] : ["mes-oee", activeTenant],
     queryFn: () => mesApi.getOee(activeTenant, { company: activeCompany, work_center_id: wcFilter || undefined }),
     enabled: enabled && tab === "oee",
   });
@@ -147,10 +147,34 @@ export function useShopData(
     () => ((itemsQuery.data as { items?: Array<{ id: string; data: Record<string, unknown> }> })?.items ?? []),
     [itemsQuery.data],
   );
+  const routingsList = useMemo(
+    () => ((routingsQuery.data as { items?: Array<{ id: string; version: number; data: Record<string, unknown> }> })?.items ?? []),
+    [routingsQuery.data],
+  );
   const plantIds = useMemo(() => {
     const rows = (plantsQuery.data as { items?: Array<{ id: string; data?: Record<string, unknown> }> })?.items ?? [];
     return rows.map(r => String(r.data?.plant_id ?? r.id)).filter(Boolean);
   }, [plantsQuery.data]);
+
+  const oeeReport = useMemo(() => {
+    const base = oeeQuery.data?.report ?? null;
+    if (!base || liveAuth || !wcFilter) return base;
+    const wc = base.by_work_center.find(row => row.work_center_id === wcFilter);
+    if (!wc) return base;
+    return {
+      ...base,
+      planned_production_minutes: wc.planned_production_minutes,
+      run_minutes: wc.run_minutes,
+      planned_downtime_minutes: wc.planned_downtime_minutes,
+      unplanned_downtime_minutes: wc.unplanned_downtime_minutes,
+      good_qty: wc.good_qty,
+      scrap_qty: wc.scrap_qty,
+      availability_pct: wc.availability_pct,
+      performance_pct: wc.performance_pct,
+      quality_pct: wc.quality_pct,
+      oee_pct: wc.oee_pct,
+    };
+  }, [oeeQuery.data?.report, liveAuth, wcFilter]);
 
   return {
     workOrders,
@@ -158,13 +182,14 @@ export function useShopData(
     costingByWo,
     catalog: reasonsQuery.data?.catalog ?? STANDARD_REASON_CATALOG,
     itemsList,
+    routingsList,
     plantIds,
     stations: stationsQuery.data?.stations ?? [],
     gates: gatesQuery.data?.gates ?? [],
     quarantineIntents: gatesQuery.data?.quarantine_intents ?? [],
     genealogyLinks: genealogyQuery.data?.links ?? [],
     frozenAsBuilt: genealogyQuery.data?.frozen_as_built ?? [],
-    oeeReport: oeeQuery.data?.report ?? null,
+    oeeReport,
     outboxEvents: outboxQuery.data?.events ?? [],
   };
 }

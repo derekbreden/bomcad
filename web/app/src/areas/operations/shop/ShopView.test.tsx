@@ -1,8 +1,46 @@
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useEffect, useState } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { jsonResp, renderLive } from "../../../test/liveView";
+import { ToastStack } from "../../../components/ToastStack";
+import { loadRedstoneShopSample } from "../../../data/redstoneShopSample";
+import { todayIsoDate } from "../../../lib/format";
+import { sampleCompanies } from "../../../lib/studios";
+import { AppStateProvider, useAppState } from "../../../state/AppStateContext";
+import { jsonResp, makeTenant, renderLive } from "../../../test/liveView";
+import { clearShopSampleStorage } from "./shopSampleEngine";
 import { ShopView } from "./ShopView";
 import { buildShopWorkOrders, execKey } from "./shopTypes";
+
+function SampleBoot({ children }: { children: React.ReactNode }) {
+  const { setTenants, setActiveTenant, setIsLiveServerConnected } = useAppState();
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const { slug, code } = sampleCompanies.cnc_job_shop;
+    setTenants([makeTenant(slug, "cnc_job_shop", [code])]);
+    setActiveTenant(slug);
+    setIsLiveServerConnected(false);
+    setReady(true);
+  }, [setTenants, setActiveTenant, setIsLiveServerConnected]);
+  if (!ready) return null;
+  return <>{children}<ToastStack /></>;
+}
+
+function renderSampleShop() {
+  const { slug } = sampleCompanies.cnc_job_shop;
+  clearShopSampleStorage(slug);
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  loadRedstoneShopSample(qc);
+  return render(
+    <QueryClientProvider client={qc}>
+      <AppStateProvider>
+        <SampleBoot>
+          <ShopView />
+        </SampleBoot>
+      </AppStateProvider>
+    </QueryClientProvider>,
+  );
+}
 
 afterEach(() => {
   cleanup();
@@ -337,5 +375,135 @@ describe("ShopView new MES routes", () => {
     fireEvent.click(receive);
     await waitFor(() => expect(completions).toHaveLength(1));
     expect(completions[0]).toMatchObject({ good_qty: "3", serials: ["SM-0101", "SM-0102", "SM-0103"] });
+  });
+
+  it("sends matching local start_date/due_date and persists multi-op OP20 routing from New Work Order and Ops & kit", async () => {
+    const requests: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, body });
+
+      if (url.pathname.endsWith("/master/work-orders")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            items: [{
+              id: "WO-10",
+              version: 1,
+              archived: false,
+              data: {
+                id: "WO-10",
+                item_id: "HSG-402",
+                revision: "A",
+                routing_id: "ROUTING-HSG-402",
+                plant_id: "US01-01",
+                status: "released",
+                qty_ordered: "10",
+                due_date: todayIsoDate(7),
+              },
+            }],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/master/routings") && method === "GET") {
+        return jsonResp({ ok: true, data: { items: [] } });
+      }
+      if (url.pathname.endsWith("/mes/executions")) return jsonResp({ ok: true, data: { executions: [] } });
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderLive("northstar-shop", "cnc_job_shop", <ShopView />, {
+      capabilities: {
+        is_admin: true,
+        can_release_production: true,
+        can_post_stock: true,
+        can_edit_engineering_master: true,
+      },
+    });
+
+    // 1. Open + New Work Order, verify default due date >= local start_date, add OP20, submit.
+    fireEvent.click(await screen.findByTestId("new-work-order-btn"));
+    const partInput = await screen.findByTestId("new-wo-part-input");
+    fireEvent.change(partInput, { target: { value: "VALVE-900" } });
+    const dueInput = screen.getByTestId("new-wo-due-date-input") as HTMLInputElement;
+    expect(dueInput.value).toBe(todayIsoDate(7));
+    expect(dueInput.value >= todayIsoDate()).toBe(true);
+
+    fireEvent.click(screen.getByTestId("new-wo-add-op-btn"));
+    expect(screen.getByLabelText("OP20 description")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("submit-new-wo-btn"));
+
+    await waitFor(() => {
+      const rtgReq = requests.find(r => r.method === "POST" && r.path.endsWith("/master/routings"));
+      expect(rtgReq?.body).toMatchObject({
+        id: "ROUTING-VALVE-900",
+        item_id: "VALVE-900",
+        ops: [
+          expect.objectContaining({ op_seq: 10 }),
+          expect.objectContaining({ op_seq: 20 }),
+        ],
+      });
+      const woReq = requests.find(r => r.method === "POST" && r.path.endsWith("/ops/work-orders"));
+      expect(woReq?.body).toMatchObject({
+        item_id: "VALVE-900",
+        start_date: todayIsoDate(),
+        due_date: todayIsoDate(7),
+        routing_id: "ROUTING-VALVE-900",
+      });
+    });
+
+    // 2. Open Ops & kit on existing single-op WO-10, add OP20, and save routing.
+    fireEvent.click(await screen.findByRole("button", { name: /Ops & kit/i }));
+    fireEvent.click(await screen.findByTestId("drawer-add-op-btn"));
+    expect(screen.getByLabelText("Routing OP20 description")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("save-routing-btn"));
+
+    await waitFor(() => {
+      const saved = requests.find(
+        r => r.method === "POST" && r.path.endsWith("/master/routings") && r.body?.id === "ROUTING-HSG-402",
+      );
+      expect(saved?.body).toMatchObject({
+        id: "ROUTING-HSG-402",
+        item_id: "HSG-402",
+        ops: [
+          expect.objectContaining({ op_seq: 10 }),
+          expect.objectContaining({ op_seq: 20 }),
+        ],
+      });
+    });
+  });
+
+  it("runs interactive partial batch release, downtime pause, live OEE update, and multi-op editing in browser sample mode", async () => {
+    renderSampleShop();
+
+    // 1. Release 3 -> OP30 works live in sample mode and wakes OP30 from Waiting -> Ready.
+    const op20Row = await screen.findByTestId("shop-op-row-WO-RP-104-20");
+    const op30Row = screen.getByTestId("shop-op-row-WO-RP-104-30");
+    expect(op30Row).toHaveAttribute("data-status", "Waiting");
+    fireEvent.click(within(op20Row).getByRole("button", { name: /Release 3/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("shop-op-row-WO-RP-104-30")).toHaveAttribute("data-status", "Ready");
+      expect(screen.getByTestId("shop-op-row-WO-RP-104-30")).toHaveTextContent("3 arrived");
+    });
+    expect(screen.queryByText(/Sample preview is read-only/i)).not.toBeInTheDocument();
+
+    // 2. Pause OP20 with Tooling change or wear -> bench updates to Paused and OEE Availability drops live.
+    fireEvent.click(within(screen.getByTestId("shop-op-row-WO-RP-104-20")).getByRole("button", { name: /Clock Out/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Tooling change or wear" }));
+    fireEvent.click(screen.getByTestId("confirm-pause-op-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("shop-op-row-WO-RP-104-20")).toHaveAttribute("data-status", "Paused");
+    });
+
+    fireEvent.click(screen.getByTestId("shop-tab-oee"));
+    const oeeView = await screen.findByTestId("shop-oee-view");
+    expect(oeeView).toHaveTextContent("85.2%");
+    expect(oeeView).toHaveTextContent("75.5%");
+    expect(oeeView).toHaveTextContent("DT-TOOL");
+    expect(screen.queryByText(/Sample preview is read-only/i)).not.toBeInTheDocument();
   });
 });

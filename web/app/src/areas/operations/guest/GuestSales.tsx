@@ -64,14 +64,20 @@ export function GuestSales({ kind, invitation, onOpenKind, onCustomerView }: {
     />;
   }
 
-  return <GuestSalesSeller kind={kind} invitation={invitation} onOpenKind={onOpenKind} initialRecord={handedRecord} />;
+  return <GuestSalesSeller kind={kind} invitation={invitation} onOpenKind={onOpenKind} initialRecord={handedRecord}
+    onPreviewCustomer={link => {
+      const next = new URL(link, window.location.href);
+      window.history.replaceState(window.history.state, "", next.pathname + next.hash);
+      setCustomerHref(next.href);
+    }} />;
 }
 
-function GuestSalesSeller({ kind, invitation, onOpenKind, initialRecord }: {
+function GuestSalesSeller({ kind, invitation, onOpenKind, initialRecord, onPreviewCustomer }: {
   kind: GuestSalesKind;
   invitation?: Invitation;
   onOpenKind?: (record: GuestSalesRecord, kept: boolean) => void;
   initialRecord?: GuestSalesRecord;
+  onPreviewCustomer?: (link: string) => void;
 }) {
   const kept = useKeptWork(salesKinds, salesKind(kind), () => newGuestSale(kind));
   const acceptedInitial = useRef<string>(undefined);
@@ -287,7 +293,8 @@ function GuestSalesSeller({ kind, invitation, onOpenKind, initialRecord }: {
     </section> : revision ? <GuestSalesReview record={record} revision={revision} actionsRef={reviewActions} aside={workspace} invoice={invoice}
       onRevise={() => setView("edit")}
       onConvert={!invitation && record.kind === "estimate" && revision.revision === latest?.revision ? () => void convert() : undefined}
-      onSelectRevision={setView} /> :
+      onSelectRevision={setView}
+      onPreviewCustomer={onPreviewCustomer} /> :
       <ServiceSaleEditor record={record} key={record.id} actions={workspace} originating={originating}
         customers={customers.map(customer => ({ key: customer.id, name: customer.name, address: customer.address }))}
         onChange={draft => {

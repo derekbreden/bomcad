@@ -27,7 +27,7 @@ import "./batchTraveler.css";
 
 type TravelerWork = KeptWork<BatchTravelerFields>;
 
-const OP_COLORS = ["#095d56", "#1d4ed8", "#c2610c", "#6d28d9", "#0f766e", "#b42318"];
+const OP_COLORS = ["#095d56", "#1d4ed8", "#a85000", "#6d28d9", "#0f766e", "#b42318"];
 
 export function BatchTraveler() {
   const kept = useKeptWork([batchTravelers], batchTravelers, () => newWork(batchTravelers, starterBatchTraveler()));
@@ -46,10 +46,15 @@ export function BatchTraveler() {
   useEffect(() => {
     if (!work) return;
     let live = true;
-    void workLink(batchTravelers, work).then(link => {
-      if (live) setShare({ work, link });
-    });
-    return () => { live = false; };
+    const timer = setTimeout(() => {
+      void workLink(batchTravelers, work).then(link => {
+        if (live) setShare({ work, link });
+      });
+    }, 220);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
   }, [work]);
 
   async function open(input: File | string) {
@@ -286,8 +291,10 @@ export function BatchTraveler() {
                   return (
                     <div key={`ov-${op.seq}`} className="trv-gantt-row">
                       <span className="trv-row-name">
-                        <strong>OP{op.seq}</strong> {op.name}
-                        {op.isBottleneck && <em className="trv-bn-tag">Bottleneck</em>}
+                        <span className="trv-row-label"><strong>OP{op.seq}</strong> {op.name}</span>
+                        <em className="trv-bn-tag" data-active={op.isBottleneck ? "true" : "false"} aria-hidden={!op.isBottleneck}>
+                          Bottleneck
+                        </em>
                       </span>
                       <div className="trv-track">
                         <div
@@ -337,7 +344,7 @@ export function BatchTraveler() {
             </div>
           </section>
 
-          <section className="trv-editor" aria-labelledby="trv-job-heading">
+          <form className="trv-editor" aria-labelledby="trv-job-heading" onSubmit={e => e.preventDefault()}>
             <div className="trv-editor-head">
               <h2 id="trv-job-heading">Job &amp; Routing Steps</h2>
               {!fields.jobTitle && (
@@ -567,7 +574,7 @@ export function BatchTraveler() {
                 onChange={e => update({ notes: e.currentTarget.value })}
               />
             </label>
-          </section>
+          </form>
 
           <OpenInWorkspace kind={batchTravelers} work={work} />
         </>

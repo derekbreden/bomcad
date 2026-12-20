@@ -317,15 +317,24 @@ export function BenchQueueView({
                           </button>
 
                           {canTransferNow && op.nextSeq && (
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              disabled={isBusy || !transferReady}
-                              title={transferReady ? `Release ${op.unreleasedGood} good pcs to OP${op.nextSeq}` : `Wait for send-ahead batch of ${op.minSendAhead}`}
-                              onClick={e => { e.stopPropagation(); onTransfer(wo, op, op.unreleasedGood); }}
-                            >
-                              Release {op.unreleasedGood} <ArrowRight size={13} /> OP{op.nextSeq}
-                            </button>
+                            transferReady ? (
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                disabled={isBusy}
+                                title={`Release ${op.unreleasedGood} good pcs to OP${op.nextSeq}`}
+                                onClick={e => { e.stopPropagation(); onTransfer(wo, op, op.unreleasedGood); }}
+                              >
+                                Release {op.unreleasedGood} <ArrowRight size={13} /> OP{op.nextSeq}
+                              </button>
+                            ) : (
+                              <span
+                                className="shop-status-pill"
+                                title={`Log ${Math.max(1, (op.minSendAhead ?? 1) - op.unreleasedGood)} more good pcs to release send-ahead batch of ${op.minSendAhead} to OP${op.nextSeq}`}
+                              >
+                                {op.unreleasedGood}/{op.minSendAhead} toward OP{op.nextSeq}
+                              </span>
+                            )
                           )}
 
                           <button

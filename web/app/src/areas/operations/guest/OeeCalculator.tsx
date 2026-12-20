@@ -287,7 +287,7 @@ export function OeeCalculator() {
         </ol>
       </section>
 
-      <div className="oee-workspace">
+      <form className="oee-workspace" onSubmit={event => event.preventDefault()}>
         <section className="oee-panel" aria-labelledby="oee-shift-heading">
           <div className="oee-panel-head">
             <h2 id="oee-shift-heading">Shift &amp; output</h2>
@@ -343,7 +343,8 @@ export function OeeCalculator() {
                   inputMode="decimal"
                   className="input oee-num"
                   value={fields.totalShiftMinutes}
-                  onChange={event => update({ totalShiftMinutes: event.currentTarget.value })}
+                  onFocus={event => event.currentTarget.select()}
+                onChange={event => update({ totalShiftMinutes: event.currentTarget.value })}
                 />
               </label>
               <div className="oee-presets" role="group" aria-label="Common shift lengths">
@@ -374,6 +375,7 @@ export function OeeCalculator() {
                 inputMode="decimal"
                 className="input oee-num"
                 value={fields.idealCycleSeconds}
+                onFocus={event => event.currentTarget.select()}
                 onChange={event => update({ idealCycleSeconds: event.currentTarget.value })}
               />
             </label>
@@ -387,6 +389,7 @@ export function OeeCalculator() {
                 inputMode="numeric"
                 className="input oee-num"
                 value={fields.totalParts}
+                onFocus={event => event.currentTarget.select()}
                 onChange={event => update({ totalParts: event.currentTarget.value })}
               />
             </label>
@@ -403,6 +406,7 @@ export function OeeCalculator() {
                 inputMode="numeric"
                 className="input oee-num"
                 value={fields.scrapParts}
+                onFocus={event => event.currentTarget.select()}
                 onChange={event => update({ scrapParts: event.currentTarget.value })}
               />
             </label>
@@ -460,6 +464,7 @@ export function OeeCalculator() {
                       className="input oee-num oee-stop-min"
                       aria-label={`Unplanned downtime ${index + 1} minutes`}
                       value={stop.minutes}
+                      onFocus={event => event.currentTarget.select()}
                       onChange={event => updateUnplannedStop(index, { minutes: event.currentTarget.value })}
                     />
                     <input
@@ -523,6 +528,7 @@ export function OeeCalculator() {
                       className="input oee-num oee-stop-min"
                       aria-label={`Planned stop ${index + 1} minutes`}
                       value={stop.minutes}
+                      onFocus={event => event.currentTarget.select()}
                       onChange={event => updatePlannedStop(index, { minutes: event.currentTarget.value })}
                     />
                     <input
@@ -548,7 +554,7 @@ export function OeeCalculator() {
             )}
           </div>
         </section>
-      </div>
+      </form>
 
       <OpenInWorkspace kind={oeeShifts} work={work} />
     </>}

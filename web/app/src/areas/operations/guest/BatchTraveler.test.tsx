@@ -97,5 +97,32 @@ describe("BatchTraveler UI", () => {
     await waitFor(() => {
       expect(within(summary).getByText(/Saves 0 min/i)).toBeTruthy();
     });
+
+    // Every Gantt row reserves a stable Bottleneck badge slot so shifting bottleneck causes zero layout jump.
+    const overlapped = screen.getByLabelText("Overlapped schedule");
+    const badges = overlapped.querySelectorAll<HTMLElement>(".trv-bn-tag");
+    expect(badges).toHaveLength(3);
+    expect([...badges].map(el => el.dataset.active)).toEqual(["false", "true", "false"]);
+
+    // Make OP10 slower than OP20: active Bottleneck badge shifts without changing badge count.
+    const op10Run = screen.getByLabelText("Operation 1 run minutes");
+    fireEvent.change(op10Run, { target: { value: "10" } });
+    await waitFor(() => {
+      const updated = overlapped.querySelectorAll<HTMLElement>(".trv-bn-tag");
+      expect(updated).toHaveLength(3);
+      expect([...updated].map(el => el.dataset.active)).toEqual(["true", "false", "false"]);
+    });
+
+    // Focused text input edits do not synchronously rewrite window.location.hash mid-typing.
+    window.history.replaceState(null, "", "/batch-traveler/");
+    const titleInput = screen.getByLabelText("Job title");
+    titleInput.focus();
+    fireEvent.change(titleInput, { target: { value: "40 Actuator Housings" } });
+    expect(window.location.hash).toBe("");
+    fireEvent.blur(titleInput);
+    titleInput.blur();
+    await waitFor(() => {
+      expect(window.location.hash).toMatch(/^#open=TRV-/);
+    });
   });
 });

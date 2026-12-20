@@ -1,5 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { dayAfter } from "../areas/issues/visitDates";
+import { hydrateShopSampleFromStorage } from "../areas/operations/shop/shopSampleEngine";
 import { todayIsoDate } from "../lib/format";
 import { sampleCompanies } from "../lib/studios";
 
@@ -278,10 +279,10 @@ export function loadRedstoneShopSample(client: QueryClient) {
           work_center_id: "WC-WELD",
           setup_minutes: "15",
           run_minutes_per_unit: "12",
-          confirmed_good_qty: "1",
+          confirmed_good_qty: "3",
           confirmed_scrap_qty: "0",
           released_to_next_qty: "0",
-          unreleased_good_qty: "1",
+          unreleased_good_qty: "3",
           input_available_qty: "4",
           min_send_ahead: "3",
           auto_release_on_confirm: false,
@@ -392,14 +393,14 @@ export function loadRedstoneShopSample(client: QueryClient) {
         status: "running",
         gate: "open",
         pauses: [],
-        good_qty: "1",
+        good_qty: "3",
         scrap_qty: "0",
         released_to_next_qty: "0",
         setup_minutes: "15",
-        run_minutes: "14",
+        run_minutes: "36",
         unattended_spindle_minutes: "0",
-        labor_minutes: "29",
-        machine_minutes: "29",
+        labor_minutes: "51",
+        machine_minutes: "51",
       },
     ],
   });
@@ -582,4 +583,5 @@ export function loadRedstoneShopSample(client: QueryClient) {
   supply(["quality-capas", slug], { capas: [] });
   supply(["quality-plans", slug], { plans: [] });
   supply(["quality-gauges", slug], { gauges: [] });
+  hydrateShopSampleFromStorage(client, slug);
 }
