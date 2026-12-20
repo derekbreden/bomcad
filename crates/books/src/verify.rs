@@ -730,14 +730,26 @@ pub(crate) fn check_period_cutoff_controls(
             fmt_money_grouped(ar.gl_ar_balance)
         ));
     }
-    if let Ok(ap) = list_vendor_bills(ws, cutoff)
-        && !ap.reconciles_to_gl
-    {
-        failures.push(format!(
-            "Payables (as of {cutoff}): open AP ({}) differs from GL 2100 ({})",
-            fmt_money_grouped(ap.total_open_bills),
-            fmt_money_grouped(ap.gl_ap_balance)
-        ));
+    if let Ok(ap) = list_vendor_bills(ws, cutoff) {
+        if !ap.reconciles_to_gl {
+            failures.push(format!(
+                "Payables (as of {cutoff}): open AP ({}) differs from GL 2100 ({})",
+                fmt_money_grouped(ap.total_open_bills),
+                fmt_money_grouped(ap.gl_ap_balance)
+            ));
+        }
+        let cent = Decimal::new(1, 2);
+        for b in &ap.bills {
+            if b.open_amount.is_zero()
+                && b.open_functional_amount.is_some_and(|f| f.abs() > cent)
+            {
+                failures.push(format!(
+                    "Payables (as of {cutoff}): bill '{}' has 0.00 transaction balance but residual functional balance {}",
+                    b.bill_id,
+                    fmt_money_grouped(b.open_functional_amount.unwrap_or(Decimal::ZERO))
+                ));
+            }
+        }
     }
     let mut grir_issues = Vec::new();
     crate::verify_digest::check_grir_clearing(ws, cutoff, &currency, &mut grir_issues);
@@ -1307,6 +1319,18 @@ fn check_subledgers(ws: &BooksWorkspace, currency: &str) -> VerificationCheck {
                     fmt_money_grouped(report.total_open_bills),
                     fmt_money_grouped(report.gl_ap_balance)
                 ));
+            }
+            let cent = Decimal::new(1, 2);
+            for b in &report.bills {
+                if b.open_amount.is_zero()
+                    && b.open_functional_amount.is_some_and(|f| f.abs() > cent)
+                {
+                    issues.push(format!(
+                        "AP bill '{}' has 0.00 transaction balance but leaves residual functional AP balance {}; verify foreign-currency settlement",
+                        b.bill_id,
+                        fmt_money_grouped(b.open_functional_amount.unwrap_or(Decimal::ZERO))
+                    ));
+                }
             }
         }
         Err(err) => {

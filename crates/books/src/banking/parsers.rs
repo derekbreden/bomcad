@@ -109,13 +109,13 @@ pub fn parse_flexible_money(raw: &str) -> ErpResult<Decimal> {
     if s.is_empty() {
         return Err(ErpError::Validation("empty money amount".into()));
     }
-    let mut neg = false;
+    let mut neg_markers = 0usize;
     if s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
-        neg = true;
+        neg_markers += 1;
         s = s[1..s.len() - 1].trim().to_string();
     }
     if s.ends_with('-') {
-        neg = !neg;
+        neg_markers += 1;
         s.pop();
         s = s.trim().to_string();
     }
@@ -127,18 +127,29 @@ pub fn parse_flexible_money(raw: &str) -> ErpResult<Decimal> {
         t = rest.trim_end();
     }
     if let Some(rest) = t.strip_prefix('-') {
-        neg = !neg;
+        neg_markers += 1;
         t = rest.trim_start();
     } else if let Some(rest) = t.strip_prefix('+') {
+        if neg_markers > 0 {
+            return Err(ErpError::Validation(format!(
+                "ambiguous signed money amount '{raw}'"
+            )));
+        }
         t = rest.trim_start();
     }
     if let Some(rest) = t.strip_prefix('$') {
         t = rest.trim_start();
     }
     if let Some(rest) = t.strip_prefix('-') {
-        neg = !neg;
+        neg_markers += 1;
         t = rest.trim_start();
     }
+    if neg_markers > 1 {
+        return Err(ErpError::Validation(format!(
+            "ambiguous double-negated money amount '{raw}'"
+        )));
+    }
+    let neg = neg_markers == 1;
     if t.is_empty() || t.chars().any(|c| c.is_whitespace() || c == '\u{00a0}') {
         return Err(ErpError::Validation(format!("invalid money amount '{raw}'")));
     }

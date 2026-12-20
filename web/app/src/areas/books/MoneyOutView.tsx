@@ -388,7 +388,19 @@ export function MoneyOutView() {
         }));
   }, [billsQuery.data, liveAuthenticated]);
 
+  const baseCurrency = "USD";
+  const isForeignBill = (b: RichBillRow) =>
+    Boolean(b.currency && b.currency.toUpperCase() !== baseCurrency);
+  const billOpenFunctional = (b: RichBillRow) => {
+    if (b.openFunctionalAmount !== undefined) return parseDecimal(b.openFunctionalAmount);
+    const openNum = parseDecimal(b.openAmount);
+    if (isForeignBill(b) && b.fxRateToFunctional) {
+      return openNum * parseDecimal(b.fxRateToFunctional);
+    }
+    return openNum;
+  };
   const openBills = useMemo(() => bills.filter((b) => b.status !== "Paid"), [bills]);
+  const domesticOpenBills = useMemo(() => openBills.filter((b) => !isForeignBill(b)), [openBills]);
   const printing = useCheckPrinting(checkStock, parsedOffsetX, parsedOffsetY);
   const queuedChecks = liveChecks.filter(c => c.queued && c.bank_account_code === checkBankAccount);
   useEffect(() => {
@@ -530,7 +542,7 @@ export function MoneyOutView() {
   }, [coaMetaByCode, isAgFarm, vendor1099Lookup]);
 
   const selectedBillsForCheck = payingBills
-    ? openBills.filter((b) => billsToPay.includes(billSelectionKey(b)))
+    ? domesticOpenBills.filter((b) => billsToPay.includes(billSelectionKey(b)))
     : [];
   const billsChanged = payingBills && selectedBillsForCheck.length !== billsToPay.length;
   const vendorBill = selectedBillsForCheck[0];
@@ -582,6 +594,10 @@ export function MoneyOutView() {
   const submitCheck = async (choice: CheckChoice) => {
     if (checkBlocked) return;
     if (!bankAccountOptions.some(a => a.code === checkBankAccount)) return;
+    if (payingBills && selectedBillsForCheck.some(isForeignBill)) {
+      pushToast({ tone: "warn", title: "Foreign-currency bills require Pay Bill", detail: "Use Pay Bill to record an explicit settlement FX rate." });
+      return;
+    }
     if (new Set(selectedBillsForCheck.map(billVendorKey)).size > 1) {
       pushToast({ tone: "warn", title: "One vendor per check", detail: "Select open bills for a single vendor per check." });
       return;
@@ -828,8 +844,11 @@ export function MoneyOutView() {
         {
           title: "Payable Details",
           items: [
-            { label: "Amount", value: formatMoney(bill.amount), mono: true },
-            { label: "Open Balance", value: formatMoney(bill.openAmount), mono: true },
+            { label: "Amount", value: formatMoney(bill.amount, bill.currency ?? baseCurrency), mono: true },
+            { label: "Open Balance", value: formatMoney(bill.openAmount, bill.currency ?? baseCurrency), mono: true },
+            ...(isForeignBill(bill)
+              ? [{ label: `Booked ${baseCurrency} Open`, value: formatMoney(billOpenFunctional(bill), baseCurrency), mono: true }]
+              : []),
             { label: "GL Expense / Asset", value: formatGlLabel(bill.category), mono: true },
             { label: "Reference", value: bill.poRef, mono: true },
             { label: "1099 Form", value: resolveBill1099Badge(bill) ?? "Not reportable" },
@@ -891,7 +910,20 @@ export function MoneyOutView() {
         accessorKey: "amount",
         header: "Amount",
         meta: { align: "right" },
-        cell: ({ row }) => <span className="money">{formatMoney(row.original.amount)}</span>,
+        cell: ({ row }) => {
+          const b = row.original;
+          const ccy = b.currency ?? baseCurrency;
+          return (
+            <span className="money">
+              {formatMoney(b.amount, ccy)}
+              {isForeignBill(b) && (
+                <span className="cell-muted" style={{ display: "block", fontSize: 11 }}>
+                  {formatMoney(b.functionalAmount ?? billOpenFunctional(b), baseCurrency)}
+                </span>
+              )}
+            </span>
+          );
+        },
       },
       {
         accessorKey: "status",
@@ -1017,7 +1049,7 @@ export function MoneyOutView() {
                 {openBills.length > 0 && (
                   <span className="cell-muted">
                     {countOf(openBills.length, "bill")} to pay ·{" "}
-                    {formatMoney(openBills.reduce((sum, b) => sum + parseDecimal(b.openAmount), 0))}
+                    {formatMoney(openBills.reduce((sum, b) => sum + billOpenFunctional(b), 0), baseCurrency)}
                   </span>
                 )}
                 {caps.can_post_journal && (
@@ -1061,7 +1093,7 @@ export function MoneyOutView() {
                 <button type="button" className={!payingBills ? "active" : ""} aria-pressed={!payingBills}
                   onClick={() => setPayingBills(false)}>New expense</button>
                 <button type="button" className={payingBills ? "active" : ""} aria-pressed={payingBills}
-                  onClick={() => setPayingBills(true)}>Pay bills ({openBills.length})</button>
+                  onClick={() => setPayingBills(true)}>Pay bills ({domesticOpenBills.length})</button>
               </div>
               <div className="form-grid">
                 <div className="field">
@@ -1096,24 +1128,29 @@ export function MoneyOutView() {
                   {openBills.map((b) => {
                     const key = billSelectionKey(b);
                     const checked = billsToPay.includes(key);
+                    const foreign = isForeignBill(b);
                     const otherVendor = vendorBill && billVendorKey(b) !== billVendorKey(vendorBill);
                     return (
                       <label key={key}>
                         <input
                           type="checkbox"
                           checked={checked}
-                          disabled={otherVendor || billsChanged}
+                          disabled={foreign || otherVendor || billsChanged}
                           data-testid={`check-bill-checkbox-${b.id}`}
                           onChange={() => {
+                            if (foreign) return;
                             setBillMemo(null);
                             setBillsToPay((prev) => checked ? prev.filter((k) => k !== key) : [...prev, key]);
                           }}
                         />
                         <span>
                           <strong>{b.vendor}</strong>
-                          <span className="cell-muted">{billReference(b)}{b.dueDate && ` · due ${formatShortDate(b.dueDate)}`}</span>
+                          <span className="cell-muted">
+                            {billReference(b)}{b.dueDate && ` · due ${formatShortDate(b.dueDate)}`}
+                            {foreign && ` · ${b.currency} bill (use Pay Bill for FX rate)`}
+                          </span>
                         </span>
-                        <span className="money">{formatMoney(b.openAmount)}</span>
+                        <span className="money">{formatMoney(b.openAmount, b.currency ?? baseCurrency)}</span>
                       </label>
                     );
                   })}

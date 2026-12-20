@@ -215,12 +215,45 @@ impl AccountRole {
             "patronage_income" => Self::PatronageIncome,
             "form_4797_sec_1231" => Self::Form4797Sec1231,
             "form_4797_sec_1245" => Self::Form4797Sec1245,
-            "revenue" | "intercompany_revenue" => match code {
-                accounts::COOP_PATRONAGE_DIVIDENDS => Self::PatronageIncome,
-                accounts::FORM_4797_SEC_1231_GAIN_LOSS => Self::Form4797Sec1231,
-                accounts::FORM_4797_SEC_1245_RECAPTURE => Self::Form4797Sec1245,
-                _ => Self::Revenue,
-            },
+            "revenue" | "intercompany_revenue" => {
+                let lower = name.to_ascii_lowercase();
+                match code {
+                    accounts::COOP_PATRONAGE_DIVIDENDS
+                        if lower.is_empty()
+                            || lower.contains("patronage")
+                            || lower.contains("coop")
+                            || lower.contains("co-op")
+                            || lower.contains("dividend") =>
+                    {
+                        Self::PatronageIncome
+                    }
+                    accounts::FORM_4797_SEC_1231_GAIN_LOSS
+                        if lower.is_empty()
+                            || lower.contains("4797")
+                            || lower.contains("1231")
+                            || lower.contains("dispos")
+                            || lower.contains("breeding")
+                            || lower.contains("cull")
+                            || lower.contains("gain")
+                            || lower.contains("loss")
+                            || lower.contains("sale of") =>
+                    {
+                        Self::Form4797Sec1231
+                    }
+                    accounts::FORM_4797_SEC_1245_RECAPTURE
+                        if lower.is_empty()
+                            || lower.contains("4797")
+                            || lower.contains("1245")
+                            || lower.contains("recapture")
+                            || lower.contains("dispos")
+                            || lower.contains("gain")
+                            || lower.contains("loss") =>
+                    {
+                        Self::Form4797Sec1245
+                    }
+                    _ => Self::Revenue,
+                }
+            }
             "warranty_rma" => Self::WarrantyRma,
             "cogs" | "intercompany_cogs" => {
                 if code == accounts::WARRANTY_RMA_EXPENSE {
@@ -729,9 +762,48 @@ fn infer_standard_role(code: &str, name: &str, account_type: AccountType) -> Acc
         | accounts::WITHHOLDING_TAX_PAYABLE
         | accounts::EMPLOYER_PAYROLL_TAX_PAYABLE => AccountRole::TaxPayable,
         accounts::CREW_TIPS_PAYABLE => AccountRole::PayrollLiability,
-        accounts::COOP_PATRONAGE_DIVIDENDS => AccountRole::PatronageIncome,
-        accounts::FORM_4797_SEC_1231_GAIN_LOSS => AccountRole::Form4797Sec1231,
-        accounts::FORM_4797_SEC_1245_RECAPTURE => AccountRole::Form4797Sec1245,
+        accounts::COOP_PATRONAGE_DIVIDENDS => {
+            if lower.is_empty()
+                || lower.contains("patronage")
+                || lower.contains("coop")
+                || lower.contains("co-op")
+                || lower.contains("dividend")
+            {
+                AccountRole::PatronageIncome
+            } else {
+                AccountRole::Revenue
+            }
+        }
+        accounts::FORM_4797_SEC_1231_GAIN_LOSS => {
+            if lower.is_empty()
+                || lower.contains("4797")
+                || lower.contains("1231")
+                || lower.contains("dispos")
+                || lower.contains("breeding")
+                || lower.contains("cull")
+                || lower.contains("gain")
+                || lower.contains("loss")
+                || lower.contains("sale of")
+            {
+                AccountRole::Form4797Sec1231
+            } else {
+                AccountRole::Revenue
+            }
+        }
+        accounts::FORM_4797_SEC_1245_RECAPTURE => {
+            if lower.is_empty()
+                || lower.contains("4797")
+                || lower.contains("1245")
+                || lower.contains("recapture")
+                || lower.contains("dispos")
+                || lower.contains("gain")
+                || lower.contains("loss")
+            {
+                AccountRole::Form4797Sec1245
+            } else {
+                AccountRole::Revenue
+            }
+        }
         accounts::WARRANTY_RMA_EXPENSE => AccountRole::WarrantyRma,
         accounts::COGS
         | accounts::SUBCONTRACT_COGS

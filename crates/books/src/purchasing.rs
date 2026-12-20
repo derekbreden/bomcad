@@ -73,12 +73,10 @@ pub struct BooksBill {
         with = "rust_decimal::serde::str_option"
     )]
     pub fx_rate_to_functional: Option<Decimal>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "rust_decimal::serde::str_option"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rust_decimal::serde::str_option")]
     pub functional_amount: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "rust_decimal::serde::str_option")]
+    pub open_functional_amount: Option<Decimal>,
     pub status: String,
     pub days_past_due: i64,
     pub aging_bucket: AgingBucket,
@@ -951,6 +949,7 @@ fn prepare_vendor_bill(
         currency: Some(ccy),
         fx_rate_to_functional: Some(fx_rate),
         functional_amount: Some(fn_amt),
+        open_functional_amount: Some(fn_amt),
         status: "open".to_string(),
         days_past_due: 0,
         aging_bucket: AgingBucket::Current,
@@ -1584,6 +1583,7 @@ fn prepare_vendor_credit(
         currency: Some(credit_ccy),
         fx_rate_to_functional: Some(credit_fx),
         functional_amount: Some(-round_ccy(amt * credit_fx, fn_ccy)),
+        open_functional_amount: Some(if req.apply_to_bill_id.is_some() { Decimal::ZERO } else { -round_ccy(amt * credit_fx, fn_ccy) }),
         status: if req.apply_to_bill_id.is_some() {
             "applied".to_string()
         } else {
@@ -1693,6 +1693,7 @@ pub fn list_vendor_bills(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Ven
                 .functional_amount
                 .or_else(|| fx_rate.map(|r| round_ccy(m.amount * r, ws.currency())))
                 .or(Some(m.amount)),
+            open_functional_amount: Some(open_fn),
             status,
             days_past_due: days_past,
             aging_bucket: bucket,
@@ -1746,6 +1747,7 @@ pub fn list_vendor_bills(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Ven
             currency: Some(it.currency),
             fx_rate_to_functional: Some(it.booking_fx_rate),
             functional_amount: Some(it.original_functional_amount),
+            open_functional_amount: Some(open_fn),
             status: if it.open_amount < Decimal::ZERO {
                 "credit_open".to_string()
             } else if it.days_past_due > 0 {

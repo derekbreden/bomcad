@@ -199,6 +199,7 @@ pub(super) struct GlEnrichment {
     pub(super) payee_by_je: BTreeMap<String, String>,
     pub(super) check_no_by_je: BTreeMap<String, String>,
     pub(super) doc_num_by_je: BTreeMap<String, String>,
+    pub(super) due_date_by_je: BTreeMap<String, NaiveDate>,
     pub(super) settled_doc_by_je: BTreeMap<String, Vec<String>>,
 }
 
@@ -226,6 +227,10 @@ pub(super) fn build_gl_enrichment(
                 .doc_num_by_je
                 .entry(b.journal_entry_id.clone())
                 .or_insert_with(|| doc_label.clone());
+            enrich
+                .due_date_by_je
+                .entry(b.journal_entry_id.clone())
+                .or_insert(b.due_date);
             vendor_by_bill.insert(b.internal_bill_id.clone(), b.vendor_name.clone());
             vendor_by_bill.entry(b.bill_id.clone()).or_insert_with(|| b.vendor_name.clone());
             display_by_bill.insert(b.internal_bill_id.clone(), doc_label.clone());
@@ -288,6 +293,10 @@ pub(super) fn build_gl_enrichment(
                 .doc_num_by_je
                 .entry(inv.journal_entry_id.clone())
                 .or_insert_with(|| inv.invoice_id.clone());
+            enrich
+                .due_date_by_je
+                .entry(inv.journal_entry_id.clone())
+                .or_insert(inv.due_date);
             cust_by_inv.insert(inv.invoice_id.clone(), inv.customer_name.clone());
         }
         if let Ok(ar_evs) = ws.store().query(&EventFilter {

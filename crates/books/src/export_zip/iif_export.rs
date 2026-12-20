@@ -127,38 +127,46 @@ pub fn export_quickbooks_iif(
         .iter()
         .any(|e| e.lines.iter().any(|l| l.currency != func_ccy));
     if has_fx {
-        out.push_str("!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\tCURRENCY\tEXCHRATE\n");
-        out.push_str("!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\tCURRENCY\tEXCHRATE\n");
+        out.push_str("!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\tDUEDATE\tCURRENCY\tEXCHRATE\n");
+        out.push_str("!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\tDUEDATE\tCURRENCY\tEXCHRATE\n");
     } else {
-        out.push_str("!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\n");
-        out.push_str("!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\n");
+        out.push_str("!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\tDUEDATE\n");
+        out.push_str("!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\tDUEDATE\n");
     }
     out.push_str("!ENDTRNS\n");
 
     let mut next_row_id: u64 = 1;
+    let mut used_trns_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut transaction_count: usize = 0;
 
     for entry in &filtered {
         if entry.lines.is_empty() {
             continue;
         }
+        let dim_payee = entry
+            .lines
+            .iter()
+            .find_map(|l| l.dimensions.as_ref().and_then(|d| d.custom.get("payee")))
+            .map(String::as_str)
+            .unwrap_or("");
         let payee = sanitize_iif_field(
             enrich
                 .payee_by_je
                 .get(&entry.id)
                 .map(String::as_str)
-                .unwrap_or(""),
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(dim_payee),
         );
         let check_no = enrich
             .check_no_by_je
             .get(&entry.id)
             .map(|s| sanitize_iif_field(s))
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && *s != entry.id);
         let doc_from_enrich = enrich
             .doc_num_by_je
             .get(&entry.id)
             .map(|s| sanitize_iif_field(s))
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && *s != entry.id);
         let settled_docs: Vec<String> = enrich
             .settled_doc_by_je
             .get(&entry.id)
@@ -170,8 +178,13 @@ pub fn export_quickbooks_iif(
             })
             .unwrap_or_default();
 
-        let (trns_type, ordered_lines) = classify_and_order_lines(entry, &catalog, check_no.is_some());
+        let (trns_type, ordered_lines) = classify_and_order_lines(entry, &catalog, enrich.check_no_by_je.contains_key(&entry.id));
         let date_str = entry.posting_date.format("%m/%d/%Y").to_string();
+        let due_date_str = enrich
+            .due_date_by_je
+            .get(&entry.id)
+            .map(|d| d.format("%m/%d/%Y").to_string())
+            .unwrap_or_default();
         let doc_from_ref = entry
             .reference
             .split_once(" #")
@@ -180,7 +193,13 @@ pub fn export_quickbooks_iif(
         let doc_num = check_no
             .or(doc_from_enrich)
             .or(doc_from_ref)
-            .unwrap_or_else(|| sanitize_iif_field(&entry.id));
+            .unwrap_or_else(|| {
+                if entry.id.starts_with("QB-IIF-") {
+                    String::new()
+                } else {
+                    sanitize_iif_field(&entry.id)
+                }
+            });
         let entry_tx_ccy = ordered_lines
             .iter()
             .find(|l| l.currency != func_ccy)
@@ -204,8 +223,30 @@ pub fn export_quickbooks_iif(
 
         for (idx, line) in ordered_lines.iter().enumerate() {
             let tag = if idx == 0 { "TRNS" } else { "SPL" };
-            let row_id = next_row_id;
-            next_row_id += 1;
+            let row_id = if idx == 0 {
+                if let Some(orig) = entry
+                    .id
+                    .strip_prefix("QB-IIF-")
+                    .map(sanitize_iif_field)
+                    .filter(|s| !s.is_empty())
+                    && used_trns_ids.insert(orig.clone())
+                {
+                    orig
+                } else {
+                    loop {
+                        let cand = next_row_id.to_string();
+                        next_row_id += 1;
+                        if used_trns_ids.insert(cand.clone()) {
+                            break cand;
+                        }
+                    }
+                }
+            } else {
+                let id = next_row_id.to_string();
+                next_row_id += 1;
+                id
+            };
+            let row_due = if idx == 0 { due_date_str.as_str() } else { "" };
             let acct_name = name_by_code
                 .get(&line.account)
                 .map(String::as_str)
@@ -252,11 +293,11 @@ pub fn export_quickbooks_iif(
                     (String::new(), String::new())
                 };
                 out.push_str(&format!(
-                    "{tag}\t{row_id}\t{trns_type}\t{date_str}\t{acct_name}\t{payee}\t{class_name}\t{amt_str}\t{doc_num}\t{memo}\t{ccy_col}\t{rate_col}\n"
+                    "{tag}\t{row_id}\t{trns_type}\t{date_str}\t{acct_name}\t{payee}\t{class_name}\t{amt_str}\t{doc_num}\t{memo}\t{row_due}\t{ccy_col}\t{rate_col}\n"
                 ));
             } else {
                 out.push_str(&format!(
-                    "{tag}\t{row_id}\t{trns_type}\t{date_str}\t{acct_name}\t{payee}\t{class_name}\t{amt_str}\t{doc_num}\t{memo}\n"
+                    "{tag}\t{row_id}\t{trns_type}\t{date_str}\t{acct_name}\t{payee}\t{class_name}\t{amt_str}\t{doc_num}\t{memo}\t{row_due}\n"
                 ));
             }
         }

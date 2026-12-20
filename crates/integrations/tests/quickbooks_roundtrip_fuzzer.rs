@@ -1735,3 +1735,136 @@ fn fx_account_isolation_iif_docnum_conflict_schedule_f_and_partial_registers() {
         "duplicate active check on same journal_entry_id must fail verify_workspace"
     );
 }
+
+#[test]
+fn distinct_payee_same_day_checks_iif_duedate_and_schedule_f_4900_6590_resist_collision() {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    // 1. Two separate IIF files with same-day $300 blank-DOCNUM checks to DIFFERENT payees
+    //    must persist BOTH ($600), and reimporting exported IIF back into same tenant must add 0.
+    let iif_a = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tChecking\tBANK\t1100
+ACCNT\tLabor\tEXP\t6220
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t1001\tCHECK\t07/25/2026\tChecking\tWorker A\t-300.00\t\tHarvest labor
+SPL\t1002\tCHECK\t07/25/2026\tLabor\tWorker A\t300.00\t\tHarvest labor
+ENDTRNS
+";
+    let iif_b = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tChecking\tBANK\t1100
+ACCNT\tLabor\tEXP\t6220
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t1003\tCHECK\t07/25/2026\tChecking\tWorker B\t-300.00\t\tHarvest labor
+SPL\t1004\tCHECK\t07/25/2026\tLabor\tWorker B\t300.00\t\tHarvest labor
+ENDTRNS
+";
+    let pa = dir.path().join("a.iif");
+    let pb = dir.path().join("b.iif");
+    std::fs::write(&pa, iif_a).unwrap();
+    std::fs::write(&pb, iif_b).unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("checks.sqlite")).unwrap());
+    let opts = QuickBooksImportOptions {
+        company: CompanyCode::new("HARV"),
+        commit: true,
+        business_profile: Some(BusinessProfile::AgFarm),
+        as_of_date: d(2026, 7, 31),
+        ..Default::default()
+    };
+    let ra = QuickBooksImporter::import_path(&pa, &db, &opts).unwrap();
+    let rb = QuickBooksImporter::import_path(&pb, &db, &opts).unwrap();
+    assert!(ra.committed && ra.journals_persisted == 1, "{ra:#?}");
+    assert!(rb.committed && rb.journals_persisted == 1, "distinct payee check must not be skipped: {rb:#?}");
+
+    // Export IIF and reimport back into the SAME tenant -> 0 duplicates.
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        CompanyCode::new("HARV"),
+        dir.path().join("att_h"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+    let exp = bomcad_books::export_quickbooks_iif(&ws, None, None).unwrap();
+    let p_back = dir.path().join("back.iif");
+    std::fs::write(&p_back, &exp.content).unwrap();
+    let r_back = QuickBooksImporter::import_path(&p_back, &db, &opts).unwrap();
+    assert!(r_back.committed && r_back.journals_persisted == 0, "reimporting own export must not double entries: {r_back:#?}");
+
+    // 2. Net-60 DUEDATE on a EUR bill survives export-iif + fresh import verbatim (2026-03-11).
+    let net60_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tAccounts Payable\tAP\t2100
+ACCNT\tParts Expense\tEXP\t6250
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\tDUEDATE\tCURRENCY\tEXCHRATE
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\tDUEDATE\tCURRENCY\tEXCHRATE
+!ENDTRNS
+TRNS\t501\tBILL\t01/10/2026\tAccounts Payable\tEuro Vendor\t-1240.50\tBILL-441\tValves\t03/11/2026\tEUR\t1.10
+SPL\t502\tBILL\t01/10/2026\tParts Expense\tEuro Vendor\t1240.50\tBILL-441\tValves\t03/11/2026\tEUR\t1.10
+ENDTRNS
+";
+    let p60 = dir.path().join("net60.iif");
+    std::fs::write(&p60, net60_iif).unwrap();
+    let db60 = Arc::new(TenantDb::open(dir.path().join("net60.sqlite")).unwrap());
+    let o60 = QuickBooksImportOptions {
+        company: CompanyCode::new("N60"),
+        commit: true,
+        as_of_date: d(2026, 1, 31),
+        ..Default::default()
+    };
+    assert!(QuickBooksImporter::import_path(&p60, &db60, &o60).unwrap().committed);
+    let ws60 = BooksWorkspace::open_on_tenant_db(Arc::clone(&db60), CompanyCode::new("N60"), dir.path().join("att60"), Some(BusinessProfile::EnterpriseMfg)).unwrap();
+    let exp60 = bomcad_books::export_quickbooks_iif(&ws60, None, None).unwrap();
+    let p60_out = dir.path().join("net60_out.iif");
+    std::fs::write(&p60_out, &exp60.content).unwrap();
+    let db60_2 = Arc::new(TenantDb::open(dir.path().join("net60_2.sqlite")).unwrap());
+    let o60_2 = QuickBooksImportOptions { company: CompanyCode::new("N60B"), ..o60 };
+    assert!(QuickBooksImporter::import_path(&p60_out, &db60_2, &o60_2).unwrap().committed);
+    let ws60_2 = BooksWorkspace::open_on_tenant_db(Arc::clone(&db60_2), CompanyCode::new("N60B"), dir.path().join("att60b"), Some(BusinessProfile::EnterpriseMfg)).unwrap();
+    let bills2 = bomcad_books::list_vendor_bills(&ws60_2, d(2026, 1, 31)).unwrap();
+    assert_eq!(bills2.bills[0].due_date, d(2026, 3, 11), "Net-60 DUEDATE must survive IIF round-trip");
+
+    // 3. Migrated farm accounts on 4900 ('Custom Spraying'), 4130 ('Application Fees'), and
+    //    6590 ('Diesel Truck Repairs') must stay on Schedule F (0 Form 4797, Line 25 repairs).
+    let col_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tChecking\tBANK\t1100
+ACCNT\tCustom Spraying\tINC\t4900
+ACCNT\tApplication Fees\tINC\t4130
+ACCNT\tDiesel Truck Repairs\tEXP\t6590
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t701\tDEPOSIT\t06/10/2026\tChecking\tNeighbor Farm\t4000.00\tDEP-1\tCustom spraying
+SPL\t702\tDEPOSIT\t06/10/2026\tCustom Spraying\tNeighbor Farm\t-4000.00\tDEP-1\tCustom spraying
+ENDTRNS
+TRNS\t703\tDEPOSIT\t06/12/2026\tChecking\tOrchard Client\t1500.00\tDEP-2\tSpraying app fee
+SPL\t704\tDEPOSIT\t06/12/2026\tApplication Fees\tOrchard Client\t-1500.00\tDEP-2\tSpraying app fee
+ENDTRNS
+TRNS\t705\tCHECK\t06/15/2026\tChecking\tShop Repair\t-500.00\t1050\tTruck repair
+SPL\t706\tCHECK\t06/15/2026\tDiesel Truck Repairs\tShop Repair\t500.00\t1050\tTruck repair
+ENDTRNS
+";
+    let pcol = dir.path().join("col.iif");
+    std::fs::write(&pcol, col_iif).unwrap();
+    let db_col = Arc::new(TenantDb::open(dir.path().join("col.sqlite")).unwrap());
+    let o_col = QuickBooksImportOptions {
+        company: CompanyCode::new("ORCHCOL"),
+        commit: true,
+        business_profile: Some(BusinessProfile::AgFarm),
+        as_of_date: d(2026, 12, 31),
+        ..Default::default()
+    };
+    assert!(QuickBooksImporter::import_path(&pcol, &db_col, &o_col).unwrap().committed);
+    let ws_col = BooksWorkspace::open_on_tenant_db(Arc::clone(&db_col), CompanyCode::new("ORCHCOL"), dir.path().join("attcol"), Some(BusinessProfile::AgFarm)).unwrap();
+    let sf = bomcad_books::build_schedule_f_report(&ws_col, d(2026, 1, 1), d(2026, 12, 31), bomcad_books::AccountingBasis::Cash).unwrap();
+    assert!(sf.form_4797_part_i_iii.is_empty(), "operating accounts on 4900/6590 must not move to Form 4797: {sf:#?}");
+    assert_eq!(sf.net_farm_profit_line_34, dec("5000.00"));
+    let line25 = sf.part_ii_expenses.iter().find(|l| l.line == "25").unwrap();
+    assert_eq!(line25.amount, dec("500.00"), "Diesel Truck Repairs must map to Line 25, not Line 19 Fuel");
+    assert!(sf.part_i_income.iter().find(|l| l.line == "3b").is_none_or(|l| l.amount.is_zero()), "Application Fees on 4130 must not map to Line 3b Co-op Distributions");
+}

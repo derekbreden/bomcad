@@ -235,23 +235,13 @@ export function PayrollPanel({ isAgFarm, defaultForm, defaultCostCenter }: Payro
 
   const handleReverse = async (batch: Record<string, unknown>) => {
     const id = String(batch.batch_id ?? "");
-    const entryId = String(batch.payroll_journal_id ?? "");
-    const taxEntryId = typeof batch.tax_remittance_journal_id === "string" ? batch.tax_remittance_journal_id : "";
-    if (!id || !entryId) return;
+    if (!id) return;
     setReversingId(id);
     try {
-      await bomcadApi.booksOp(activeTenant, "books.journal.reverse", {
-        entry_id: entryId,
-        date: todayIsoDate(),
-        reason: `Reversed payroll ${id}`,
+      await bomcadApi.booksOp(activeTenant, "books.payroll.reverse", {
+        batch_id: id,
+        reversal_date: todayIsoDate(),
       });
-      if (taxEntryId) {
-        await bomcadApi.booksOp(activeTenant, "books.journal.reverse", {
-          entry_id: taxEntryId,
-          date: todayIsoDate(),
-          reason: `Reversed the payroll tax payment for ${id}`,
-        });
-      }
       setReversedIds((prev) => new Set(prev).add(id));
       await refreshPayroll();
       pushToast({ tone: "ok", title: `Reversed payroll ${id}` });

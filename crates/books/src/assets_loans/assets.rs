@@ -958,6 +958,12 @@ pub fn preview_depreciation(
         if other_runs_same_year_assets.contains(&asset.asset_id) {
             continue;
         }
+        if asset
+            .opening_depreciated_through_year
+            .is_some_and(|thru| req.tax_year <= thru)
+        {
+            continue;
+        }
         let disp_date = asset.disposal.as_ref().map(|d| d.disposal_date);
         if disp_date.is_some_and(|d| d.year() < req.tax_year) {
             continue;

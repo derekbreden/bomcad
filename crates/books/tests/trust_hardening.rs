@@ -1565,3 +1565,151 @@ fn fully_expensed_sec179_asset_allows_later_runs_and_short_stub_loan_clamps_to_m
         last.interest_amount
     );
 }
+
+#[test]
+fn foreign_bill_blocks_usd_check_depr_cutoff_skips_covered_year_double_neg_and_periodic_loan() {
+    let tmp = TempDir::new().unwrap();
+    let db = Arc::new(TenantDb::open(tmp.path().join("r15_guards.sqlite")).unwrap());
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        CompanyCode::new("G15"),
+        tmp.path().join("att"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+
+    // 1. Double-negated bank amount '(-318.50)' fails closed, never flipping to +318.50.
+    assert!(bomcad_books::banking::parse_flexible_money("(-318.50)").is_err());
+
+    // 2. Migrated asset with opening_depreciated_through_year = 2026 skips 2026 preview ($0.00).
+    register_fixed_asset(
+        &ws,
+        bomcad_books::RegisterFixedAssetV2Request {
+            asset_id: "FA-COVERED-2026".into(),
+            name: "Migrated Sprayer".into(),
+            category: "Farm Machinery".into(),
+            in_service_date: d(2025, 3, 1),
+            acquisition_date: Some(d(2025, 3, 1)),
+            cost_basis: dec("40000.00"),
+            salvage_value: Decimal::ZERO,
+            method: bomcad_books::DepreciationMethod::Macrs5,
+            useful_life_months: Some(60),
+            section_179_election: None,
+            bonus_depreciation_elected: false,
+            bonus_depreciation_rate_override: None,
+            is_real_property: false,
+            head_count: None,
+            livestock_class: bomcad_books::LivestockClass::None,
+            asset_account: "1500".into(),
+            funding_account: None,
+            enterprise_tag: None,
+            serial_or_vin: None,
+            declining_balance_pct: Some(200),
+            tax_regime: None,
+            opening_accumulated_depreciation: Some(dec("20800.00")),
+            opening_depreciated_through_year: Some(2026),
+            opening_section_179_carryforward: None,
+            notes: String::new(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    let cov_2026 = bomcad_books::preview_depreciation(
+        &ws,
+        &bomcad_books::PostDepreciationRunV2Request {
+            run_id: "DEPR-COV-2026".into(),
+            tax_year: 2026,
+            posting_date: d(2026, 12, 31),
+            asset_ids: vec!["FA-COVERED-2026".into()],
+            business_income_limit: None,
+            tax_regime: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(cov_2026.total_depreciation, Decimal::ZERO);
+
+    // 3. Periodic monthly loan payment over 31 days leaves $0.00 accrued residual (no Actual/365 mix).
+    register_loan(
+        &ws,
+        RegisterLoanRequest {
+            loan_id: "LN-PER-1".into(),
+            loan_kind: LoanKind::TermLoan,
+            lender_name: "Farm Credit".into(),
+            origination_date: d(2026, 1, 1),
+            maturity_date: d(2031, 1, 1),
+            original_principal: dec("50000.00"),
+            credit_limit: None,
+            apr_percent: dec("6.00"),
+            payment_frequency: PaymentFrequency::Monthly,
+            term_periods: None,
+            liability_account: None,
+            proceeds_account: Some("1100".into()),
+            is_mortgage: Some(false),
+            enterprise_tag: None,
+            notes: String::new(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    bomcad_books::record_loan_payment(
+        &ws,
+        bomcad_books::RecordLoanPaymentRequest {
+            payment_id: "LNPMT-1".into(),
+            loan_id: "LN-PER-1".into(),
+            date: d(2026, 2, 1),
+            total_payment: Some(dec("1000.00")),
+            principal_amount: None,
+            interest_amount: None,
+            use_actual_365_interest: false,
+            pay_from_account: "1100".into(),
+            memo: "Jan monthly".into(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    let loan_sum = bomcad_books::loan_summaries(&ws).unwrap();
+    let ln = loan_sum.iter().find(|l| l.loan.loan_id == "LN-PER-1").unwrap();
+    assert_eq!(ln.loan.accrued_unpaid_interest, Decimal::ZERO);
+
+    // 4. Domestic USD check must reject applying to a EUR vendor bill.
+    bomcad_books::dispatch_json(
+        &ws,
+        "books.bills.record",
+        serde_json::json!({
+            "bill_id": "BILL-EUR-CHK",
+            "vendor_id": "V-EU",
+            "vendor_name": "Euro Pump GmbH",
+            "date": "2026-01-10",
+            "due_date": "2026-03-11",
+            "currency": "EUR",
+            "fx_rate_to_functional": "1.10",
+            "lines": [{
+                "account_code": "6250",
+                "amount": "1240.50",
+                "memo": "Valve body"
+            }],
+            "printed_reference": "EU-441",
+            "sign_off": owner(),
+        }),
+    )
+    .unwrap();
+    let chk_err = bomcad_books::dispatch_json(
+        &ws,
+        "books.checks.write",
+        serde_json::json!({
+            "check_id": "CHK-EUR-BLOCK",
+            "check_number": "1043",
+            "bank_account_code": "1100",
+            "date": "2026-01-20",
+            "payee_vendor_id": "V-EU",
+            "payee_name": "Euro Pump GmbH",
+            "memo": "Try USD check on EUR bill",
+            "apply_to_bill_ids": ["BILL-EUR-CHK"],
+            "issue_method": "handwritten",
+            "sign_off": owner(),
+        }),
+    )
+    .expect_err("USD check must refuse foreign-currency EUR bill");
+    assert!(chk_err.to_string().contains("EUR"), "{chk_err}");
+}

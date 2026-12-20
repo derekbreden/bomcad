@@ -120,16 +120,26 @@ impl LoanBook {
                 continue;
             };
             let prev_date = loan.last_activity_date.unwrap_or(loan.origination_date);
+            let is_periodic_payment = matches!(
+                &item,
+                Activity::Payment(p) if p.use_actual_365_interest == Some(false)
+            );
             if date > prev_date
                 && loan.current_principal_balance > Decimal::ZERO
                 && loan.apr_percent > Decimal::ZERO
             {
-                let days = (date - prev_date).num_days();
                 let rate = loan.apr_percent / Decimal::from(100);
-                loan.accrued_unpaid_interest += loan.current_principal_balance
-                    * rate
-                    * Decimal::from(days)
-                    / Decimal::from(365);
+                if is_periodic_payment {
+                    let ppy = Decimal::from(loan.payment_frequency.periods_per_year());
+                    loan.accrued_unpaid_interest +=
+                        round_ccy(loan.current_principal_balance * rate / ppy, ccy);
+                } else {
+                    let days = (date - prev_date).num_days();
+                    loan.accrued_unpaid_interest += loan.current_principal_balance
+                        * rate
+                        * Decimal::from(days)
+                        / Decimal::from(365);
+                }
             }
             loan.last_activity_date =
                 Some(loan.last_activity_date.map_or(date, |last| last.max(date)));

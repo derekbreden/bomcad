@@ -471,6 +471,12 @@ fn prepare_check(
                     app.bill_id, open_item.open_amount
                 )));
             }
+            if open_item.currency != ccy {
+                return Err(ErpError::Validation(format!(
+                    "AP bill '{}' is denominated in {} (not company currency {}); settle foreign-currency bills via Pay Bill (books.bills.pay) with an explicit settlement FX rate",
+                    app.bill_id, open_item.currency, ccy
+                )));
+            }
             let pay_amt = round_ccy(app.amount.unwrap_or(open_item.open_amount), ccy);
             if pay_amt <= Decimal::ZERO {
                 return Err(ErpError::Validation(format!(

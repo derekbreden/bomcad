@@ -21,44 +21,55 @@ pub fn is_form_4797_account(
     acct: Option<&BooksAccount>,
     code: &str,
     line_hint: Option<&str>,
-    is_ag_farm: bool,
+    _is_ag_farm: bool,
 ) -> bool {
+    // Explicit user/CPA tax_line_hint always takes precedence over account numbers and templates.
+    if let Some(explicit) = acct
+        .and_then(|a| a.tax_line_hint.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_ascii_lowercase().starts_with("form 4797");
+    }
+    if let Some(h) = line_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = h.to_ascii_lowercase();
+        if lower.starts_with("form 4797") {
+            return true;
+        }
+        if lower.starts_with("schedule f") || lower.starts_with("schedule c") {
+            return false;
+        }
+    }
+    if let Some(a) = acct
+        && matches!(
+            a.role,
+            AccountRole::Form4797Sec1231 | AccountRole::Form4797Sec1245
+        )
+    {
+        return true;
+    }
     if matches!(
         code,
         small_biz_accounts::FORM_4797_SEC_1231_GAIN_LOSS
             | small_biz_accounts::FORM_4797_SEC_1245_RECAPTURE
+            | "4900"
             | "6590"
     ) {
-        return true;
-    }
-    if let Some(a) = acct {
-        if matches!(
-            a.role,
-            AccountRole::Form4797Sec1231 | AccountRole::Form4797Sec1245
-        ) {
-            return true;
-        }
-        if a.tax_line_hint
-            .as_deref()
-            .is_some_and(|h| h.trim().to_ascii_lowercase().starts_with("form 4797"))
-        {
-            return true;
-        }
-    }
-    if line_hint.is_some_and(|h| h.trim().to_ascii_lowercase().starts_with("form 4797")) {
-        return true;
-    }
-    if code == "4900" {
-        if is_ag_farm {
-            return true;
-        }
         return match acct {
             None => true,
             Some(a) => {
                 let lower = a.name.to_ascii_lowercase();
-                lower.contains("breeding")
-                    || lower.contains("disposal")
+                lower.is_empty()
                     || lower.contains("4797")
+                    || lower.contains("1231")
+                    || lower.contains("1245")
+                    || lower.contains("dispos")
+                    || lower.contains("breeding")
+                    || lower.contains("cull")
+                    || lower.contains("recapture")
+                    || lower.contains("gain")
+                    || lower.contains("loss")
+                    || lower.contains("sale of")
             }
         };
     }
@@ -331,7 +342,7 @@ pub fn extract_form_4797_dispositions(
         let acct = catalog.get(code);
         let hint = acct
             .and_then(|a| a.tax_line_hint.as_deref())
-            .or_else(|| is_ag_farm.then(|| ag_farm_schedule_f_line_hint(code.as_str())).flatten());
+            .or_else(|| is_ag_farm.then(|| farm_template_hint_for_account(code.as_str(), acct)).flatten());
         if !is_form_4797_account(acct, code.as_str(), hint, is_ag_farm) {
             continue;
         }
@@ -477,14 +488,14 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
     if lower.contains("feed") {
         return Some("Schedule F Line 16");
     }
+    if lower.contains("repair") || lower.contains("maintenance") {
+        return Some("Schedule F Line 25");
+    }
     if lower.contains("fuel") || lower.contains("diesel") || lower.contains("gasoline") || lower.contains("gas ") {
         return Some("Schedule F Line 19");
     }
     if lower.contains("insurance") {
         return Some("Schedule F Line 20");
-    }
-    if lower.contains("repair") || lower.contains("maintenance") {
-        return Some("Schedule F Line 25");
     }
     if lower.contains("suppl") || lower.contains("parts") {
         return Some("Schedule F Line 28");

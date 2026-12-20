@@ -1767,9 +1767,21 @@ fn finalize_iif_tx(
             }
         }
 
-        if !row.class.trim().is_empty() {
-            let cls = row.class.trim();
-            jl = jl.with_dimensions(DimensionTags::new().with_class(cls).with_enterprise(cls));
+        let payee_tag = if !row.name.trim().is_empty() {
+            row.name.trim()
+        } else {
+            tx.rows.first().map(|r| r.name.trim()).unwrap_or("")
+        };
+        if !row.class.trim().is_empty() || !payee_tag.is_empty() {
+            let mut dims = DimensionTags::new();
+            if !row.class.trim().is_empty() {
+                let cls = row.class.trim();
+                dims = dims.with_class(cls).with_enterprise(cls);
+            }
+            if !payee_tag.is_empty() {
+                dims = dims.with_custom("payee", payee_tag);
+            }
+            jl = jl.with_dimensions(dims);
         }
         lines.push(jl);
     }
@@ -6206,9 +6218,18 @@ fn journal_financial_fingerprint(
 ) -> (
     NaiveDate,
     String,
-    Vec<(String, Decimal, Decimal, Decimal, Decimal, Option<String>, String)>,
+    Vec<(String, Decimal, Decimal, Decimal, Decimal, Option<String>, Option<String>, String)>,
 ) {
-    let mut lines: Vec<(String, Decimal, Decimal, Decimal, Decimal, Option<String>, String)> = je
+    let mut lines: Vec<(
+        String,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+        Option<String>,
+        Option<String>,
+        String,
+    )> = je
         .lines
         .iter()
         .map(|l| {
@@ -6216,6 +6237,12 @@ fn journal_financial_fingerprint(
                 .dimensions
                 .as_ref()
                 .and_then(|d| d.enterprise.clone().or_else(|| d.class.clone()));
+            let payee = l
+                .dimensions
+                .as_ref()
+                .and_then(|d| d.custom.get("payee"))
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty());
             (
                 l.account.as_str().to_string(),
                 l.debit.round_dp(2),
@@ -6223,6 +6250,7 @@ fn journal_financial_fingerprint(
                 l.functional_debit.round_dp(2),
                 l.functional_credit.round_dp(2),
                 dim,
+                payee,
                 l.memo.trim().to_string(),
             )
         })
