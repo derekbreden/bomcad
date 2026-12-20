@@ -7,7 +7,8 @@ use bomcad_ledger::inventory_service::{
 };
 use bomcad_maintenance::service::{MaintenanceCaller, ReportBreakdownRequest, report_breakdown};
 use bomcad_ops::service::hydration::{
-    ensure_wo_in_ops, hydrate_ops_engine, lookup_wo_scope_readonly, sync_wo_to_master,
+    commit_staged_with_wo_sync, ensure_wo_in_ops, hydrate_ops_engine, lookup_wo_scope_readonly,
+    sync_wo_to_master,
 };
 use bomcad_ops::{OperationTransferInput, WorkCenterId, WorkOrderId};
 use bomcad_platform_db::TenantDb;
@@ -323,8 +324,7 @@ pub fn record_clock(
                     &out.journal_entries,
                 )?;
             }
-            staging.commit()?;
-            sync_wo_to_master(db, &ops, &out.work_order);
+            commit_staged_with_wo_sync(db, staging, &ops, &out.work_order, None)?;
             json!({
                 "action": "complete_operation",
                 "execution": out.execution,

@@ -364,6 +364,16 @@ pub(super) fn parse_csv_statement_internal(
         let rec = rec.map_err(|e| {
             ErpError::Validation(format!("invalid CSV row {}: {e}", row_num + 2))
         })?;
+        if rec.len() > headers.len()
+            && rec.iter().skip(headers.len()).any(|f| !f.trim().is_empty())
+        {
+            return Err(ErpError::Validation(format!(
+                "row {}: expected {} columns (matching header), got {} (unquoted comma in amount or description?)",
+                row_num + 2,
+                headers.len(),
+                rec.len()
+            )));
+        }
         let mut raw_date = rec.get(date_idx).unwrap_or("").trim();
         let mut date_came_from_fallback = false;
         if raw_date.is_empty()

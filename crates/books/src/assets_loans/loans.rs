@@ -267,18 +267,34 @@ pub fn register_loan(ws: &BooksWorkspace, req: RegisterLoanRequest) -> ErpResult
 
     let ccy = ws.currency();
     let original_principal = round_ccy(req.original_principal, ccy);
+    let req_credit_limit = req.credit_limit.map(|v| round_ccy(v, ccy));
     if let Some(existing) = list_loans(ws)?.into_iter().find(|l| l.loan_id == lid) {
+        let liab_mismatch = req
+            .liability_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|code| code != existing.liability_account.as_str());
+        let mortgage_mismatch = req
+            .is_mortgage
+            .is_some_and(|m| existing.is_mortgage.unwrap_or(false) != m);
         if existing.original_principal != original_principal
             || existing.apr_percent != req.apr_percent
             || existing.origination_date != req.origination_date
             || existing.maturity_date != req.maturity_date
             || existing.loan_kind != req.loan_kind
             || existing.lender_name != req.lender_name.trim()
+            || existing.payment_frequency != req.payment_frequency
+            || existing.term_periods != req.term_periods
+            || existing.credit_limit != req_credit_limit
+            || liab_mismatch
+            || mortgage_mismatch
         {
             return Err(ErpError::Validation(format!(
-                "loan_id '{lid}' already exists with different terms (principal {}, APR {}%, {}..{}); use a new loan_id",
+                "loan_id '{lid}' already exists with different terms (principal {}, APR {}%, {:?}, {}..{}); use a new loan_id",
                 existing.original_principal,
                 existing.apr_percent,
+                existing.payment_frequency,
                 existing.origination_date,
                 existing.maturity_date
             )));

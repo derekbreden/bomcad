@@ -344,14 +344,17 @@ struct StagedPendingPayment {
 struct StagedMigration {
     detected_format: String,
     accounts: Vec<StagedAccount>,
-    /// Case-insensitive lookup by QuickBooks name, full_name, accnum, or QBO id -> AccountCode.
+    /// Case-insensitive lookup by exact QuickBooks full_name, accnum, or QBO id -> AccountCode.
     account_lookup: BTreeMap<String, String>,
+    /// Short leaf-name aliases (`display_name` -> `Some(code)` when unique, `None` when ambiguous).
+    account_leaf_aliases: BTreeMap<String, Option<String>>,
     account_types: BTreeMap<String, AccountType>,
     used_codes: BTreeSet<String>,
     next_code_counters: BTreeMap<u32, u32>,
     customers: BTreeMap<String, CustomerRecord>,
     vendors: BTreeMap<String, VendorRecord>,
     items: BTreeMap<String, ItemRecord>,
+    iif_items_with_onhand: usize,
     journals: Vec<JournalEntry>,
     tb_opening_journal: Option<JournalEntry>,
     seen_journal_ids: BTreeSet<String>,
@@ -449,13 +452,24 @@ impl StagedMigration {
     ) -> String {
         let full_trim = full_name.trim();
         let norm_full = normalize_key(full_trim);
+        let explicit_clean = explicit_code.map(str::trim).filter(|s| !s.is_empty());
 
         if let Some(existing_code) = self.account_lookup.get(&norm_full).cloned() {
-            if let Some(ext_id) = external_id.map(str::trim).filter(|s| !s.is_empty()) {
-                self.account_lookup
-                    .insert(format!("id:{}", normalize_key(ext_id)), existing_code.clone());
+            // Only reuse an existing account with the exact same normalized full name when either
+            // no explicit code was given or the explicit code matches the existing account.
+            if explicit_clean.is_none_or(|c| c == existing_code) {
+                if let Some(ext_id) = external_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    self.account_lookup
+                        .insert(format!("id:{}", normalize_key(ext_id)), existing_code.clone());
+                }
+                return existing_code;
             }
-            return existing_code;
+            if let Some(c) = explicit_clean {
+                self.errors.push(format!(
+                    "Conflicting account numbers for '{full_trim}': already registered as '{existing_code}', cannot re-register as '{c}'"
+                ));
+                return existing_code;
+            }
         }
 
         // Handle QuickBooks `Parent:Child` nesting: ensure parent exists first.
@@ -478,7 +492,7 @@ impl StagedMigration {
             _ => (None, full_trim.to_string()),
         };
 
-        let code = match explicit_code.map(str::trim).filter(|s| !s.is_empty()) {
+        let code = match explicit_clean {
             Some(c) if !self.used_codes.contains(c) => {
                 self.used_codes.insert(c.to_string());
                 c.to_string()
@@ -504,9 +518,15 @@ impl StagedMigration {
             .and_then(|p| self.account_lookup.get(&normalize_key(p)).cloned());
 
         self.account_lookup.insert(norm_full, code.clone());
-        self.account_lookup
-            .entry(normalize_key(&display_name))
-            .or_insert_with(|| code.clone());
+        let leaf_norm = normalize_key(&display_name);
+        self.account_leaf_aliases
+            .entry(leaf_norm)
+            .and_modify(|slot| {
+                if slot.as_deref() != Some(code.as_str()) {
+                    *slot = None;
+                }
+            })
+            .or_insert_with(|| Some(code.clone()));
         self.account_lookup
             .insert(normalize_key(&code), code.clone());
         if let Some(ext_id) = external_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -556,6 +576,51 @@ impl StagedMigration {
             .find(|c| normalize_key(&c.name) == target || normalize_key(&c.code) == target)
     }
 
+    fn resolve_collision_free_code(
+        prefix: &str,
+        raw_name: &str,
+        preferred: Option<&str>,
+        refnum: Option<&str>,
+        matches_same: impl Fn(&str) -> bool,
+    ) -> String {
+        let base = preferred
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| slug_id(prefix, raw_name));
+        let want = raw_name.trim();
+        if matches_same(&base) {
+            return base;
+        }
+        if let Some(r) = refnum.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean_r: String = r
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if !clean_r.is_empty() {
+                let cand = format!("{base}-R{clean_r}");
+                if matches_same(&cand) {
+                    return cand;
+                }
+            }
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(want.as_bytes());
+        let digest = hasher.finalize();
+        let suffix = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
+        let hashed = format!("{base}-{suffix}");
+        if matches_same(&hashed) {
+            return hashed;
+        }
+        for n in 2..=9999u32 {
+            let cand = format!("{hashed}-{n}");
+            if matches_same(&cand) {
+                return cand;
+            }
+        }
+        hashed
+    }
+
     fn resolve_or_infer_account(&mut self, name_or_code: &str, ref_id: Option<&str>) -> String {
         if let Some(id) = ref_id.map(str::trim).filter(|s| !s.is_empty())
             && let Some(code) = self.account_lookup.get(&format!("id:{}", normalize_key(id)))
@@ -566,6 +631,20 @@ impl StagedMigration {
         let norm = normalize_key(raw);
         if let Some(code) = self.account_lookup.get(&norm) {
             return code.clone();
+        }
+        // Check unambiguous leaf-name alias only when exact full-name/code lookup did not match.
+        if !raw.contains(':')
+            && let Some(slot) = self.account_leaf_aliases.get(&norm)
+        {
+            match slot {
+                Some(code) => return code.clone(),
+                None => {
+                    self.errors.push(format!(
+                        "Ambiguous account reference '{raw}' matches multiple sub-accounts; qualify with Parent:Child or explicit account number"
+                    ));
+                    return raw.to_string();
+                }
+            }
         }
 
         // Handle hierarchical `Parent:Child` (including optional leading codes on any segment,
@@ -1172,9 +1251,20 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                 if name.is_empty() {
                     continue;
                 }
-                let code = non_empty_ref(m.get("REFNUM"))
-                    .map(|r| format!("CUST-{r}"))
-                    .unwrap_or_else(|| slug_id("CUST", &name));
+                let refnum = non_empty_ref(m.get("REFNUM"));
+                let preferred = refnum.map(|r| format!("CUST-{r}"));
+                let code = StagedMigration::resolve_collision_free_code(
+                    "CUST",
+                    &name,
+                    preferred.as_deref(),
+                    refnum,
+                    |k| {
+                        staged
+                            .customers
+                            .get(k)
+                            .is_none_or(|c| c.name.trim().eq_ignore_ascii_case(name.trim()))
+                    },
+                );
                 let billing = parse_iif_address(&m, "BADDR");
                 let shipping = parse_iif_address(&m, "SADDR");
                 let terms_days = parse_terms_days(m.get("TERMS").map(String::as_str).unwrap_or(""));
@@ -1221,9 +1311,20 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                 if name.is_empty() {
                     continue;
                 }
-                let code = non_empty_ref(m.get("REFNUM"))
-                    .map(|r| format!("VEND-{r}"))
-                    .unwrap_or_else(|| slug_id("VEND", &name));
+                let refnum = non_empty_ref(m.get("REFNUM"));
+                let preferred = refnum.map(|r| format!("VEND-{r}"));
+                let code = StagedMigration::resolve_collision_free_code(
+                    "VEND",
+                    &name,
+                    preferred.as_deref(),
+                    refnum,
+                    |k| {
+                        staged
+                            .vendors
+                            .get(k)
+                            .is_none_or(|v| v.name.trim().eq_ignore_ascii_case(name.trim()))
+                    },
+                );
                 let addr = parse_iif_address(&m, "ADDR");
                 let track_1099 = m
                     .get("1099")
@@ -1272,7 +1373,19 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                     .map(String::as_str)
                     .unwrap_or("INVENTORY");
                 let kind = map_qb_item_kind(item_type);
-                let sku = slug_id("ITEM", &name);
+                let refnum = non_empty_ref(m.get("REFNUM"));
+                let sku = StagedMigration::resolve_collision_free_code(
+                    "ITEM",
+                    &name,
+                    None,
+                    refnum,
+                    |k| {
+                        staged
+                            .items
+                            .get(k)
+                            .is_none_or(|it| it.name.trim().eq_ignore_ascii_case(name.trim()))
+                    },
+                );
                 let price = m
                     .get("PRICE")
                     .and_then(|s| parse_decimal_opt(s))
@@ -1282,6 +1395,26 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                     .and_then(|s| parse_decimal_opt(s))
                     .unwrap_or(Decimal::ZERO)
                     .round_dp(6);
+                let on_hand_qty = m
+                    .get("QNTY")
+                    .and_then(|s| parse_decimal_opt(s))
+                    .unwrap_or(Decimal::ZERO);
+                let on_hand_val = m
+                    .get("VALUE")
+                    .and_then(|s| parse_decimal_opt(s))
+                    .unwrap_or(Decimal::ZERO);
+                if !on_hand_qty.is_zero() || !on_hand_val.is_zero() {
+                    staged.iif_items_with_onhand += 1;
+                }
+                if let Some(prev) = staged.items.get(&sku)
+                    && (prev.default_sell_price != price || prev.standard_unit_cost_6dp != cost)
+                {
+                    staged.errors.push(format!(
+                        "Duplicate item '{name}' (SKU '{sku}') has conflicting price/cost ({}/{} vs {}/{})",
+                        prev.default_sell_price, prev.standard_unit_cost_6dp, price, cost
+                    ));
+                    continue;
+                }
                 let rev_acct = non_empty_ref(m.get("ACCNT"))
                     .map(|a| AccountCode::new(staged.resolve_or_infer_account(a, None)));
                 let cogs_acct = non_empty_ref(m.get("COGSACCNT"))
@@ -2316,6 +2449,12 @@ fn parse_trial_balance_csv(
             staged.resolve_or_infer_account(acct_name, None)
         };
 
+        if staged.source_account_nets.contains_key(&code) {
+            staged.errors.push(format!(
+                "CSV '{file_name}' row {}: duplicate Trial Balance row resolved to account code '{code}' ('{acct_name}')",
+                idx + 2
+            ));
+        }
         *staged.source_account_nets.entry(code.clone()).or_insert(Decimal::ZERO) += dr - cr;
 
         if dr > Decimal::ZERO {
@@ -3017,11 +3156,13 @@ fn parse_customers_csv(
         }
         let code = {
             let explicit = col_val(headers, row, &["code", "id", "customer id"]);
-            if explicit.is_empty() {
-                slug_id("CUST", name)
-            } else {
-                explicit.to_string()
-            }
+            let pref = (!explicit.is_empty()).then_some(explicit);
+            StagedMigration::resolve_collision_free_code("CUST", name, pref, None, |k| {
+                staged
+                    .customers
+                    .get(k)
+                    .is_none_or(|c| c.name.trim().eq_ignore_ascii_case(name.trim()))
+            })
         };
         let email = non_empty_str(col_val(headers, row, &["email", "main email"]));
         let phone = non_empty_str(col_val(headers, row, &["phone", "main phone", "phone numbers"]));
@@ -3084,11 +3225,13 @@ fn parse_vendors_csv(
         }
         let code = {
             let explicit = col_val(headers, row, &["code", "id", "vendor id"]);
-            if explicit.is_empty() {
-                slug_id("VEND", name)
-            } else {
-                explicit.to_string()
-            }
+            let pref = (!explicit.is_empty()).then_some(explicit);
+            StagedMigration::resolve_collision_free_code("VEND", name, pref, None, |k| {
+                staged
+                    .vendors
+                    .get(k)
+                    .is_none_or(|v| v.name.trim().eq_ignore_ascii_case(name.trim()))
+            })
         };
         let email = non_empty_str(col_val(headers, row, &["email", "main email"]));
         let phone = non_empty_str(col_val(headers, row, &["phone", "main phone"]));
@@ -3379,13 +3522,21 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
             continue;
         }
         let qbo_id = json_str(item, &["Id", "id"]);
-        let sku = json_str(item, &["Sku", "sku"])
+        let pref_sku = json_str(item, &["Sku", "sku"])
             .map(ToOwned::to_owned)
-            .unwrap_or_else(|| {
-                qbo_id
-                    .map(|id| format!("QBO-ITEM-{id}"))
-                    .unwrap_or_else(|| slug_id("ITEM", name))
-            });
+            .or_else(|| qbo_id.map(|id| format!("QBO-ITEM-{id}")));
+        let sku = StagedMigration::resolve_collision_free_code(
+            "ITEM",
+            name,
+            pref_sku.as_deref(),
+            qbo_id,
+            |k| {
+                staged
+                    .items
+                    .get(k)
+                    .is_none_or(|it| it.name.trim().eq_ignore_ascii_case(name.trim()))
+            },
+        );
         let kind = map_qb_item_kind(json_str(item, &["Type", "type"]).unwrap_or("NonInventory"));
         let sell_price = json_decimal(item, &["UnitPrice", "unit_price"]).unwrap_or(Decimal::ZERO);
         let cost = json_decimal(item, &["PurchaseCost", "purchase_cost"])
@@ -5672,9 +5823,9 @@ fn journal_financial_fingerprint(
 ) -> (
     NaiveDate,
     String,
-    Vec<(String, Decimal, Decimal, Decimal, Decimal, Option<String>)>,
+    Vec<(String, Decimal, Decimal, Decimal, Decimal, Option<String>, String)>,
 ) {
-    let mut lines: Vec<(String, Decimal, Decimal, Decimal, Decimal, Option<String>)> = je
+    let mut lines: Vec<(String, Decimal, Decimal, Decimal, Decimal, Option<String>, String)> = je
         .lines
         .iter()
         .map(|l| {
@@ -5689,6 +5840,7 @@ fn journal_financial_fingerprint(
                 l.functional_debit.round_dp(2),
                 l.functional_credit.round_dp(2),
                 dim,
+                l.memo.trim().to_string(),
             )
         })
         .collect();
@@ -5870,15 +6022,16 @@ fn finalize_and_maybe_commit(
         {
             tied_out_to_source = false;
             staged.errors.push(format!(
-                "Re-import conflict: journal '{}' already exists in company '{}' with different date, document reference, accounts, or amounts; refusing silent skip",
+                "Re-import conflict: journal '{}' already exists in company '{}' with different date, document reference, payee/memo, accounts, or amounts; refusing silent skip",
                 je.id, options.company
             ));
         }
     }
 
     // Refuse hydrating a second bill, invoice, or check under a journal_entry_id that is already
-    // bound to a different subledger document (e.g. corrected DOCNUM/check number on re-import).
-    let query_existing_je_docs = |agg: &str, ev_type: &str, id_key: &str| -> ErpResult<BTreeMap<String, String>> {
+    // bound to a different subledger document, or silently ignoring payee/memo edits on re-import.
+    let query_existing_je_docs = |agg: &str, ev_type: &str, id_key: &str, party_key: &str, memo_key: &str|
+        -> ErpResult<BTreeMap<String, (String, String, String)>> {
         Ok(db
             .query(&EventFilter {
                 company: Some(options.company.clone()),
@@ -5890,48 +6043,87 @@ fn finalize_and_maybe_commit(
             .filter_map(|ev| {
                 let je_id = ev.payload.get("journal_entry_id")?.as_str()?.to_string();
                 let doc_id = ev.payload.get(id_key)?.as_str()?.to_string();
-                Some((je_id, doc_id))
+                let party = ev
+                    .payload
+                    .get(party_key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let memo = ev
+                    .payload
+                    .get(memo_key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                Some((je_id, (doc_id, party, memo)))
             })
             .collect())
     };
-    let existing_bill_by_je =
-        query_existing_je_docs("books_bill", "books.bill_recorded", "internal_bill_id")?;
+    let existing_bill_by_je = query_existing_je_docs(
+        "books_bill",
+        "books.bill_recorded",
+        "internal_bill_id",
+        "vendor_name",
+        "description",
+    )?;
     for bill in &staged.bills {
-        if let Some(prev_id) = existing_bill_by_je.get(&bill.journal_entry_id)
-            && prev_id != &bill.internal_bill_id
+        if let Some((prev_id, prev_vendor, prev_desc)) = existing_bill_by_je.get(&bill.journal_entry_id)
+            && (prev_id != &bill.internal_bill_id
+                || prev_vendor != bill.vendor_name.trim()
+                || prev_desc != bill.description.trim())
         {
             tied_out_to_source = false;
             staged.errors.push(format!(
-                "Re-import conflict: journal '{}' is already bound to bill '{}'; refusing to hydrate duplicate bill '{}'",
-                bill.journal_entry_id, prev_id, bill.internal_bill_id
+                "Re-import conflict: journal '{}' is already bound to bill '{}' (vendor '{}'); refusing silent skip for '{}'",
+                bill.journal_entry_id, prev_id, prev_vendor, bill.internal_bill_id
             ));
         }
     }
-    let existing_inv_by_je =
-        query_existing_je_docs("books_invoice", "books.invoice_recorded", "invoice_id")?;
+    let existing_inv_by_je = query_existing_je_docs(
+        "books_invoice",
+        "books.invoice_recorded",
+        "invoice_id",
+        "customer_name",
+        "tax_note",
+    )?;
     for inv in &staged.invoices {
-        if let Some(prev_id) = existing_inv_by_je.get(&inv.journal_entry_id)
-            && prev_id != &inv.invoice_id
+        if let Some((prev_id, prev_cust, _)) = existing_inv_by_je.get(&inv.journal_entry_id)
+            && (prev_id != &inv.invoice_id || prev_cust != inv.customer_name.trim())
         {
             tied_out_to_source = false;
             staged.errors.push(format!(
-                "Re-import conflict: journal '{}' is already bound to invoice '{}'; refusing to hydrate duplicate invoice '{}'",
-                inv.journal_entry_id, prev_id, inv.invoice_id
+                "Re-import conflict: journal '{}' is already bound to invoice '{}' (customer '{}'); refusing silent skip for '{}'",
+                inv.journal_entry_id, prev_id, prev_cust, inv.invoice_id
             ));
         }
     }
-    let existing_check_by_je =
-        query_existing_je_docs("books_check", "books.check_written", "check_id")?;
+    let existing_check_by_je = query_existing_je_docs(
+        "books_check",
+        "books.check_written",
+        "check_id",
+        "payee_name",
+        "memo",
+    )?;
     for chk in &staged.checks {
-        if let Some(prev_id) = existing_check_by_je.get(&chk.journal_entry_id)
-            && prev_id != &chk.check_id
+        if let Some((prev_id, prev_payee, prev_memo)) = existing_check_by_je.get(&chk.journal_entry_id)
+            && (prev_id != &chk.check_id
+                || prev_payee != chk.payee_name.trim()
+                || prev_memo != chk.memo.trim())
         {
             tied_out_to_source = false;
             staged.errors.push(format!(
-                "Re-import conflict: journal '{}' is already bound to check '{}'; refusing to hydrate duplicate check '{}'",
-                chk.journal_entry_id, prev_id, chk.check_id
+                "Re-import conflict: journal '{}' is already bound to check '{}' (payee '{}'); refusing silent skip for '{}'",
+                chk.journal_entry_id, prev_id, prev_payee, chk.check_id
             ));
         }
+    }
+    if staged.iif_items_with_onhand > 0 {
+        staged.warnings.push(format!(
+            "IIF INVITEM rows carried on-hand quantities/values on {} item(s); catalog definitions were imported, while opening FIFO stock layers must be recorded separately to reconcile with GL inventory",
+            staged.iif_items_with_onhand
+        ));
     }
 
     // Warn when imported GL journals carry inventory or customer-deposit balances without

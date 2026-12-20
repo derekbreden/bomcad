@@ -1617,7 +1617,7 @@ mod tests {
             "restore with empty files_sha256 must fail closed"
         );
 
-        // 2. Partial files_sha256 omitting workspace.sqlite must also fail closed.
+        // 2. Partial files_sha256 omitting workspace.sqlite fails closed on verify, in-place, and fresh restore.
         let partial_archive = rewrite_manifest(&clean_bytes, &|m| {
             m.files_sha256.remove(TENANT_DB_FILENAME);
         });
@@ -1628,6 +1628,12 @@ mod tests {
         assert!(
             reg.restore_tenant_in_place("shop", &partial_archive).is_err(),
             "restore missing workspace.sqlite checksum must fail closed"
+        );
+        let partial_path = dir.path().join("partial.tar.gz");
+        std::fs::write(&partial_path, &partial_archive).unwrap();
+        assert!(
+            reg.restore_tenant_backup("fresh-partial", &partial_path).is_err(),
+            "fresh restore missing workspace.sqlite checksum must fail closed"
         );
     }
 }

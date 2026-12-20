@@ -1236,3 +1236,66 @@ fn ag_farm_2025_cpa_zip_enforces_tax_year_cutoffs_includes_schedule_f_and_thresh
     assert!(f1099_2026.contains("1099-MISC Box 6"), "{f1099_2026}");
 }
 
+#[test]
+fn concurrent_cpa_adjustment_imports_serialize_and_verify_flags_duplicate_journals() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(bomcad_platform_db::TenantDb::open(dir.path().join("race.sqlite")).unwrap());
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        bomcad_erp_core::CompanyCode::new("SHOP"),
+        dir.path().join("attachments"),
+        Some(BusinessProfile::SmbGeneral),
+    )
+    .unwrap();
+    let delbert = ActionSignOff {
+        confirmed: true,
+        actor_id: Some("delbert.cpa".into()),
+        display_name: Some("Delbert CPA".into()),
+        role: Some("cpa".into()),
+    };
+    let csv = "Date,EntryRef,AccountCode,Debit,Credit,Enterprise,Memo,Period\n\
+               2026-01-31,CPA1,6320,10.00,0.00,,Reclass,1\n\
+               2026-01-31,CPA1,6300,0.00,10.00,,Reclass,1\n";
+
+    let barrier = Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let h1 = scope.spawn(|| {
+            barrier.wait();
+            import_cpa_adjusting_entries_csv(&ws, csv, delbert.clone())
+        });
+        let h2 = scope.spawn(|| {
+            barrier.wait();
+            import_cpa_adjusting_entries_csv(&ws, csv, delbert.clone())
+        });
+        [h1.join().unwrap().unwrap(), h2.join().unwrap().unwrap()]
+    });
+
+    let total_posted: usize = results.iter().map(|r| r.posted_count).sum();
+    let total_skipped: usize = results.iter().map(|r| r.skipped_existing_count).sum();
+    assert_eq!(total_posted, 1, "overlapping imports should post once: {results:?}");
+    assert_eq!(total_skipped, 1, "losing import should skip idempotently: {results:?}");
+
+    let posted_events = ws
+        .store()
+        .query(&EventFilter {
+            company: Some(bomcad_erp_core::CompanyCode::new("SHOP")),
+            aggregate_type: Some("journal".into()),
+            aggregate_id: Some("CPA-ADJ-CPA1".into()),
+            event_type: Some("journal.posted".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(posted_events.len(), 1);
+    assert!(crate::verify::verify_workspace(&ws).unwrap().passed);
+
+    // Injecting a raw duplicate journal.posted with the same entry ID fails verification.
+    let mut dup_ev = posted_events[0].clone();
+    dup_ev.id = bomcad_erp_core::EventId::now();
+    dup_ev.seq = None;
+    ws.store().append(&[dup_ev]).unwrap();
+    let report = crate::verify::verify_workspace(&ws).unwrap();
+    assert!(!report.passed, "duplicate journal.posted entry ID should fail verify");
+}
+

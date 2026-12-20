@@ -932,6 +932,14 @@ pub(super) fn prepare_month_close(
             inv.issues.join("; ")
         )));
     }
+    let sub = crate::verify::check_subledgers_for_close(ws);
+    if !sub.passed {
+        return Err(ErpError::Validation(format!(
+            "cannot close period {}: subledger or GR/IR clearing verification failed ({})",
+            period.key(),
+            sub.issues.join("; ")
+        )));
+    }
 
     let engine = build_finance_engine(ws)?;
     let (mut event, checkpoint) = engine.prepare_close(ws.store(), &actor, ws.company(), period)?;

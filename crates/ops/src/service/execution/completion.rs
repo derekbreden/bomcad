@@ -22,11 +22,10 @@ use serde_json::json;
 
 use super::{
     collect_remaining_wo_issue_targets, default_sloc, post_wo_issue_movements,
-    sync_master_wo_issued,
 };
 use crate::engine::{CompleteOrderInput, ReceiptBasis};
 use crate::service::hydration::{
-    ensure_wo_in_ops, hydrate_ops_engine, lookup_wo_scope_readonly, sync_wo_to_master,
+    commit_staged_with_wo_sync, ensure_wo_in_ops, hydrate_ops_engine, lookup_wo_scope_readonly,
 };
 use crate::service::{OpsCaller, OpsOutcome, OpsServiceError, OpsServiceResult};
 use crate::work_order::{WorkOrder, WorkOrderId, WorkOrderStatus as OpsWorkOrderStatus};
@@ -416,10 +415,13 @@ pub fn complete_work_order(
     }
 
     staging.record_expected("wo", wo_id_str, wo_version)?;
-    staging.commit()?;
-
-    sync_wo_to_master(db, &ops, &final_order);
-    sync_master_wo_issued(db, wo_id_str, &pre_master_issued, &backflushed_by_part)?;
+    commit_staged_with_wo_sync(
+        db,
+        staging,
+        &ops,
+        &final_order,
+        Some((&pre_master_issued, &backflushed_by_part)),
+    )?;
 
     Ok(OpsOutcome::with_event(
         json!({

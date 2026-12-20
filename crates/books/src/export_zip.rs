@@ -67,7 +67,7 @@ use crate::receipts::list_receipts;
 use crate::reports::{
     build_schedule_f_report, build_schedule_f_report_from_is, classify_asset_class,
     classify_liability_class, collect_cash_basis_pnl_lines, compute_cash_basis_income_statement,
-    farm_template_hint, financial_statements, is_ag_farm_workspace, is_form_4797_account,
+    financial_statements, is_ag_farm_workspace, is_form_4797_account,
 };
 use crate::tax_payroll::{
     FuelKind, PayrollImportSummary, fuel_activity,
@@ -633,65 +633,82 @@ pub fn import_cpa_adjusting_entries_csv_with_options(
         prepared.push(entry);
     }
 
-    // Stage all new journals first so any period lock or validation error fails with no partial commits.
-    let engine = build_finance_engine(ws)?;
-    let mut posted_count = 0usize;
-    let mut skipped_existing_count = 0usize;
-    let mut entry_ids = Vec::with_capacity(prepared.len());
-    let mut total_debits = Decimal::ZERO;
-    let mut total_credits = Decimal::ZERO;
-    let mut batch_events = Vec::with_capacity(prepared.len());
+    // Stage and commit under OCC (`expected_version = 0` per new journal ID) so overlapping
+    // imports of the same EntryRef serialize cleanly, replay once, and never double-post.
+    ws.store().commit_from_snapshot(
+        || {
+            let engine = build_finance_engine(ws)?;
+            let mut posted_count = 0usize;
+            let mut skipped_existing_count = 0usize;
+            let mut entry_ids = Vec::with_capacity(prepared.len());
+            let mut total_debits = Decimal::ZERO;
+            let mut total_credits = Decimal::ZERO;
+            let mut batch_events = Vec::with_capacity(prepared.len());
+            let mut expected_ids = Vec::with_capacity(prepared.len());
 
-    for entry in prepared {
-        let je_dr: Decimal = entry.lines.iter().map(|l| l.functional_debit).sum();
-        let je_cr: Decimal = entry.lines.iter().map(|l| l.functional_credit).sum();
-        if let Some(existing) = find_existing_journal(ws, &entry.id)? {
-            let canon = |je: &JournalEntry| {
-                let mut rows: Vec<(String, Decimal, Decimal, String, Option<String>)> = je
-                    .lines
-                    .iter()
-                    .map(|l| {
-                        (
-                            l.account.as_str().to_string(),
-                            l.functional_debit.round_dp(2),
-                            l.functional_credit.round_dp(2),
-                            l.memo.trim().to_string(),
-                            l.dimensions.as_ref().and_then(|d| d.enterprise.clone()),
-                        )
-                    })
-                    .collect();
-                rows.sort();
-                (je.posting_date, je.period, rows)
-            };
-            if canon(&existing.entry) != canon(&entry) {
-                return Err(ErpError::Validation(format!(
-                    "CPA adjustment '{}' already exists with different date, period, accounts, or amounts; use a new EntryRef or reversing entry instead of overwriting",
-                    entry.id
-                )));
+            for entry in &prepared {
+                let je_dr: Decimal = entry.lines.iter().map(|l| l.functional_debit).sum();
+                let je_cr: Decimal = entry.lines.iter().map(|l| l.functional_credit).sum();
+                if let Some(existing) = find_existing_journal(ws, &entry.id)? {
+                    let canon = |je: &JournalEntry| {
+                        let mut rows: Vec<(String, Decimal, Decimal, String, Option<String>)> = je
+                            .lines
+                            .iter()
+                            .map(|l| {
+                                (
+                                    l.account.as_str().to_string(),
+                                    l.functional_debit.round_dp(2),
+                                    l.functional_credit.round_dp(2),
+                                    l.memo.trim().to_string(),
+                                    l.dimensions.as_ref().and_then(|d| d.enterprise.clone()),
+                                )
+                            })
+                            .collect();
+                        rows.sort();
+                        (je.posting_date, je.period, rows)
+                    };
+                    if canon(&existing.entry) != canon(entry) {
+                        return Err(ErpError::Validation(format!(
+                            "CPA adjustment '{}' already exists with different date, period, accounts, or amounts; use a new EntryRef or reversing entry instead of overwriting",
+                            entry.id
+                        )));
+                    }
+                    skipped_existing_count += 1;
+                    entry_ids.push(existing.entry.id);
+                    continue;
+                }
+                let (posted, ev) = engine.prepare_journal(ws.store(), &actor, entry.clone())?;
+                expected_ids.push(posted.entry.id.clone());
+                batch_events.push(ev);
+                posted_count += 1;
+                total_debits += je_dr;
+                total_credits += je_cr;
+                entry_ids.push(posted.entry.id);
             }
-            skipped_existing_count += 1;
-            entry_ids.push(existing.entry.id);
-            continue;
-        }
-        let (posted, ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
-        batch_events.push(ev);
-        posted_count += 1;
-        total_debits += je_dr;
-        total_credits += je_cr;
-        entry_ids.push(posted.entry.id);
-    }
 
-    if !batch_events.is_empty() {
-        ws.store().append(&batch_events)?;
-    }
-
-    Ok(CpaAdjustmentsImportResult {
-        posted_count,
-        skipped_existing_count,
-        entry_ids,
-        total_debits,
-        total_credits,
-    })
+            Ok((
+                CpaAdjustmentsImportResult {
+                    posted_count,
+                    skipped_existing_count,
+                    entry_ids,
+                    total_debits,
+                    total_credits,
+                },
+                expected_ids,
+                batch_events,
+            ))
+        },
+        |tx, (result, expected_ids, batch_events)| {
+            if !batch_events.is_empty() {
+                let expected: Vec<(&str, &str, u64)> = expected_ids
+                    .iter()
+                    .map(|id| ("journal", id.as_str(), 0u64))
+                    .collect();
+                bomcad_platform_db::TenantDb::append_expected_in_tx(tx, &expected, &batch_events)?;
+            }
+            Ok(result)
+        },
+    )
 }
 
 // Stock movements can post to control accounts outside a company's manual-entry chart.
@@ -1073,35 +1090,7 @@ fn resolve_tax_line_hint(acct: &BooksAccount, line_hint: Option<&str>, profile: 
 
     let code = acct.code.as_str();
     match profile {
-        "ag_farm" | "farm" | "schedule_f" => {
-            if let Some(hint) = crate::reports::infer_schedule_f_hint_from_account(acct) {
-                return hint.to_string();
-            }
-            if let Some(hint) = farm_template_hint(code) {
-                return hint.to_string();
-            }
-            match acct.role {
-                AccountRole::Form4797Sec1231 => "Form 4797 Part I".into(),
-                AccountRole::Form4797Sec1245 => "Form 4797 Part III".into(),
-                AccountRole::PatronageIncome => "Schedule F Line 3a".into(),
-                AccountRole::Cogs => "Schedule F Line 1b".into(),
-                AccountRole::Depreciation => "Schedule F Line 14".into(),
-                AccountRole::Fuel => "Schedule F Line 19".into(),
-                AccountRole::MortgageInterest => "Schedule F Line 21a".into(),
-                AccountRole::LoanInterest => "Schedule F Line 21b".into(),
-                AccountRole::Payroll => "Schedule F Line 22".into(),
-                AccountRole::Contractors1099 => "Schedule F Line 13".into(),
-                _ => match code {
-                    "4000" | "4100" | "4200" => "Schedule F Line 2".into(),
-                    "4300" => "Schedule F Line 7".into(),
-                    "6590" => "Form 4797 Part I / Part II".into(),
-                    _ => match acct.account_type {
-                        AccountType::Revenue => "Schedule F Line 2".into(),
-                        _ => "Schedule F Line 32".into(),
-                    },
-                },
-            }
-        }
+        "ag_farm" | "farm" | "schedule_f" => crate::reports::canonical_schedule_f_hint(acct),
         "cnc_job_shop" | "enterprise_mfg" | "1120s" | "1120-s" => match code {
             "4000" | "4100" | "4200" | "4300" => "Form 1120-S Line 1a (Gross Receipts)".into(),
             "5000" | "5020" | "5050" | "5100" | "5110" | "5120" | "5200" | "5210" => {

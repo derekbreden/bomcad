@@ -2347,6 +2347,7 @@ mod tests {
                         dimensions: Some(DimensionTags::new().with_enterprise("corn")),
                         part_id: None,
                         lot_id: None,
+                        functional_amount: None,
                     },
                     SubledgerDistributionLine {
                         account: AccountCode::from(accounts::FUEL_OIL_EXPENSE),
@@ -2356,6 +2357,7 @@ mod tests {
                         dimensions: Some(DimensionTags::new().with_enterprise("soybeans")),
                         part_id: None,
                         lot_id: None,
+                        functional_amount: None,
                     },
                 ],
             )
@@ -2404,6 +2406,7 @@ mod tests {
                         dimensions: Some(DimensionTags::new().with_enterprise("corn")),
                         part_id: None,
                         lot_id: None,
+                        functional_amount: None,
                     },
                     SubledgerDistributionLine {
                         account: AccountCode::from(accounts::SHIPPING_FREIGHT_EXPENSE),
@@ -2413,6 +2416,7 @@ mod tests {
                         dimensions: Some(DimensionTags::new().with_enterprise("corn")),
                         part_id: None,
                         lot_id: None,
+                        functional_amount: None,
                     },
                 ],
             )

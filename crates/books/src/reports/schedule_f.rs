@@ -371,6 +371,11 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
         if lower.contains("custom hire")
             || lower.contains("custom spray")
             || lower.contains("contract spray")
+            || lower.contains("custom applicat")
+            || lower.contains("custom farm")
+            || lower.contains("custom work")
+            || lower.contains("custom harvest")
+            || lower.contains("custom combin")
             || lower.contains("spraying")
             || lower.contains("machine work")
         {
@@ -508,6 +513,42 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
     None
 }
 
+/// Single source of truth for IRS Schedule F / Form 4797 line hints used by both
+/// `06_schedule_f_form_1040.csv` and the Cash/Accrual P&L CSVs so workpapers always agree.
+pub(crate) fn canonical_schedule_f_hint(acct: &BooksAccount) -> String {
+    if let Some(h) = acct
+        .tax_line_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return h.to_string();
+    }
+    if let Some(hint) = infer_schedule_f_hint_from_account(acct) {
+        return hint.to_string();
+    }
+    if let Some(hint) = farm_template_hint_for_account(acct.code.as_str(), Some(acct)) {
+        return hint.to_string();
+    }
+    match acct.role {
+        AccountRole::Form4797Sec1231 => "Form 4797 Part I".into(),
+        AccountRole::Form4797Sec1245 => "Form 4797 Part III".into(),
+        AccountRole::PatronageIncome => "Schedule F Line 3b".into(),
+        AccountRole::Cogs => "Schedule F Line 1b".into(),
+        AccountRole::Depreciation => "Schedule F Line 14".into(),
+        AccountRole::Fuel => "Schedule F Line 19".into(),
+        AccountRole::MortgageInterest => "Schedule F Line 21a".into(),
+        AccountRole::LoanInterest => "Schedule F Line 21b".into(),
+        AccountRole::Payroll => "Schedule F Line 22".into(),
+        AccountRole::Contractors1099 => "Schedule F Line 13".into(),
+        _ if acct.code.as_str() == "6590" => "Form 4797 Part I / Part II".into(),
+        _ => match acct.account_type {
+            AccountType::Revenue => "Schedule F Line 2".into(),
+            _ => "Schedule F Line 32".into(),
+        },
+    }
+}
+
 /// Builds an on-screen IRS Schedule F (Form 1040) report from an already-computed [`IncomeStatement`].
 pub fn build_schedule_f_report_from_is(
     is: &IncomeStatement,
@@ -570,10 +611,9 @@ pub fn build_schedule_f_report_from_is(
             continue;
         }
         let acct = catalog.get(code);
-        let live_hint = acct.and_then(|a| a.tax_line_hint.as_deref());
-        let inferred_hint = acct.and_then(infer_schedule_f_hint_from_account);
+        let resolved_hint = acct.map(canonical_schedule_f_hint);
         let ssot_hint = farm_template_hint_for_account(code.as_str(), acct);
-        let effective_hint = live_hint.or(inferred_hint).or(ssot_hint);
+        let effective_hint = resolved_hint.as_deref().or(ssot_hint);
         if is_form_4797_account(acct, code.as_str(), effective_hint, true) {
             continue;
         }

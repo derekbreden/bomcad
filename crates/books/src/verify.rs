@@ -300,6 +300,7 @@ fn check_event_hash_chain(db: &TenantDb) -> (VerificationCheck, String) {
 fn check_journals(events: &[EventEnvelope]) -> VerificationCheck {
     let mut count = 0usize;
     let mut issues = Vec::new();
+    let mut seen_posted_ids: BTreeSet<String> = BTreeSet::new();
 
     for ev in events {
         if !matches!(ev.event_type.as_str(), "journal.posted" | "journal.reversed") {
@@ -308,7 +309,14 @@ fn check_journals(events: &[EventEnvelope]) -> VerificationCheck {
         count += 1;
         let seq = ev.seq.unwrap_or(0);
         match serde_json::from_value::<JournalEntry>(ev.payload.clone()) {
-            Ok(entry) => match entry.verify_balanced_posting() {
+            Ok(entry) => {
+                if ev.event_type == "journal.posted" && !seen_posted_ids.insert(entry.id.clone()) {
+                    issues.push(format!(
+                        "Duplicate journal.posted entry '{}' (seq #{seq}) already posted earlier",
+                        entry.id
+                    ));
+                }
+                match entry.verify_balanced_posting() {
                 Ok((tx, func)) => {
                     if tx.line_count() == 0
                         || tx.currency_count() == 0
@@ -323,7 +331,8 @@ fn check_journals(events: &[EventEnvelope]) -> VerificationCheck {
                 Err(err) => {
                     issues.push(format!("Entry {} (seq #{seq}): {err}", entry.id));
                 }
-            },
+            }
+            }
             Err(err) => {
                 issues.push(format!(
                     "Unreadable journal payload on {} (seq #{seq}): {err}",
@@ -981,6 +990,11 @@ fn check_deposits(
     }
 }
 
+pub(crate) fn check_subledgers_for_close(ws: &BooksWorkspace) -> VerificationCheck {
+    let currency = ws.company_details().currency.as_str().to_string();
+    check_subledgers(ws, &currency)
+}
+
 fn check_subledgers(ws: &BooksWorkspace, currency: &str) -> VerificationCheck {
     let mut issues = Vec::new();
     let mut count = 0usize;
@@ -1018,6 +1032,56 @@ fn check_subledgers(ws: &BooksWorkspace, currency: &str) -> VerificationCheck {
         }
         Err(err) => {
             issues.push(format!("Receivables subledger replay failed: {err}"));
+        }
+    }
+
+    match bomcad_procure::received_goods(ws.store(), ws.company()) {
+        Ok(receipts) if !receipts.is_empty() => {
+            if let Ok(bills_report) = list_vendor_bills(ws, NaiveDate::MAX) {
+                let cent = Decimal::new(1, 2);
+                for rec in &receipts {
+                    let mut billed_fn = Decimal::ZERO;
+                    for bill in bills_report
+                        .bills
+                        .iter()
+                        .filter(|b| b.receipt_id.as_deref() == Some(rec.receipt.gr_id.as_str()))
+                    {
+                        if let Ok(Some(posted)) =
+                            crate::accounts::find_existing_journal(ws, &bill.journal_entry_id)
+                        {
+                            for line in &posted.entry.lines {
+                                if line.account.as_str() == accounts::GR_IR_CLEARING {
+                                    billed_fn += line.functional_debit - line.functional_credit;
+                                }
+                            }
+                        }
+                    }
+                    if billed_fn > rec.clearing + cent {
+                        issues.push(format!(
+                            "Goods receipt '{}' is over-cleared in GR/IR (2110): billed clearing {} exceeds receipt accrual {} by {}",
+                            rec.receipt.gr_id,
+                            fmt_money_grouped(billed_fn),
+                            fmt_money_grouped(rec.clearing),
+                            fmt_money_grouped(billed_fn - rec.clearing)
+                        ));
+                    }
+                }
+            }
+            if let Ok(engine) = build_finance_engine(ws)
+                && let Ok(tb) = engine.trial_balance(ws.store(), ws.company(), NaiveDate::MAX)
+            {
+                let gl_grir_credit = -tb.account_debit_minus_credit(accounts::GR_IR_CLEARING);
+                if gl_grir_credit < -Decimal::new(1, 2) {
+                    issues.push(format!(
+                        "GR/IR clearing (2110) has a negative liability balance ({} {currency}); check over-cleared or mismatched goods receipts",
+                        fmt_money_grouped(gl_grir_credit)
+                    ));
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            issues.push(format!("Goods receipt GR/IR replay failed: {err}"));
         }
     }
 

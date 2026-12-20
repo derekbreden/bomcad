@@ -518,34 +518,13 @@ impl TenantRegistry {
         }
 
         let raw = fs::read(archive)?;
-        let extracted = decode_tar_gz(&raw)?;
-
-        let manifest_bytes = extracted.get("manifest.json").ok_or_else(|| {
-            ErpError::Validation("tenant backup archive is missing manifest.json".into())
-        })?;
-        let manifest: TenantBackupManifest = serde_json::from_slice(manifest_bytes)
-            .map_err(|e| ErpError::Validation(format!("corrupt manifest.json: {e}")))?;
-
-        if manifest.format_version != TENANT_BACKUP_FORMAT_VERSION {
-            return Err(ErpError::Validation(format!(
-                "unsupported tenant backup format version {}",
-                manifest.format_version
-            )));
-        }
-
-        for (rel, expected_sha) in &manifest.files_sha256 {
-            validate_backup_entry_name(rel)?;
-            let data = extracted.get(rel).ok_or_else(|| {
-                ErpError::Validation(format!("backup archive missing manifest entry '{rel}'"))
-            })?;
-            let actual_sha = sha256_hex(data);
-            if &actual_sha != expected_sha {
-                return Err(ErpError::Validation(format!(
-                    "SHA-256 mismatch for '{rel}': expected {expected_sha}, got {actual_sha}"
-                )));
-            }
-        }
-
+        let extracted = decode_and_verify_backup_entries(&raw)?;
+        let manifest: TenantBackupManifest = serde_json::from_slice(
+            extracted
+                .get("manifest.json")
+                .ok_or_else(|| ErpError::Validation("tenant backup archive is missing manifest.json".into()))?,
+        )
+        .map_err(|e| ErpError::Validation(format!("corrupt manifest.json: {e}")))?;
         let sqlite_bytes = extracted.get(TENANT_DB_FILENAME).ok_or_else(|| {
             ErpError::Validation(format!(
                 "backup archive missing '{TENANT_DB_FILENAME}'"
@@ -623,6 +602,15 @@ impl TenantRegistry {
         }
 
         let db = TenantDb::open_with_pool_size(&db_path, self.reader_pool_size)?;
+        let chain = db.verify_event_hash_chain()?;
+        if !chain.issues.is_empty() {
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+            return Err(ErpError::Validation(format!(
+                "backup archive failed event hash chain verification: {}",
+                chain.issues.join("; ")
+            )));
+        }
         db.set_tenant_metadata(Some(target_slug), manifest.business_profile.as_deref())?;
         let stats = db.health_stats()?;
         if stats.event_count != manifest.event_count {

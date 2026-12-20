@@ -1191,6 +1191,7 @@ fn prepare_invoice(
                     Some(PartId::new(l.part_id.trim()))
                 },
                 lot_id: None,
+                functional_amount: None,
             });
         } else if lt > Decimal::ZERO {
             let line_rev_acct = match l
@@ -1234,6 +1235,7 @@ fn prepare_invoice(
                     Some(PartId::new(l.part_id.trim()))
                 },
                 lot_id: None,
+                functional_amount: None,
             });
         }
         subtotal += lt;
@@ -2171,7 +2173,7 @@ fn prepare_recognition(
     let rec_id = {
         let trimmed = req.recognition_id.trim();
         if trimmed.is_empty() {
-            generated_rec_id = format!("REC-{}", &uuid::Uuid::now_v7().to_string()[..8]);
+            generated_rec_id = format!("REC-{}", uuid::Uuid::now_v7().simple());
             generated_rec_id.as_str()
         } else {
             trimmed
@@ -2199,10 +2201,16 @@ fn prepare_recognition(
         .iter()
         .find(|r| r.recognition_id == rec_id);
     let already_recorded = existing.is_some();
+    let memo = if req.memo.trim().is_empty() {
+        format!("Recognize customer deposit {dep_id} ({rec_id})")
+    } else {
+        req.memo.trim().to_string()
+    };
     let same_request = existing.is_some_and(|prev| {
         prev.amount == amt
             && prev.date == req.date
             && prev.applied_invoice_id.as_deref() == target
+            && prev.memo.trim() == memo
             && (target.is_some()
                 || req
                     .revenue_account
@@ -2271,11 +2279,6 @@ fn prepare_recognition(
 
     let catalog = load_accounts_catalog(ws)?;
     let engine = build_finance_engine(ws)?;
-    let memo = if req.memo.trim().is_empty() {
-        format!("Recognize customer deposit {dep_id} ({rec_id})")
-    } else {
-        req.memo.trim().to_string()
-    };
 
     let (offset_account, applied_invoice_id, je_id, mut events) = if let Some(invoice) = target {
         let invoices = list_customer_invoices(ws, req.date)?;

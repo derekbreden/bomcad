@@ -481,57 +481,107 @@ pub fn map_ops_wo_status_to_master(ops: &OpsEngine, order: &WorkOrder) -> Master
     }
 }
 
-pub fn sync_wo_to_master(db: &TenantDb, ops: &OpsEngine, order: &WorkOrder) {
+pub fn sync_wo_to_master_in_tx(
+    tx: &rusqlite::Connection,
+    ops: &OpsEngine,
+    order: &WorkOrder,
+) -> bomcad_erp_core::ErpResult<()> {
     let status = map_ops_wo_status_to_master(ops, order);
-    let _ = db.with_writer_tx(|tx| {
-        if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, order.id.as_str())? {
-            stored.data.qty_completed = ops.received_qty(&order.id);
-            stored.data.qty_scrapped = order.scrapped_qty;
-            stored.data.start_date = order.planned_start;
-            stored.data.due_date = order.planned_due;
-            stored.data.status = status;
-            stored.data.actual_material_cost = order.wip_material_cost;
-            stored.data.actual_labor_cost = order.wip_labor_cost;
-            stored.data.actual_overhead_cost = order.wip_machine_cost;
-            stored.data.actual_scrap_cost = order.wip_scrapped_cost;
-            for res in &order.reservations {
-                if let Some(comp) = stored
-                    .data
-                    .components
-                    .iter_mut()
-                    .find(|c| c.part_id == res.part_id)
-                {
-                    comp.qty_issued = comp.qty_issued.max(res.issued_qty);
-                    if comp.qty_required <= Decimal::ZERO && res.required_qty.value > Decimal::ZERO
-                    {
-                        comp.qty_required = res.required_qty.value;
+    if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, order.id.as_str())? {
+        stored.data.qty_completed = ops.received_qty(&order.id);
+        stored.data.qty_scrapped = order.scrapped_qty;
+        stored.data.start_date = order.planned_start;
+        stored.data.due_date = order.planned_due;
+        stored.data.status = status;
+        stored.data.actual_material_cost = order.wip_material_cost;
+        stored.data.actual_labor_cost = order.wip_labor_cost;
+        stored.data.actual_overhead_cost = order.wip_machine_cost;
+        stored.data.actual_scrap_cost = order.wip_scrapped_cost;
+        for res in &order.reservations {
+            if let Some(comp) = stored
+                .data
+                .components
+                .iter_mut()
+                .find(|c| c.part_id == res.part_id)
+            {
+                comp.qty_issued = comp.qty_issued.max(res.issued_qty);
+                if comp.qty_required <= Decimal::ZERO && res.required_qty.value > Decimal::ZERO {
+                    comp.qty_required = res.required_qty.value;
+                }
+            } else {
+                let description = MasterStore::get::<ItemRecord>(tx, res.part_id.as_str())?
+                    .map(|item| {
+                        if !item.data.name.trim().is_empty() {
+                            item.data.name.trim().to_string()
+                        } else if !item.data.description.trim().is_empty() {
+                            item.data.description.trim().to_string()
+                        } else {
+                            item.data.id.as_str().to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| res.part_id.as_str().to_string());
+                stored.data.components.push(WorkOrderComponentRecord {
+                    qty_fixed: Decimal::ZERO,
+                    part_id: res.part_id.clone(),
+                    description,
+                    qty_required: res.required_qty.value,
+                    qty_issued: res.issued_qty,
+                    unit: res.required_qty.unit,
+                });
+            }
+        }
+        MasterStore::update(tx, &stored.data, stored.version)?;
+    }
+    Ok(())
+}
+
+/// Atomically commits staged events (with all recorded OCC checks) and synchronizes the master
+/// `WorkOrderRecord` (plus optional component issued quantities) inside one SQLite transaction.
+pub fn commit_staged_with_wo_sync(
+    db: &TenantDb,
+    staging: bomcad_erp_core::StagingEventStore<'_>,
+    ops: &OpsEngine,
+    order: &WorkOrder,
+    issued_update: Option<(&BTreeMap<PartId, Decimal>, &BTreeMap<PartId, Decimal>)>,
+) -> bomcad_erp_core::ErpResult<()> {
+    let (staged, expected) = staging.into_parts()?;
+    let checks: Vec<(&str, &str, u64)> = expected
+        .iter()
+        .map(|((kind, id), ver)| (kind.as_str(), id.as_str(), *ver))
+        .collect();
+    db.with_writer_tx(|tx| {
+        if !staged.is_empty() {
+            TenantDb::append_expected_in_tx(tx, &checks, &staged)?;
+        }
+        sync_wo_to_master_in_tx(tx, ops, order)?;
+        if let Some((pre_master_issued, issued_by_part)) = issued_update
+            && !issued_by_part.is_empty()
+            && let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, order.id.as_str())?
+        {
+            let mut changed = false;
+            for comp in &mut stored.data.components {
+                if let Some(issued_qty) = issued_by_part.get(&comp.part_id) {
+                    let expected_qty = pre_master_issued
+                        .get(&comp.part_id)
+                        .copied()
+                        .unwrap_or(Decimal::ZERO)
+                        + *issued_qty;
+                    if expected_qty > comp.qty_issued {
+                        comp.qty_issued = expected_qty;
+                        changed = true;
                     }
-                } else {
-                    let description = MasterStore::get::<ItemRecord>(tx, res.part_id.as_str())?
-                        .map(|item| {
-                            if !item.data.name.trim().is_empty() {
-                                item.data.name.trim().to_string()
-                            } else if !item.data.description.trim().is_empty() {
-                                item.data.description.trim().to_string()
-                            } else {
-                                item.data.id.as_str().to_string()
-                            }
-                        })
-                        .unwrap_or_else(|| res.part_id.as_str().to_string());
-                    stored.data.components.push(WorkOrderComponentRecord {
-                        qty_fixed: Decimal::ZERO,
-                        part_id: res.part_id.clone(),
-                        description,
-                        qty_required: res.required_qty.value,
-                        qty_issued: res.issued_qty,
-                        unit: res.required_qty.unit,
-                    });
                 }
             }
-            let _ = MasterStore::update(tx, &stored.data, stored.version);
+            if changed {
+                MasterStore::update(tx, &stored.data, stored.version)?;
+            }
         }
         Ok(())
-    });
+    })
+}
+
+pub fn sync_wo_to_master(db: &TenantDb, ops: &OpsEngine, order: &WorkOrder) {
+    let _ = db.with_writer_tx(|tx| sync_wo_to_master_in_tx(tx, ops, order));
 }
 
 pub fn resolve_wo_priority_and_rush(

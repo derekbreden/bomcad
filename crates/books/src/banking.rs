@@ -869,7 +869,7 @@ pub fn import_statement_with_options(
     };
     let attachment = ws.store_attachment(&label, mime, &raw_bytes)?;
 
-    let import_id = format!("IMP-{}", &uuid::Uuid::now_v7().to_string()[..12]);
+    let import_id = format!("IMP-{}", uuid::Uuid::now_v7().simple());
     let stmt_id = req
         .statement_id
         .clone()

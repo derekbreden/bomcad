@@ -537,6 +537,9 @@ fn submit_vendor_bill(
         ));
     }
     let original = upload.map(OriginalInvoice::decode).transpose()?;
+    if req.currency.is_some_and(|c| c != ws.currency()) && req.receipt_id.is_some() {
+        ensure_fx_accounts_in_catalog(ws)?;
+    }
     let prepare = || prepare_vendor_bill(ws, &req, &actor, original.as_ref());
 
     ws.store().commit_from_snapshot(prepare, |tx, (bill, events)| {
@@ -810,6 +813,7 @@ fn prepare_vendor_bill(
     };
 
     let engine = build_finance_engine(ws)?;
+    let fx_realized_acct = engine.coa().resolve_fx_realized_account();
     let (posted, mut events) = if is_multiline {
         let mut dist: Vec<SubledgerDistributionLine> = normalized_lines
             .iter()
@@ -825,13 +829,20 @@ fn prepare_vendor_bill(
                 dimensions: l.dimensions.clone(),
                 part_id: None,
                 lot_id: None,
+                functional_amount: None,
             })
             .collect();
         if let Some(ref rec) = matched_receipt {
+            let rem = remaining_clearing(ws, rec, &existing_bills, ccy, fn_ccy);
             settle_receipt(
                 &mut dist,
                 &rec.receipt.gr_id,
-                remaining_clearing(rec, &existing_bills),
+                rem,
+                amt,
+                ccy,
+                fn_ccy,
+                fx_rate,
+                &fx_realized_acct,
                 req.final_receipt_match,
                 &req.dimensions,
             );
@@ -848,11 +859,18 @@ fn prepare_vendor_bill(
             dimensions: req.dimensions.clone(),
             part_id: None,
             lot_id: None,
+            functional_amount: None,
         }];
+        let rem = remaining_clearing(ws, rec, &existing_bills, ccy, fn_ccy);
         settle_receipt(
             &mut dist,
             &rec.receipt.gr_id,
-            remaining_clearing(rec, &existing_bills),
+            rem,
+            amt,
+            ccy,
+            fn_ccy,
+            fx_rate,
+            &fx_realized_acct,
             req.final_receipt_match,
             &req.dimensions,
         );
@@ -871,6 +889,7 @@ fn prepare_vendor_bill(
                 dimensions: req.dimensions.clone(),
                 part_id: None,
                 lot_id: None,
+                functional_amount: None,
             }],
         )?
     } else {
@@ -952,67 +971,215 @@ fn saved_vendor_name(ws: &BooksWorkspace, vendor_id: &str) -> String {
         .unwrap_or_else(|| vendor_id.to_string())
 }
 
-/// What a receipt still owes GR/IR clearing after the bills already matched to it.
-fn remaining_clearing(receipt: &ReceivedGoods, bills: &[BooksBill]) -> Decimal {
-    let billed: Decimal = bills
-        .iter()
-        .filter(|bill| bill.receipt_id.as_deref() == Some(receipt.receipt.gr_id.as_str()))
-        .map(|bill| {
-            if bill.lines.is_empty() {
-                bill.amount
-            } else {
-                bill.lines
-                    .iter()
-                    .filter(|line| line.account_code == accounts::GR_IR_CLEARING)
-                    .map(|line| line.amount)
-                    .sum()
-            }
-        })
-        .sum();
-    (receipt.clearing - billed).max(Decimal::ZERO)
+struct RemainingClearing {
+    /// Remaining GR/IR accrual in company functional currency.
+    functional: Decimal,
+    /// Remaining GR/IR accrual in `bill_ccy` when the receipt itself is denominated in `bill_ccy`.
+    same_currency_tx: Option<Decimal>,
 }
 
-/// Clears what the receipt owes GR/IR with the bill's GR/IR lines. A bill above the receipt moves
-/// the difference to purchase price variance; a bill below it does so on the receipt's final bill
-/// or when the difference is rounding.
+/// Computes what a goods receipt still owes GR/IR clearing (`2110`) in functional currency (and in
+/// receipt transaction currency when it matches `bill_ccy`), reading actual posted GR/IR debits
+/// from prior bills linked to the receipt.
+fn remaining_clearing(
+    ws: &BooksWorkspace,
+    receipt: &ReceivedGoods,
+    bills: &[BooksBill],
+    bill_ccy: Currency,
+    fn_ccy: Currency,
+) -> RemainingClearing {
+    let mut billed_fn = Decimal::ZERO;
+    let mut billed_tx = Decimal::ZERO;
+    for bill in bills
+        .iter()
+        .filter(|bill| bill.receipt_id.as_deref() == Some(receipt.receipt.gr_id.as_str()))
+    {
+        if let Ok(Some(posted)) = crate::accounts::find_existing_journal(ws, &bill.journal_entry_id) {
+            for line in &posted.entry.lines {
+                if line.account.as_str() == accounts::GR_IR_CLEARING {
+                    billed_fn += line.functional_debit - line.functional_credit;
+                    if line.currency == bill_ccy {
+                        billed_tx += line.debit - line.credit;
+                    }
+                }
+            }
+            continue;
+        }
+        let b_fx = bill.fx_rate_to_functional.unwrap_or(Decimal::ONE);
+        let b_ccy = bill.currency.unwrap_or(fn_ccy);
+        let line_tx: Decimal = if bill.lines.is_empty() {
+            bill.amount
+        } else {
+            bill.lines
+                .iter()
+                .filter(|line| line.account_code == accounts::GR_IR_CLEARING)
+                .map(|line| line.amount)
+                .sum()
+        };
+        billed_fn += round_ccy(line_tx * b_fx, fn_ccy);
+        if b_ccy == bill_ccy {
+            billed_tx += line_tx;
+        }
+    }
+
+    let functional = (receipt.clearing - billed_fn).max(Decimal::ZERO);
+    let same_currency_tx = receipt
+        .receipt
+        .total_value()
+        .ok()
+        .filter(|m| m.currency == bill_ccy)
+        .map(|m| (m.amount - billed_tx).max(Decimal::ZERO));
+    RemainingClearing {
+        functional,
+        same_currency_tx,
+    }
+}
+
+/// Clears what a goods receipt owes GR/IR (`2110`) with the bill's GR/IR lines in both transaction
+/// and functional currency. Price variance posts to `5100` PPV; exchange-rate differences between
+/// the historical receipt accrual and the bill rate post to realized FX (`fx_realized_acct`) with
+/// zero transaction-currency impact, matching procurement three-way match semantics.
+#[allow(clippy::too_many_arguments)]
 fn settle_receipt(
     dist: &mut Vec<SubledgerDistributionLine>,
     receipt: &str,
-    remaining: Decimal,
+    remaining: RemainingClearing,
+    bill_subtotal_tx: Decimal,
+    bill_ccy: Currency,
+    fn_ccy: Currency,
+    fx_rate: Decimal,
+    fx_realized_acct: &AccountCode,
     final_bill: bool,
     dimensions: &Option<DimensionTags>,
 ) {
     let clears = |line: &SubledgerDistributionLine| {
         line.is_debit && line.account.as_str() == accounts::GR_IR_CLEARING
     };
-    let cleared: Decimal = dist.iter().filter(|line| clears(line)).map(|line| line.amount).sum();
-    let variance = cleared - remaining;
-    if cleared.is_zero()
-        || variance.is_zero()
-        || (variance < Decimal::ZERO && !final_bill && -variance > Decimal::new(5, 2))
-    {
+    let cleared_tx: Decimal = dist.iter().filter(|line| clears(line)).map(|line| line.amount).sum();
+    if cleared_tx.is_zero() {
         return;
     }
-    if variance > Decimal::ZERO {
-        let mut excess = variance;
-        for line in dist.iter_mut().rev().filter(|line| clears(line)) {
-            let taken = excess.min(line.amount);
-            line.amount -= taken;
-            excess -= taken;
+
+    if bill_ccy == fn_ccy {
+        let variance = cleared_tx - remaining.functional;
+        if variance.is_zero()
+            || (variance < Decimal::ZERO && !final_bill && -variance > Decimal::new(5, 2))
+        {
+            return;
         }
-        dist.retain(|line| !line.amount.is_zero());
-    } else if let Some(line) = dist.iter_mut().rev().find(|line| clears(line)) {
-        line.amount -= variance;
+        if variance > Decimal::ZERO {
+            let mut excess = variance;
+            for line in dist.iter_mut().rev().filter(|line| clears(line)) {
+                let taken = excess.min(line.amount);
+                line.amount -= taken;
+                excess -= taken;
+            }
+            dist.retain(|line| !line.amount.is_zero());
+        } else if let Some(line) = dist.iter_mut().rev().find(|line| clears(line)) {
+            line.amount -= variance;
+        }
+        dist.push(SubledgerDistributionLine {
+            account: AccountCode::from(accounts::PURCHASE_PRICE_VARIANCE),
+            is_debit: variance > Decimal::ZERO,
+            amount: variance.abs(),
+            memo: format!("Purchase price variance on receipt {receipt}"),
+            dimensions: dimensions.clone(),
+            part_id: None,
+            lot_id: None,
+            functional_amount: None,
+        });
+        return;
     }
-    dist.push(SubledgerDistributionLine {
-        account: AccountCode::from(accounts::PURCHASE_PRICE_VARIANCE),
-        is_debit: variance > Decimal::ZERO,
-        amount: variance.abs(),
-        memo: format!("Purchase price variance on receipt {receipt}"),
-        dimensions: dimensions.clone(),
-        part_id: None,
-        lot_id: None,
+
+    // Foreign-currency bill: separate transaction-currency price variance (5100) from
+    // functional-currency FX rate variance (fx_realized_acct) so GR/IR clears at historical cost.
+    let target_tx_remaining = remaining.same_currency_tx.unwrap_or_else(|| {
+        if fx_rate > Decimal::ZERO {
+            round_ccy(remaining.functional / fx_rate, bill_ccy)
+        } else {
+            Decimal::ZERO
+        }
     });
+    let ppv_tx = cleared_tx - target_tx_remaining;
+    let apply_ppv = !ppv_tx.is_zero()
+        && (ppv_tx > Decimal::ZERO || final_bill || -ppv_tx <= Decimal::new(5, 2));
+    if apply_ppv {
+        if ppv_tx > Decimal::ZERO {
+            let mut excess = ppv_tx;
+            for line in dist.iter_mut().rev().filter(|line| clears(line)) {
+                let taken = excess.min(line.amount);
+                line.amount -= taken;
+                excess -= taken;
+            }
+            dist.retain(|line| !line.amount.is_zero());
+        } else if let Some(line) = dist.iter_mut().rev().find(|line| clears(line)) {
+            line.amount -= ppv_tx;
+        }
+        dist.push(SubledgerDistributionLine {
+            account: AccountCode::from(accounts::PURCHASE_PRICE_VARIANCE),
+            is_debit: ppv_tx > Decimal::ZERO,
+            amount: ppv_tx.abs(),
+            memo: format!("Purchase price variance on receipt {receipt}"),
+            dimensions: dimensions.clone(),
+            part_id: None,
+            lot_id: None,
+            functional_amount: Some(round_ccy(ppv_tx.abs() * fx_rate, fn_ccy)),
+        });
+    }
+
+    let final_grir_tx: Decimal = dist.iter().filter(|line| clears(line)).map(|line| line.amount).sum();
+    let grir_fn = if final_grir_tx.is_zero() {
+        Decimal::ZERO
+    } else if final_bill || target_tx_remaining.is_zero() || final_grir_tx >= target_tx_remaining {
+        remaining.functional
+    } else {
+        round_ccy(remaining.functional * final_grir_tx / target_tx_remaining, fn_ccy)
+            .min(remaining.functional)
+    };
+
+    // Assign exact historical functional clearing across the bill's GR/IR lines.
+    let grir_indices: Vec<usize> = dist
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| clears(l).then_some(i))
+        .collect();
+    let mut grir_fn_assigned = Decimal::ZERO;
+    for (pos, &idx) in grir_indices.iter().enumerate() {
+        let share_fn = if pos + 1 == grir_indices.len() {
+            (grir_fn - grir_fn_assigned).max(Decimal::ZERO)
+        } else if final_grir_tx > Decimal::ZERO {
+            round_ccy(grir_fn * dist[idx].amount / final_grir_tx, fn_ccy)
+        } else {
+            Decimal::ZERO
+        };
+        grir_fn_assigned += share_fn;
+        dist[idx].functional_amount = Some(share_fn);
+    }
+
+    // Assign bill-rate functional amounts to all non-GR/IR lines, then isolate the exact FX delta.
+    let mut other_fn_net = Decimal::ZERO;
+    for line in dist.iter_mut().filter(|l| !clears(l)) {
+        let f = line
+            .functional_amount
+            .unwrap_or_else(|| round_ccy(line.amount * fx_rate, fn_ccy));
+        line.functional_amount = Some(f);
+        other_fn_net += if line.is_debit { f } else { -f };
+    }
+
+    let bill_subtotal_fn = round_ccy(bill_subtotal_tx * fx_rate, fn_ccy);
+    let fx_delta_fn = bill_subtotal_fn - (grir_fn + other_fn_net);
+    if !fx_delta_fn.is_zero() {
+        dist.push(SubledgerDistributionLine {
+            account: fx_realized_acct.clone(),
+            is_debit: fx_delta_fn > Decimal::ZERO,
+            amount: Decimal::ZERO,
+            memo: format!("Realized FX variance on GR/IR clearing ({receipt})"),
+            dimensions: dimensions.clone(),
+            part_id: None,
+            lot_id: None,
+            functional_amount: Some(fx_delta_fn.abs()),
+        });
+    }
 }
 
 /// Pays all or part of an open vendor bill from any Bank or Business Credit Card account,

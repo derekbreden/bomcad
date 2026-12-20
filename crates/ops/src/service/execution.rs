@@ -28,7 +28,8 @@ mod completion;
 pub use completion::{CompleteWorkOrderBody, complete_work_order};
 use super::materials::{KitStock, MaterialPlan};
 use crate::service::hydration::{
-    ensure_wo_in_ops, hydrate_ops_engine, lookup_wo_scope_readonly, sync_wo_to_master,
+    commit_staged_with_wo_sync, ensure_wo_in_ops, hydrate_ops_engine, lookup_wo_scope_readonly,
+    sync_wo_to_master,
 };
 use crate::service::{
     OpsCaller, OpsOutcome, OpsServiceError, OpsServiceResult, PERMS_WO_PLAN_OR_RELEASE,
@@ -665,40 +666,6 @@ fn post_wo_issue_movements(
     })
 }
 
-fn sync_master_wo_issued(
-    db: &TenantDb,
-    wo_id_str: &str,
-    pre_master_issued: &BTreeMap<PartId, Decimal>,
-    issued_by_part: &BTreeMap<PartId, Decimal>,
-) -> OpsServiceResult<()> {
-    if issued_by_part.is_empty() {
-        return Ok(());
-    }
-    db.with_writer_tx(|tx| {
-        if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, wo_id_str)? {
-            let mut changed = false;
-            for comp in &mut stored.data.components {
-                if let Some(issued_qty) = issued_by_part.get(&comp.part_id) {
-                    let expected = pre_master_issued
-                        .get(&comp.part_id)
-                        .copied()
-                        .unwrap_or(Decimal::ZERO)
-                        + *issued_qty;
-                    if expected > comp.qty_issued {
-                        comp.qty_issued = expected;
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
-                MasterStore::update(tx, &stored.data, stored.version)?;
-            }
-        }
-        Ok(())
-    })?;
-    Ok(())
-}
-
 pub fn kit_work_order(
     db: &TenantDb,
     caller: OpsCaller<'_>,
@@ -847,13 +814,16 @@ pub fn kit_work_order(
             Some(batch.kit_lines_for_ops),
         )?;
         staging.record_expected("wo", wo_id_str, wo_version)?;
-        staging.commit()?;
-        sync_wo_to_master(db, &ops, &out.order);
-        sync_master_wo_issued(db, wo_id_str, &pre_master_issued, &batch.issued_by_part)?;
+        commit_staged_with_wo_sync(
+            db,
+            staging,
+            &ops,
+            &out.order,
+            Some((&pre_master_issued, &batch.issued_by_part)),
+        )?;
         out.order
     } else {
         staging.record_expected("wo", wo_id_str, wo_version)?;
-        staging.commit()?;
         let issued_val: Decimal = batch
             .ledger_jes
             .iter()
@@ -861,7 +831,15 @@ pub fn kit_work_order(
             .filter(|l| l.account.as_str() == "1310")
             .map(|l| l.debit)
             .sum();
+        let (staged_events, expected_map) = staging.into_parts()?;
+        let checks: Vec<(&str, &str, u64)> = expected_map
+            .iter()
+            .map(|((kind, id), ver)| (kind.as_str(), id.as_str(), *ver))
+            .collect();
         db.with_writer_tx(|tx| {
+            if !staged_events.is_empty() {
+                TenantDb::append_expected_in_tx(tx, &checks, &staged_events)?;
+            }
             if let Some(mut stored) = MasterStore::get::<WorkOrderRecord>(tx, wo_id_str)? {
                 stored.data.actual_material_cost += issued_val;
                 if matches!(
@@ -870,11 +848,22 @@ pub fn kit_work_order(
                 ) {
                     stored.data.status = MasterWorkOrderStatus::InProgress;
                 }
+                for comp in &mut stored.data.components {
+                    if let Some(issued_qty) = batch.issued_by_part.get(&comp.part_id) {
+                        let expected_qty = pre_master_issued
+                            .get(&comp.part_id)
+                            .copied()
+                            .unwrap_or(Decimal::ZERO)
+                            + *issued_qty;
+                        if expected_qty > comp.qty_issued {
+                            comp.qty_issued = expected_qty;
+                        }
+                    }
+                }
                 MasterStore::update(tx, &stored.data, stored.version)?;
             }
             Ok(())
         })?;
-        sync_master_wo_issued(db, wo_id_str, &pre_master_issued, &batch.issued_by_part)?;
         order
     };
 

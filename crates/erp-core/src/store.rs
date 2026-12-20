@@ -182,6 +182,20 @@ impl<'a> StagingEventStore<'a> {
             .map_err(|e| ErpError::Storage(e.to_string()))
     }
 
+    /// Consumes the staging buffer and returns `(events, expected_versions)` so callers using a
+    /// direct database transaction can append events and update master rows atomically.
+    pub fn into_parts(self) -> ErpResult<(Vec<EventEnvelope>, BTreeMap<(String, String), u64>)> {
+        let staged = self
+            .staged
+            .into_inner()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        let expected = self
+            .expected
+            .into_inner()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        Ok((staged, expected))
+    }
+
     /// Atomically flush every staged event to the backing store, checking all recorded
     /// stream preconditions together in one [`EventStore::append_expected_all`] call.
     pub fn commit(self) -> ErpResult<Vec<EventEnvelope>> {

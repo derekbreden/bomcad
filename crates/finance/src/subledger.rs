@@ -63,6 +63,10 @@ pub struct SubledgerDistributionLine {
     pub part_id: Option<PartId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lot_id: Option<LotId>,
+    /// Optional explicit functional-currency amount overriding `amount * fx_rate_to_functional`
+    /// (used for historical-rate GR/IR clearing and zero-tx-amount realized FX variance lines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub functional_amount: Option<Decimal>,
 }
 
 /// Request to refund an unapplied AR credit note directly in cash (`Dr 1200 / Cr cash_account`).
@@ -811,9 +815,19 @@ impl FinanceEngine {
 
         let mut net_dist_tx = Decimal::ZERO;
         for d in &distribution_lines {
-            if d.amount <= Decimal::ZERO {
+            let has_explicit_fn = d.functional_amount.is_some_and(|f| f > Decimal::ZERO);
+            if d.amount < Decimal::ZERO || (d.amount.is_zero() && !has_explicit_fn) {
                 return Err(ErpError::Validation(format!(
                     "AP invoice '{}' distribution line '{}' amount must be positive",
+                    invoice.invoice_id,
+                    d.account.as_str()
+                )));
+            }
+            if let Some(f) = d.functional_amount
+                && f < Decimal::ZERO
+            {
+                return Err(ErpError::Validation(format!(
+                    "AP invoice '{}' distribution line '{}' functional_amount must not be negative",
                     invoice.invoice_id,
                     d.account.as_str()
                 )));
@@ -829,15 +843,29 @@ impl FinanceEngine {
 
         let mut lines = Vec::with_capacity(distribution_lines.len() + 3);
         let mut fn_net_used = Decimal::ZERO;
-        let last_idx = distribution_lines.len() - 1;
+        let last_auto_idx = distribution_lines
+            .iter()
+            .rposition(|d| d.functional_amount.is_none());
+        let explicit_fn_after_last_auto: Decimal = last_auto_idx.map_or(Decimal::ZERO, |idx| {
+            distribution_lines[idx + 1..]
+                .iter()
+                .map(|d| {
+                    let v = round_ccy(d.functional_amount.unwrap_or(Decimal::ZERO), functional_currency);
+                    if d.is_debit { v } else { -v }
+                })
+                .sum()
+        });
         for (idx, d) in distribution_lines.into_iter().enumerate() {
-            let fn_amt = if invoice.currency == functional_currency {
+            let fn_amt = if let Some(explicit) = d.functional_amount {
+                round_ccy(explicit, functional_currency)
+            } else if invoice.currency == functional_currency {
                 d.amount
-            } else if idx == last_idx {
+            } else if Some(idx) == last_auto_idx {
+                let remaining_target = fn_sub - explicit_fn_after_last_auto;
                 let target = if d.is_debit {
-                    fn_sub - fn_net_used
+                    remaining_target - fn_net_used
                 } else {
-                    fn_net_used - fn_sub
+                    fn_net_used - remaining_target
                 };
                 target.max(Decimal::ZERO)
             } else {

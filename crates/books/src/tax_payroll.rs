@@ -1039,10 +1039,24 @@ pub fn import_payroll_register(
     } else {
         payroll_exp_acct.clone()
     };
-    let is_form_943 = req.is_agricultural_form_943
-        || has_any_h2a
-        || req.payroll_form.trim().eq_ignore_ascii_case("943")
-        || req.payroll_form.trim().eq_ignore_ascii_case("form_943");
+    let norm_form: String = req
+        .payroll_form
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let explicit_form_943 = match norm_form.as_str() {
+        "" | "941" | "form941" => false,
+        "943" | "form943" => true,
+        _ => {
+            return Err(ErpError::Validation(format!(
+                "unsupported payroll_form '{}' (expected '941' / 'Form 941' or '943' / 'Form 943')",
+                req.payroll_form.trim(),
+            )));
+        }
+    };
+    let is_form_943 = req.is_agricultural_form_943 || has_any_h2a || explicit_form_943;
     let effective_form = if is_form_943 { "943" } else { "941" }.to_string();
 
     let mut je_lines = Vec::new();

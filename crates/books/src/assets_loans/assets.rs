@@ -614,9 +614,11 @@ pub(super) fn compute_asset_year_depreciation_with_carryforward(
                 (macrs.macrs_table().expect("MACRS HY table present"), "HY")
             };
             let regular = if idx < table.len() && macrs_basis > Decimal::ZERO {
-                if idx + 1 == table.len() && disposal_year != Some(tax_year) {
+                if idx + 1 == table.len() && (!use_mid_quarter || disposal_year != Some(tax_year)) {
                     // Final recovery year absorbs any 1-cent rounding residual so lifetime depreciation
-                    // equals full depreciable basis to exact 0.00.
+                    // equals full depreciable basis to exact 0.00. Under the half-year convention, the
+                    // final recovery year is already a half-year rate and is not halved a second time
+                    // when the asset is disposed in that final year (IRS Pub. 946 Table A-1).
                     norm_ccy(remaining_for_regular, currency)
                 } else {
                     let pct: Decimal = table[idx].parse().expect("valid IRS MACRS percentage");

@@ -1522,7 +1522,7 @@ pub(super) fn next_available_statement_je_id(ws: &BooksWorkspace, base: &str) ->
             return Ok(candidate);
         }
     }
-    Ok(format!("{base}-{}", &uuid::Uuid::now_v7().to_string()[..8]))
+    Ok(format!("{base}-{}", uuid::Uuid::now_v7().simple()))
 }
 
 /// Removing statement evidence leaves the transfer in the books. A receipt becomes

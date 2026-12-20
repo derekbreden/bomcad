@@ -593,6 +593,7 @@ impl CreditPosting<'_> {
                                     dimensions: None,
                                     part_id: None,
                                     lot_id: None,
+                                    functional_amount: None,
                                 });
                             }
                         }

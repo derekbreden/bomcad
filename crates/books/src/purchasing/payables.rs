@@ -608,3 +608,136 @@ fn ag_farm_default_bill_expense_resolves_to_farm_supplies_never_6320_checkoff() 
     assert_eq!(bill.offset_account.as_str(), "6280");
     assert_ne!(bill.offset_account.as_str(), "6320");
 }
+
+#[test]
+fn eur_final_receipt_match_creates_zero_fictitious_profit_and_isolates_fx_variance() {
+    use bomcad_erp_core::CompanyCode;
+    use bomcad_master::BusinessProfile;
+    use bomcad_procure::service::ProcureCaller;
+    use bomcad_procure::service::orders::create_po;
+    use bomcad_procure::service::receipts::receive_po;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+    let company = CompanyCode::new("CEDAR");
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        company.clone(),
+        dir.path().join("attachments"),
+        Some(BusinessProfile::EnterpriseMfg),
+    )
+    .unwrap();
+    let owner_actor = Actor::system_admin("owner");
+    let caller = ProcureCaller {
+        actor: &owner_actor,
+        display_name: "Owner",
+        is_agent: false,
+    };
+
+    // Case 1: 10 valves @ EUR 10 (EUR 100 @ 1.20 = $120) with final_receipt_match = true at the
+    // same 1.20 rate produces $0.00 GR/IR, $0.00 PPV, and $0.00 net income.
+    create_po(
+        &db,
+        caller,
+        serde_json::from_value(serde_json::json!({
+            "id": "PO-EUR-1", "company": "CEDAR", "plant_id": "P1", "vendor_id": "V-VALVE",
+            "order_date": "2026-01-05", "currency": "EUR", "fx_rate_to_functional": "1.20",
+            "lines": [{"line_no": 1, "item_id": "VALVE", "unit_cost": "10.00", "qty_ordered": "10"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    receive_po(
+        &db,
+        caller,
+        "PO-EUR-1",
+        serde_json::from_value(serde_json::json!({
+            "company": "CEDAR", "receipt_id": "GR-EUR-1", "posting_date": "2026-01-10",
+            "fx_rate_to_functional": "1.20",
+            "lines": [{"po_line_no": 1, "quantity_received": "10"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    record_vendor_bill(
+        &ws,
+        serde_json::from_value::<RecordBillV2Request>(serde_json::json!({
+            "bill_id": "BILL-EUR-1", "date": "2026-01-15", "vendor_id": "V-VALVE",
+            "vendor_name": "Euro Valve GmbH", "receipt_id": "GR-EUR-1",
+            "currency": "EUR", "fx_rate_to_functional": "1.20",
+            "final_receipt_match": true,
+            "lines": [{"account_code": "2110", "amount": "100.00"}],
+            "sign_off": owner()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let balance = |code: &str| {
+        crate::accounts::list_accounts(&ws, d(2026, 1, 31))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.code.as_str() == code)
+            .map(|a| a.balance)
+            .unwrap_or_default()
+    };
+    assert_eq!(balance("2110"), dec("0.00"), "GR/IR clearing should be exactly 0.00");
+    assert_eq!(balance("5100"), dec("0.00"), "PPV should be 0.00 at unchanged price and rate");
+    let stmts = crate::reports::financial_statements(
+        &ws,
+        d(2026, 1, 1),
+        d(2026, 1, 31),
+        crate::types::AccountingBasis::Accrual,
+    )
+    .unwrap();
+    assert_eq!(stmts.income_statement.net_income, dec("0.00"), "no fictitious profit on unchanged EUR purchase");
+    assert!(crate::verify::verify_workspace(&ws).unwrap().passed);
+
+    // Case 2: Second EUR 100 receipt @ 1.20 billed at 1.25 clears GR/IR to 0.00 and posts exact $5 FX loss.
+    create_po(
+        &db,
+        caller,
+        serde_json::from_value(serde_json::json!({
+            "id": "PO-EUR-2", "company": "CEDAR", "plant_id": "P1", "vendor_id": "V-VALVE",
+            "order_date": "2026-01-12", "currency": "EUR", "fx_rate_to_functional": "1.20",
+            "lines": [{"line_no": 1, "item_id": "VALVE", "unit_cost": "10.00", "qty_ordered": "10"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    receive_po(
+        &db,
+        caller,
+        "PO-EUR-2",
+        serde_json::from_value(serde_json::json!({
+            "company": "CEDAR", "receipt_id": "GR-EUR-2", "posting_date": "2026-01-16",
+            "fx_rate_to_functional": "1.20",
+            "lines": [{"po_line_no": 1, "quantity_received": "10"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    record_vendor_bill(
+        &ws,
+        serde_json::from_value::<RecordBillV2Request>(serde_json::json!({
+            "bill_id": "BILL-EUR-2", "date": "2026-01-20", "vendor_id": "V-VALVE",
+            "vendor_name": "Euro Valve GmbH", "receipt_id": "GR-EUR-2",
+            "currency": "EUR", "fx_rate_to_functional": "1.25",
+            "final_receipt_match": false,
+            "lines": [{"account_code": "2110", "amount": "100.00"}],
+            "sign_off": owner()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(balance("2110"), dec("0.00"), "GR/IR clearing should clear to 0.00 across FX shift");
+    assert_eq!(balance("5100"), dec("0.00"), "unchanged EUR price leaves PPV at 0.00");
+    let fx_acct = crate::accounts::build_finance_engine(&ws)
+        .unwrap()
+        .coa()
+        .resolve_fx_realized_account();
+    assert_eq!(balance(fx_acct.as_str()), dec("5.00"), "realized FX loss should equal $5.00");
+    assert!(crate::verify::verify_workspace(&ws).unwrap().passed);
+}
