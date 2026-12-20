@@ -309,6 +309,47 @@ impl ChartOfAccounts {
         }
     }
 
+    /// Resolves the Realized FX Gain/Loss account without colliding with a migrated company's
+    /// existing non-FX account numbered `6100` (e.g., `6100 Parts Expense` or `6100 Wages`).
+    pub fn resolve_fx_realized_account(&self) -> AccountCode {
+        let is_fx_name = |name: &str| {
+            let l = name.to_ascii_lowercase();
+            l.contains("fx") || l.contains("foreign exchange") || l.contains("currency")
+        };
+        if let Some((code, _)) = self.accounts.iter().find(|(_, a)| {
+            let l = a.name.to_ascii_lowercase();
+            is_fx_name(&a.name) && l.contains("realized") && !l.contains("unrealized")
+        }) {
+            return code.clone();
+        }
+        let default_code = AccountCode::from(accounts::FX_REALIZED_GAIN_LOSS);
+        match self.accounts.get(&default_code) {
+            None => default_code,
+            Some(a) if is_fx_name(&a.name) => default_code,
+            Some(_) => AccountCode::from("6910"),
+        }
+    }
+
+    /// Resolves the Unrealized FX Gain/Loss account without colliding with a non-FX `6110` account.
+    pub fn resolve_fx_unrealized_account(&self) -> AccountCode {
+        let is_fx_name = |name: &str| {
+            let l = name.to_ascii_lowercase();
+            l.contains("fx") || l.contains("foreign exchange") || l.contains("currency")
+        };
+        if let Some((code, _)) = self.accounts.iter().find(|(_, a)| {
+            let l = a.name.to_ascii_lowercase();
+            is_fx_name(&a.name) && l.contains("unrealized")
+        }) {
+            return code.clone();
+        }
+        let default_code = AccountCode::from(accounts::FX_UNREALIZED_GAIN_LOSS);
+        match self.accounts.get(&default_code) {
+            None => default_code,
+            Some(a) if is_fx_name(&a.name) => default_code,
+            Some(_) => AccountCode::from("6920"),
+        }
+    }
+
     /// Returns the canonical industrial Chart of Accounts covering every code in
     /// `bomcad_erp_core::accounts`.
     pub fn standard() -> Self {

@@ -588,7 +588,7 @@ impl<'a> CounterCheckout<'a> {
         let mismatch =
             || ErpError::Validation("The items handed over differ from the receipt.".into());
         let req = self.req;
-        if issued.len() != req.lines.len() || (self.pickup.is_some() && issued.len() != 1) {
+        if issued.is_empty() || issued.len() != req.lines.len() {
             return Err(mismatch());
         }
         let mut seen = std::collections::BTreeSet::new();

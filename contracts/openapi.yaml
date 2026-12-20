@@ -8476,7 +8476,7 @@ paths:
         allow_agent: true
         kind: tenant
         permissions:
-          - read_all
+          - read_financials
   /api/tenants/{tenant}/books/op/{op}:
     post:
       operationId: execute_books_op
@@ -11421,7 +11421,7 @@ paths:
         allow_agent: true
         kind: tenant
         permissions:
-          - read_all
+          - read_financials
   /api/tenants/{tenant}/docs/checks/alignment-test:
     post:
       operationId: render_check_alignment_test_pdf
@@ -11483,7 +11483,7 @@ paths:
         allow_agent: true
         kind: tenant
         permissions:
-          - read_all
+          - read_financials
   /api/tenants/{tenant}/docs/checks/batch:
     post:
       operationId: render_checks_batch_pdf
@@ -11545,7 +11545,7 @@ paths:
         allow_agent: true
         kind: tenant
         permissions:
-          - read_all
+          - read_financials
   /api/tenants/{tenant}/docs/purchase-order:
     post:
       operationId: render_purchase_order_pdf
@@ -15478,7 +15478,7 @@ paths:
         allow_agent: true
         kind: tenant
         permissions:
-          - read_all
+          - read_financials
   /api/tenants/{tenant}/finance/dimension-pnl:
     get:
       operationId: get_dimension_pnl
@@ -15556,7 +15556,7 @@ paths:
         allow_agent: true
         kind: tenant
         permissions:
-          - read_all
+          - read_financials
   /api/tenants/{tenant}/finance/journal:
     get:
       operationId: list_finance_journal
@@ -15640,7 +15640,7 @@ paths:
         allow_agent: true
         kind: tenant
         permissions:
-          - read_all
+          - read_financials
     post:
       operationId: post_finance_journal
       parameters:
@@ -16032,7 +16032,7 @@ paths:
         allow_agent: true
         kind: tenant
         permissions:
-          - read_all
+          - read_financials
   /api/tenants/{tenant}/finance/statements:
     get:
       operationId: get_financial_statements
@@ -16095,7 +16095,7 @@ paths:
         allow_agent: true
         kind: tenant
         permissions:
-          - read_all
+          - read_financials
   /api/tenants/{tenant}/finance/trial-balance:
     get:
       operationId: get_trial_balance
@@ -16142,7 +16142,7 @@ paths:
         allow_agent: true
         kind: tenant
         permissions:
-          - read_all
+          - read_financials
   /api/tenants/{tenant}/hana/compare-source:
     get:
       operationId: get_hana_compare_source

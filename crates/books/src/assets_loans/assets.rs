@@ -19,13 +19,6 @@ pub fn register_fixed_asset(
         return Err(ErpError::Validation("asset name must not be empty".into()));
     }
 
-    if let Some(existing) = list_fixed_assets(ws)?
-        .into_iter()
-        .find(|a| a.asset_id == aid)
-    {
-        return Ok(existing);
-    }
-
     let ccy = ws.currency();
     let cost_basis = norm_ccy(req.cost_basis, ccy);
     let salvage_value = norm_ccy(req.salvage_value, ccy);
@@ -62,6 +55,25 @@ pub fn register_fixed_asset(
             }
         }
     };
+
+    if let Some(existing) = list_fixed_assets(ws)?
+        .into_iter()
+        .find(|a| a.asset_id == aid)
+    {
+        if existing.cost_basis != cost_basis
+            || existing.salvage_value != salvage_value
+            || existing.in_service_date != req.in_service_date
+            || existing.acquisition_date != req.acquisition_date
+            || existing.method != resolved_method
+            || existing.name != req.name.trim()
+        {
+            return Err(ErpError::Validation(format!(
+                "asset_id '{aid}' already exists with different financial terms (cost {}, in_service {}, method {:?}); use a new asset_id",
+                existing.cost_basis, existing.in_service_date, existing.method
+            )));
+        }
+        return Ok(existing);
+    }
 
     if let Some(hc) = req.head_count
         && hc == 0

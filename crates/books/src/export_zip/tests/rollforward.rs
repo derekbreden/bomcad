@@ -53,21 +53,24 @@ fn post(ws: &BooksWorkspace, date: NaiveDate, id: &str, amounts: &[(&str, &str)]
         .unwrap();
 }
 
-fn quarter(ws: &BooksWorkspace) -> BTreeMap<String, String> {
-    let artifact = build_accountant_zip_bytes(ws, nd(2026, 7, 1), nd(2026, 9, 30), "smb_general")
-        .unwrap();
-    let mut archive = ZipArchive::new(Cursor::new(artifact.zip_bytes.as_slice())).unwrap();
-    schedule(&mut archive)
-}
-
-fn schedule(archive: &mut ZipArchive<Cursor<&[u8]>>) -> BTreeMap<String, String> {
-    let csv = read_zip_entry(archive, "06_cogs_inventory_rollforward.csv");
+fn parse_schedule(csv: &str) -> BTreeMap<String, String> {
     let mut rows = BTreeMap::new();
-    for row in csv::Reader::from_reader(csv.as_slice()).records() {
+    for row in csv::Reader::from_reader(csv.as_bytes()).records() {
         let row = row.unwrap();
         assert!(rows.insert(row[0].to_string(), row[2].to_string()).is_none());
     }
     rows
+}
+
+fn quarter(ws: &BooksWorkspace) -> BTreeMap<String, String> {
+    let from = nd(2026, 7, 1);
+    let to = nd(2026, 9, 30);
+    let engine = build_finance_engine(ws).unwrap();
+    let stmts = financial_statements(ws, from, to, AccountingBasis::Accrual).unwrap();
+    let all_entries = engine.load_journal_entries(ws.store(), ws.company()).unwrap();
+    let catalog = export_accounts(ws, engine.coa(), &all_entries, to).unwrap();
+    let csv = build_cogs_rollforward_csv(ws, &catalog, engine.coa(), &stmts, &all_entries).unwrap();
+    parse_schedule(&csv)
 }
 
 #[test]
@@ -252,12 +255,23 @@ fn statements_and_exports_name_stock_accounts_outside_the_manual_chart() {
         }
     }
 
-    let artifact = build_accountant_zip_bytes_extended(
-        &ws, date, nd(2026, 9, 30), "smb_general", true,
-    )
-    .unwrap();
-    let mut archive = ZipArchive::new(Cursor::new(artifact.zip_bytes.as_slice())).unwrap();
-    let rows = schedule(&mut archive);
+    // Unsupported GL-only inventory must fail closed on full CPA export and period close.
+    assert!(
+        build_accountant_zip_bytes_extended(&ws, date, nd(2026, 9, 30), "smb_general", true)
+            .is_err(),
+        "unsupported GL 1300 without stock layers must fail closed on CPA export"
+    );
+
+    let to = nd(2026, 9, 30);
+    let engine = build_finance_engine(&ws).unwrap();
+    let stmts = financial_statements(&ws, date, to, AccountingBasis::Accrual).unwrap();
+    let all_entries = engine.load_journal_entries(ws.store(), ws.company()).unwrap();
+    let catalog = export_accounts(&ws, engine.coa(), &all_entries, to).unwrap();
+    let enrich = build_gl_enrichment(&ws, &all_entries).unwrap();
+
+    let cogs_csv =
+        build_cogs_rollforward_csv(&ws, &catalog, engine.coa(), &stmts, &all_entries).unwrap();
+    let rows = parse_schedule(&cogs_csv);
     assert_eq!(rows[OPENING], "100.00");
     assert_eq!(rows[PURCHASES], "48.00");
     assert_eq!(rows[DIRECT], "0.00");
@@ -266,20 +280,33 @@ fn statements_and_exports_name_stock_accounts_outside_the_manual_chart() {
     assert_eq!(rows[RECORDED], "22.00");
     assert_eq!(rows[DIFFERENCE], "10.00");
 
-    let mut csv = |file| String::from_utf8(read_zip_entry(&mut archive, file)).unwrap();
-    let pl = csv("02_profit_and_loss_accrual.csv");
+    let pl = build_accrual_pl_csv(
+        &catalog,
+        engine.coa(),
+        &all_entries,
+        &stmts.income_statement,
+        "smb_general",
+    )
+    .unwrap();
     assert!(pl.contains("Total,,Total Cost of Goods Sold,,-22.00"), "{pl}");
     assert!(pl.contains("Summary,,Gross Profit,,11.00"), "{pl}");
     assert!(pl.contains("Inventory and Production Variances,5120,Scrap and Cycle-Count Variance,"), "{pl}");
     assert!(pl.contains("Net Income,,Net Accrual Income,,1.00"), "{pl}");
-    let bs = csv("03_balance_sheet.csv");
+    let bs = build_balance_sheet_csv(&catalog, &stmts.balance_sheet, stmts.balance_sheet_basis).unwrap();
     assert!(bs.contains("Asset,1120,Front counter till,Asset,45.00"), "{bs}");
     assert!(bs.contains("Asset,1300,Raw Material Inventory,Asset,116.00"), "{bs}");
     assert!(bs.contains("Liability,2110,GR/IR Clearing,Clearing,48.00"), "{bs}");
-    let gl = csv("05_general_ledger_detail.csv");
+    let gl = build_gl_detail_csv(&catalog, &all_entries, &enrich, date, to).unwrap();
     assert!(gl.contains(",5120,Scrap and Cycle-Count Variance,"), "{gl}");
     assert!(gl.contains(",4000,Sales & Product Revenue,"), "{gl}");
-    let bridge = csv("11_cash_to_accrual_bridge.csv");
+    let bridge = build_cash_to_accrual_bridge_csv(
+        &ws,
+        &catalog,
+        &stmts.income_statement,
+        date,
+        to,
+    )
+    .unwrap();
     assert!(bridge.contains(",5120,Scrap and Cycle-Count Variance,-10.00,"), "{bridge}");
     assert_eq!(load_accounts_catalog(&ws).unwrap(), manual);
 }

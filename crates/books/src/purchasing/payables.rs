@@ -41,6 +41,8 @@ fn credit(id: &str, cents: i64, target: Option<&str>) -> RecordVendorCreditReque
         vendor_name: "Mill Creek".into(),
         date: day(),
         amount: Decimal::new(cents, 2),
+        currency: None,
+        fx_rate_to_functional: None,
         offset_account: "6400".into(),
         description: "Misprints".into(),
         apply_to_bill_id: target.map(String::from),
@@ -359,4 +361,250 @@ fn agrees_with_lean() {
     }
     assert!(steps > 0);
     println!("Compared {steps} steps with Lean");
+}
+
+fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(y, m, day).unwrap()
+}
+
+fn dec(s: &str) -> Decimal {
+    s.parse::<Decimal>().unwrap()
+}
+
+fn scanned_bill_payload(bill_id: &str, bytes: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "bill_id": bill_id,
+        "vendor_id": "MILL-CREEK",
+        "vendor_name": "Mill Creek Print & Mail",
+        "printed_reference": "MCP-2131",
+        "date": "2026-12-10",
+        "due_date": "2026-12-31",
+        "lines": [{ "account_code": "6340", "amount": "114.49" }],
+        "original_invoice": {
+            "filename": "mill-creek.pdf",
+            "content_base64": STANDARD.encode(bytes)
+        },
+        "sign_off": owner()
+    })
+}
+
+#[test]
+fn scanned_bill_rolls_back_on_file_error_and_retries_with_the_same_original() {
+    use bomcad_erp_core::CompanyCode;
+    use bomcad_master::BusinessProfile;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+    let ws = BooksWorkspace::open_on_tenant_db(
+        db,
+        CompanyCode::new("US01"),
+        dir.path().join("attachments"),
+        Some(BusinessProfile::LocalService),
+    )
+    .unwrap();
+    let record = |payload| crate::dispatch::dispatch_json(&ws, "books.bills.record", payload);
+    let original = b"%PDF-1.7\nFictional supplier invoice\n%%EOF";
+    let blocked = ws
+        .attachments_dir()
+        .join(format!("{}.bin", sha256_hex(original)));
+    std::fs::create_dir(&blocked).unwrap();
+    let payload = scanned_bill_payload("BILL-2131", original);
+    assert!(record(payload.clone()).is_err());
+    assert!(list_vendor_bills(&ws, d(2026, 12, 16)).unwrap().bills.is_empty());
+    assert!(ws.store().query(&EventFilter {
+        event_type: Some("journal.posted".into()),
+        ..Default::default()
+    }).unwrap().is_empty());
+    std::fs::remove_dir(blocked).unwrap();
+
+    let invalid = scanned_bill_payload("BILL-2131", b"<svg>not a scan</svg>");
+    assert!(record(invalid).is_err());
+    assert_eq!(std::fs::read_dir(ws.attachments_dir()).unwrap().count(), 0);
+
+    let saved = record(payload.clone()).unwrap();
+    let attachment_id = saved["attachment_id"].as_str().unwrap();
+    assert_eq!(saved["printed_reference"], "MCP-2131");
+    assert_eq!(saved["due_date"], "2026-12-31");
+    assert_eq!(saved["open_amount"], "114.49");
+    let (meta, saved_bytes) = ws.read_attachment(attachment_id).unwrap();
+    assert_eq!(meta.filename, "mill-creek.pdf");
+    assert_eq!(meta.mime_type, "application/pdf");
+    assert_eq!(saved_bytes, original);
+    assert_eq!(record(payload).unwrap()["attachment_id"], attachment_id);
+    let conflicting = scanned_bill_payload("BILL-2131", b"%PDF-1.7\nDifferent original\n%%EOF");
+    assert!(record(conflicting).is_err());
+    assert!(record(scanned_bill_payload("BILL-duplicate", original)).is_err());
+    assert_eq!(std::fs::read_dir(ws.attachments_dir()).unwrap().count(), 2);
+    assert_eq!(list_vendor_bills(&ws, d(2026, 12, 16)).unwrap().bills.len(), 1);
+    let events = ws.store().query(&EventFilter {
+        aggregate_id: Some(saved["journal_entry_id"].as_str().unwrap().into()),
+        event_type: Some("journal.posted".into()),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(events.len(), 1);
+}
+
+#[test]
+fn concurrent_scans_cannot_record_the_same_vendor_invoice_twice() {
+    use bomcad_erp_core::CompanyCode;
+    use bomcad_master::BusinessProfile;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+    let ws = BooksWorkspace::open_on_tenant_db(
+        db,
+        CompanyCode::new("US01"),
+        dir.path().join("attachments"),
+        Some(BusinessProfile::LocalService),
+    )
+    .unwrap();
+    let start = Barrier::new(2);
+    let replies = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            start.wait();
+            crate::dispatch::dispatch_json(
+                &ws,
+                "books.bills.record",
+                scanned_bill_payload("BILL-1", b"%PDF-1.7\nFirst scan\n%%EOF"),
+            )
+        });
+        let second = scope.spawn(|| {
+            start.wait();
+            crate::dispatch::dispatch_json(
+                &ws,
+                "books.bills.record",
+                scanned_bill_payload("BILL-2", b"%PDF-1.7\nSecond scan\n%%EOF"),
+            )
+        });
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert_eq!(replies.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(list_vendor_bills(&ws, d(2026, 12, 16)).unwrap().bills.len(), 1);
+    assert_eq!(std::fs::read_dir(ws.attachments_dir()).unwrap().count(), 2);
+}
+
+#[test]
+fn a_bill_settles_the_procurement_receipt_its_buyer_can_see() {
+    use bomcad_erp_core::{CompanyCode, PlantId};
+    use bomcad_master::BusinessProfile;
+    use bomcad_procure::service::ProcureCaller;
+    use bomcad_procure::service::orders::create_po;
+    use bomcad_procure::service::receipts::receive_po;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        CompanyCode::new("MFG1"),
+        dir.path().join("attachments"),
+        Some(BusinessProfile::HardwareD2c),
+    )
+    .unwrap();
+    let owner_actor = Actor::system_admin("austin");
+    let caller = ProcureCaller {
+        actor: &owner_actor,
+        display_name: "Austin",
+        is_agent: false,
+    };
+    for (po, plant) in [("PO-1", "P1"), ("PO-2", "P2")] {
+        create_po(
+            &db,
+            caller,
+            serde_json::from_value(serde_json::json!({
+                "id": po, "company": "MFG1", "plant_id": plant, "vendor_id": "V-BOARDS",
+                "order_date": "2026-06-01",
+                "lines": [{"line_no": 1, "item_id": "BOARD", "unit_cost": "14.80", "qty_ordered": "100"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        receive_po(
+            &db,
+            caller,
+            po,
+            serde_json::from_value(serde_json::json!({
+                "company": "MFG1", "receipt_id": format!("GR-{po}"), "posting_date": "2026-06-02",
+                "lines": [{"po_line_no": 1, "quantity_received": "100"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    let mut buyer = Actor::system_admin("buyer");
+    buyer.allowed_plants = vec![PlantId::new("P1")];
+    let seen = list_goods_received(&ws, &buyer).unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].receipt.gr_id, "GR-PO-1");
+    assert_eq!(seen[0].clearing, dec("1480.00"));
+
+    let bill = record_vendor_bill(
+        &ws,
+        serde_json::from_value::<RecordBillV2Request>(serde_json::json!({
+            "bill_id": "INV-7731", "date": "2026-06-05", "vendor_id": "V-BOARDS", "vendor_name": "",
+            "receipt_id": "GR-PO-1",
+            "lines": [{"account_code": "2110", "amount": "1485.00"}],
+            "sign_off": owner()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bill.vendor_name, "V-BOARDS");
+    assert_eq!(bill.amount, dec("1485.00"));
+    let balance = |code: &str| {
+        crate::accounts::list_accounts(&ws, d(2026, 6, 30))
+            .unwrap()
+            .into_iter()
+            .find(|account| account.code.as_str() == code)
+            .map(|account| account.balance)
+            .unwrap_or_default()
+    };
+    assert_eq!(balance("2110"), dec("1480.00"), "the second receipt still waits for its bill");
+    assert_eq!(balance("5100"), dec("5.00"));
+
+    let unseen = record_vendor_bill(
+        &ws,
+        serde_json::from_value::<RecordBillV2Request>(serde_json::json!({
+            "bill_id": "INV-7732", "date": "2026-06-05", "vendor_id": "V-BOARDS",
+            "receipt_id": "GR-PO-9", "amount": "10.00", "sign_off": owner()
+        }))
+        .unwrap(),
+    );
+    assert!(unseen.is_err());
+}
+
+#[test]
+fn ag_farm_default_bill_expense_resolves_to_farm_supplies_never_6320_checkoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(
+        TenantDb::open(dir.path().join("workspace.sqlite")).unwrap(),
+    );
+    let ws = BooksWorkspace::open_on_tenant_db(
+        db,
+        bomcad_erp_core::CompanyCode::new("FARM01"),
+        dir.path().join("attachments"),
+        Some(bomcad_master::BusinessProfile::AgFarm),
+    )
+    .unwrap();
+
+    let bill = record_vendor_bill(
+        &ws,
+        RecordBillRequest {
+            bill_id: "BILL-SUPPLIES-01".into(),
+            date: d(2026, 4, 10),
+            due_date: Some(d(2026, 5, 10)),
+            vendor_id: "V-TRACTOR-SUPPLY".into(),
+            vendor_name: "Tractor Supply Co.".into(),
+            printed_reference: "TSC-9901".into(),
+            receipt_id: None,
+            offset_account: None,
+            description: "Baling twine & fencing staples".into(),
+            amount: dec("415.00"),
+            attachment_id: None,
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(bill.offset_account.as_str(), "6280");
+    assert_ne!(bill.offset_account.as_str(), "6320");
 }

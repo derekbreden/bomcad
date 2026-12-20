@@ -1566,4 +1566,68 @@ mod tests {
         assert!(after.issues.is_empty());
         assert_eq!(after.head_hash, clean.head_hash);
     }
+
+    #[test]
+    fn backup_manifest_requires_sqlite_and_complete_checksums() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = TenantRegistry::open(dir.path()).unwrap();
+        let db = reg.create_tenant("shop", None).unwrap();
+        let co = CompanyCode::new("SHOP");
+        db.append(&[EventEnvelope::new(
+            co,
+            None,
+            "owner",
+            "test",
+            "note",
+            "N-1",
+            "note.created",
+            json!({ "text": "hello" }),
+        )])
+        .unwrap();
+        let clean_backup = dir.path().join("clean.tar.gz");
+        reg.backup_tenant("shop", &clean_backup).unwrap();
+        let clean_bytes = std::fs::read(&clean_backup).unwrap();
+
+        // Helper to rewrite manifest.json inside a tar.gz backup archive.
+        let rewrite_manifest =
+            |archive_bytes: &[u8], mutate: &dyn Fn(&mut TenantBackupManifest)| -> Vec<u8> {
+                let mut entries = registry::decode_tar_gz(archive_bytes).unwrap();
+                let mut manifest: TenantBackupManifest =
+                    serde_json::from_slice(entries.get("manifest.json").unwrap()).unwrap();
+                mutate(&mut manifest);
+                entries.insert(
+                    "manifest.json".to_string(),
+                    serde_json::to_vec_pretty(&manifest).unwrap(),
+                );
+                let refs: Vec<(&str, &[u8])> = entries
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_slice()))
+                    .collect();
+                registry::encode_tar_gz(&refs).unwrap()
+            };
+
+        // 1. Empty files_sha256 map must fail closed on both extract/verify and restore.
+        let empty_archive = rewrite_manifest(&clean_bytes, &|m| m.files_sha256.clear());
+        assert!(
+            extract_verified_backup_sqlite(&empty_archive).is_err(),
+            "empty files_sha256 must be rejected"
+        );
+        assert!(
+            reg.restore_tenant_in_place("shop", &empty_archive).is_err(),
+            "restore with empty files_sha256 must fail closed"
+        );
+
+        // 2. Partial files_sha256 omitting workspace.sqlite must also fail closed.
+        let partial_archive = rewrite_manifest(&clean_bytes, &|m| {
+            m.files_sha256.remove(TENANT_DB_FILENAME);
+        });
+        assert!(
+            extract_verified_backup_sqlite(&partial_archive).is_err(),
+            "manifest missing workspace.sqlite must be rejected"
+        );
+        assert!(
+            reg.restore_tenant_in_place("shop", &partial_archive).is_err(),
+            "restore missing workspace.sqlite checksum must fail closed"
+        );
+    }
 }

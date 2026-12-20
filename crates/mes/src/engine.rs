@@ -1892,13 +1892,14 @@ impl MesEngine {
 
         let wo_id = input.work_order_id.clone();
         let confirmed_date = input.completed_at.date_naive();
-        let mes_outcome = self.complete_operation(store, actor, input)?;
+        let staging = bomcad_erp_core::StagingEventStore::new(store);
+        let mes_outcome = self.complete_operation(&staging, actor, input)?;
         let confirm_input = mes_outcome
             .execution
             .to_ops_confirmation_input(confirmed_date, scrap_reason);
-        let ops_outcome = ops.confirm_operation(store, actor, &wo_id, confirm_input)?;
+        let ops_outcome = ops.confirm_operation(&staging, actor, &wo_id, confirm_input)?;
+        staging.commit()?;
 
-        // Keep MES cached work order synchronized with latest OpsEngine WIP & status.
         self.work_orders
             .insert(ops_outcome.order.id.clone(), ops_outcome.order.clone());
 

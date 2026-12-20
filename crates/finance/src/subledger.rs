@@ -1373,7 +1373,7 @@ impl FinanceEngine {
         if reval_cleared > Decimal::ZERO {
             // Prior AP revaluation increased liability (DR 6110 / CR 2100); reverse by crediting 6110.
             lines.push(make_line(
-                AccountCode::from(accounts::FX_UNREALIZED_GAIN_LOSS),
+                self.coa.resolve_fx_unrealized_account(),
                 false,
                 Decimal::ZERO,
                 payment.currency,
@@ -1382,9 +1382,9 @@ impl FinanceEngine {
                 format!("Reclassify unrealized FX loss on AP payment {}", payment.payment_id),
             ));
         } else if reval_cleared < Decimal::ZERO {
-            // Prior AP revaluation decreased liability (DR 2100 / CR 6110); reverse by debiting 6110.
+            // Prior AP revaluation decreased liability (DR 2100 / CR 6110); reverse by debiting unrealized FX.
             lines.push(make_line(
-                AccountCode::from(accounts::FX_UNREALIZED_GAIN_LOSS),
+                self.coa.resolve_fx_unrealized_account(),
                 true,
                 Decimal::ZERO,
                 payment.currency,
@@ -1395,9 +1395,9 @@ impl FinanceEngine {
         }
 
         if realized_fx_gain_loss > Decimal::ZERO {
-            // FX Gain -> Credit 6100 (zero in foreign tx currency; functional currency gain).
+            // FX Gain -> Credit realized FX gain/loss (zero in foreign tx currency; functional currency gain).
             lines.push(make_line(
-                AccountCode::from(accounts::FX_REALIZED_GAIN_LOSS),
+                self.coa.resolve_fx_realized_account(),
                 false,
                 Decimal::ZERO,
                 payment.currency,
@@ -1406,9 +1406,9 @@ impl FinanceEngine {
                 format!("Realized FX gain on AP payment {}", payment.payment_id),
             ));
         } else if realized_fx_gain_loss < Decimal::ZERO {
-            // FX Loss -> Debit 6100.
+            // FX Loss -> Debit realized FX gain/loss.
             lines.push(make_line(
-                AccountCode::from(accounts::FX_REALIZED_GAIN_LOSS),
+                self.coa.resolve_fx_realized_account(),
                 true,
                 Decimal::ZERO,
                 payment.currency,
@@ -2307,9 +2307,9 @@ impl FinanceEngine {
         }
 
         if reval_cleared > Decimal::ZERO {
-            // Prior AR revaluation increased receivable (DR 1200 / CR 6110); reverse by debiting 6110.
+            // Prior AR revaluation increased receivable; reverse by debiting unrealized FX.
             lines.push(make_line(
-                AccountCode::from(accounts::FX_UNREALIZED_GAIN_LOSS),
+                self.coa.resolve_fx_unrealized_account(),
                 true,
                 Decimal::ZERO,
                 receipt.currency,
@@ -2318,9 +2318,9 @@ impl FinanceEngine {
                 format!("Reclassify unrealized FX gain on AR receipt {}", receipt.receipt_id),
             ));
         } else if reval_cleared < Decimal::ZERO {
-            // Prior AR revaluation decreased receivable (DR 6110 / CR 1200); reverse by crediting 6110.
+            // Prior AR revaluation decreased receivable; reverse by crediting unrealized FX.
             lines.push(make_line(
-                AccountCode::from(accounts::FX_UNREALIZED_GAIN_LOSS),
+                self.coa.resolve_fx_unrealized_account(),
                 false,
                 Decimal::ZERO,
                 receipt.currency,
@@ -2332,7 +2332,7 @@ impl FinanceEngine {
 
         if realized_fx_gain_loss > Decimal::ZERO {
             lines.push(make_line(
-                AccountCode::from(accounts::FX_REALIZED_GAIN_LOSS),
+                self.coa.resolve_fx_realized_account(),
                 false,
                 Decimal::ZERO,
                 receipt.currency,
@@ -2342,7 +2342,7 @@ impl FinanceEngine {
             ));
         } else if realized_fx_gain_loss < Decimal::ZERO {
             lines.push(make_line(
-                AccountCode::from(accounts::FX_REALIZED_GAIN_LOSS),
+                self.coa.resolve_fx_realized_account(),
                 true,
                 Decimal::ZERO,
                 receipt.currency,
@@ -2822,7 +2822,7 @@ impl FinanceEngine {
         }
         if !reval_debit_6110.is_zero() {
             gl_lines.push(make_line(
-                AccountCode::from(accounts::FX_UNREALIZED_GAIN_LOSS),
+                self.coa.resolve_fx_unrealized_account(),
                 reval_debit_6110 > Decimal::ZERO,
                 Decimal::ZERO,
                 cn.currency,
@@ -2835,7 +2835,7 @@ impl FinanceEngine {
         }
         if !realized_credit_6100.is_zero() {
             gl_lines.push(make_line(
-                AccountCode::from(accounts::FX_REALIZED_GAIN_LOSS),
+                self.coa.resolve_fx_realized_account(),
                 realized_credit_6100 < Decimal::ZERO,
                 Decimal::ZERO,
                 cn.currency,

@@ -1,7 +1,7 @@
 //! Shop-floor operation execution listing, labor/spindle clocking, breakdown bridge,
 //! and QA-gated partial operation-to-operation transfers.
 
-use bomcad_erp_core::{Permission, SerialNo};
+use bomcad_erp_core::{Permission, SerialNo, StagingEventStore};
 use bomcad_ledger::inventory_service::{
     FlexDec, append_journal_entries_to_db, enforce_read, enforce_write, resolve_company_code,
 };
@@ -306,8 +306,9 @@ pub fn record_clock(
             if input.scrap_reason_code.is_none() {
                 input.scrap_reason_code = req.scrap_reason_code;
             }
+            let staging = StagingEventStore::new(db);
             let out = mes.complete_operation_with_wip_posting(
-                db,
+                &staging,
                 &mut ops,
                 caller.actor,
                 input,
@@ -315,13 +316,14 @@ pub fn record_clock(
             )?;
             if !out.journal_entries.is_empty() && !out.work_order.ownership.suppress_local_gl() {
                 append_journal_entries_to_db(
-                    db,
+                    &staging,
                     &caller.actor.id,
                     "mes-clock",
                     Some(&out.work_order.plant),
                     &out.journal_entries,
                 )?;
             }
+            staging.commit()?;
             sync_wo_to_master(db, &ops, &out.work_order);
             json!({
                 "action": "complete_operation",
@@ -422,4 +424,179 @@ pub fn record_transfer(
             "actor": caller.actor.id,
         })),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CompleteOperationInput, StartRunInput};
+    use bomcad_erp_core::{Actor, CompanyCode, EventFilter, EventStore};
+    use bomcad_master::{
+        CompanyRecord, MasterStore, RoutingRecord, WorkCenterRecord, WorkOrderRecord,
+    };
+    use chrono::TimeZone;
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn complete_operation_rolls_back_mes_and_ops_when_wip_journal_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = TenantDb::open(dir.path().join("mes_atomic.sqlite")).unwrap();
+        let actor = Actor::system_admin("shop.lead");
+        let company = CompanyCode::new("1000");
+        let wo_id = WorkOrderId::new("WO-ATOMIC-1");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &serde_json::from_value::<CompanyRecord>(json!({
+                    "company_code": "1000",
+                    "legal_name": "Cedar Motion",
+                    "business_profile": "cnc_job_shop",
+                    "base_currency": "USD"
+                }))?,
+            )?;
+            MasterStore::create(
+                tx,
+                &serde_json::from_value::<WorkCenterRecord>(json!({
+                    "id": "WC-MILL",
+                    "company": "1000",
+                    "plant_id": "P1",
+                    "code": "WC-MILL",
+                    "name": "3-Axis Mill",
+                    "daily_capacity_minutes": 480,
+                    "shifts_per_day": 1,
+                    "labor_rate_per_hr": "80",
+                    "machine_overhead_rate_per_hr": "40"
+                }))?,
+            )?;
+            MasterStore::create(
+                tx,
+                &serde_json::from_value::<RoutingRecord>(json!({
+                    "id": "RT-MILL",
+                    "company": "1000",
+                    "plant_id": "P1",
+                    "item_id": "BRACKET",
+                    "revision": "A",
+                    "ops": [{
+                        "op_seq": 10,
+                        "name": "CNC Mill",
+                        "work_center_id": "WC-MILL",
+                        "setup_minutes": "30",
+                        "run_minutes_per_unit": "60"
+                    }]
+                }))?,
+            )?;
+            MasterStore::create(
+                tx,
+                &serde_json::from_value::<WorkOrderRecord>(json!({
+                    "id": "WO-ATOMIC-1",
+                    "company": "1000",
+                    "plant_id": "P1",
+                    "item_id": "BRACKET",
+                    "revision": "A",
+                    "routing_id": "RT-MILL",
+                    "qty_ordered": "1",
+                    "status": "released",
+                    "start_date": "2026-04-01",
+                    "due_date": "2026-04-30"
+                }))?,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let caller = MesCaller {
+            actor: &actor,
+            is_agent: false,
+        };
+        let station_id = StationId::new("ST-MILL-1");
+        let t0 = Utc.with_ymd_and_hms(2026, 4, 10, 8, 0, 0).unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 4, 10, 9, 0, 0).unwrap();
+        record_clock(
+            &db,
+            caller,
+            MesClockRequest {
+                company: Some(company.as_str().to_string()),
+                plant: Some("P1".into()),
+                station_name: Some("Mill Station 1".into()),
+                scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
+                clock: ClockAction::StartRun(StartRunInput {
+                    work_order_id: wo_id.clone(),
+                    routing_step_seq: 10,
+                    station_id,
+                    parent_serial: None,
+                    started_at: t0,
+                    machine_ratio: Some(Decimal::ONE),
+                }),
+            },
+        )
+        .unwrap();
+
+        let seq_before = db.latest_seq().unwrap();
+
+        // Inject a SQLite write failure specifically on the WIP journal insert.
+        db.with_writer_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_wip_journal BEFORE INSERT ON events
+                 WHEN NEW.event_type = 'journal.posted'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected wip journal failure');
+                 END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let err = record_clock(
+            &db,
+            caller,
+            MesClockRequest {
+                company: Some(company.as_str().to_string()),
+                plant: Some("P1".into()),
+                station_name: Some("Mill Station 1".into()),
+                scrap_reason: None,
+                scrap_category: None,
+                scrap_reason_code: None,
+                clock: ClockAction::CompleteOperation(CompleteOperationInput {
+                    work_order_id: wo_id,
+                    routing_step_seq: 10,
+                    parent_serial: None,
+                    good_qty: Decimal::ONE,
+                    scrap_qty: Decimal::ZERO,
+                    actual_setup_minutes_override: None,
+                    actual_machine_minutes_override: None,
+                    scrap_category: None,
+                    scrap_reason_code: None,
+                    completed_at: t1,
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("injected wip journal failure"),
+            "unexpected error: {err}"
+        );
+
+        // Zero partial events: MES completion, station release, and Ops confirmation all rolled back.
+        assert_eq!(db.latest_seq().unwrap(), seq_before);
+        let completed_events = db
+            .query(&EventFilter {
+                company: Some(company.clone()),
+                event_type: Some("mes.operation_completed".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(completed_events.is_empty());
+        let confirmed_events = db
+            .query(&EventFilter {
+                company: Some(company),
+                event_type: Some("wo.operation_confirmed".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(confirmed_events.is_empty());
+    }
 }

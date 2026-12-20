@@ -6,8 +6,7 @@ use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
-    accounts, AccountCode, Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult,
-    EventEnvelope, EventFilter, EventStore, FiscalPeriod, FxTable, JournalEntry, JournalLine,
+    AccountCode, Actor, Authorizer, CompanyCode, Currency, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore, FiscalPeriod, FxTable, JournalEntry, JournalLine,
     Permission,
 };
 
@@ -261,7 +260,7 @@ impl FinanceEngine {
                 ),
             };
             let fx_line = JournalLine {
-                account: AccountCode::from(accounts::FX_UNREALIZED_GAIN_LOSS),
+                account: self.coa.resolve_fx_unrealized_account(),
                 debit: Decimal::ZERO,
                 credit: Decimal::ZERO,
                 currency: item.currency,

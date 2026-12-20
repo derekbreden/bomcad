@@ -233,9 +233,31 @@ pub fn build_classified_balance_sheet(
 
 pub(crate) const FARM_TAX_LINE: &str = "Schedule F Line 29";
 
+/// Returns `true` only when `acct` matches the canonical `ag_farm` template row for its code
+/// (same account type and matching name), preventing imported charts that reuse numbers
+/// such as `6200 Contract Spraying` from inheriting unrelated template tax lines (`6200 Insurance`).
+pub(crate) fn account_matches_farm_template(acct: &BooksAccount) -> bool {
+    let Some(tpl) = bomcad_master::ag_farm_template_account(acct.code.as_str()) else {
+        return false;
+    };
+    acct.account_type == tpl.account_type && acct.name.trim().eq_ignore_ascii_case(tpl.name)
+}
+
 /// The farm tax expense needs an explicit mapping. An import can reuse its number for another expense.
 pub(crate) fn farm_template_hint(code: &str) -> Option<&'static str> {
     ag_farm_schedule_f_line_hint(code).filter(|hint| *hint != FARM_TAX_LINE)
+}
+
+/// Returns the `ag_farm` template Schedule F hint only when the account actually matches the
+/// farm template (or has no catalog metadata), without overriding a renamed imported account.
+pub(crate) fn farm_template_hint_for_account(
+    code: &str,
+    acct: Option<&BooksAccount>,
+) -> Option<&'static str> {
+    if acct.is_some_and(|a| !account_matches_farm_template(a)) {
+        return None;
+    }
+    farm_template_hint(code)
 }
 
 pub(crate) fn extract_schedule_f_line_key(hint: &str) -> Option<String> {
@@ -340,11 +362,15 @@ fn has_word(haystack: &str, word: &str) -> bool {
 pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<&'static str> {
     let lower = acct.name.to_ascii_lowercase();
     if acct.account_type == AccountType::Revenue {
+        if lower.contains("resale") || lower.contains("bought for resale") {
+            return Some("Schedule F Line 1a");
+        }
         if lower.contains("patronage") || lower.contains("1099-patr") {
             return Some("Schedule F Line 3b");
         }
         if lower.contains("custom hire")
             || lower.contains("custom spray")
+            || lower.contains("contract spray")
             || lower.contains("spraying")
             || lower.contains("machine work")
         {
@@ -353,12 +379,18 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
         if lower.contains("crop insurance") || lower.contains("disaster") {
             return Some("Schedule F Line 6b");
         }
+        if has_word(&lower, "ccc") || lower.contains("commodity credit") {
+            return Some("Schedule F Line 5a");
+        }
         if lower.contains("program")
             || has_word(&lower, "usda")
             || has_word(&lower, "arc")
             || has_word(&lower, "plc")
         {
             return Some("Schedule F Line 4b");
+        }
+        if lower.contains("other farm income") || lower.contains("other income") {
+            return Some("Schedule F Line 8");
         }
         if lower.contains("sales")
             || lower.contains("produce")
@@ -371,6 +403,39 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
             return Some("Schedule F Line 2");
         }
         return None;
+    }
+    if lower.contains("resale")
+        && (lower.contains("cost")
+            || lower.contains("purchase")
+            || lower.contains("cogs")
+            || acct.role == AccountRole::Cogs)
+    {
+        return Some("Schedule F Line 1b");
+    }
+    if lower.contains("custom hire")
+        || lower.contains("machine work")
+        || lower.contains("contract spray")
+        || lower.contains("custom spray")
+        || lower.contains("aerial spray")
+        || lower.contains("spraying")
+        || lower.contains("custom applicat")
+        || lower.contains("custom harvest")
+        || lower.contains("custom combin")
+        || lower.contains("custom work")
+    {
+        return Some("Schedule F Line 13");
+    }
+    if lower.contains("conservation") {
+        return Some("Schedule F Line 12");
+    }
+    if lower.contains("employee benefit") {
+        return Some("Schedule F Line 15");
+    }
+    if lower.contains("pension") || lower.contains("profit-sharing") || lower.contains("profit sharing") {
+        return Some("Schedule F Line 23");
+    }
+    if lower.contains("storage") || lower.contains("warehous") {
+        return Some("Schedule F Line 27");
     }
     if lower.contains("rent") || lower.contains("lease") {
         return if lower.contains("machinery") || lower.contains("equipment") || lower.contains("vehicle") {
@@ -507,7 +572,7 @@ pub fn build_schedule_f_report_from_is(
         let acct = catalog.get(code);
         let live_hint = acct.and_then(|a| a.tax_line_hint.as_deref());
         let inferred_hint = acct.and_then(infer_schedule_f_hint_from_account);
-        let ssot_hint = farm_template_hint(code.as_str());
+        let ssot_hint = farm_template_hint_for_account(code.as_str(), acct);
         let effective_hint = live_hint.or(inferred_hint).or(ssot_hint);
         if is_form_4797_account(acct, code.as_str(), effective_hint, true) {
             continue;

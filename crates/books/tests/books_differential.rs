@@ -159,6 +159,8 @@ proptest! {
                             vendor_name: "Mill".into(),
                             date: day(),
                             amount: Decimal::new(cents as i64, 2),
+                            currency: None,
+                            fx_rate_to_functional: None,
                             offset_account: "6400".into(),
                             description: "Return".into(),
                             apply_to_bill_id: None,

@@ -52,9 +52,7 @@ pub fn export_quickbooks_iif(
     let blocking_failures: Vec<String> = verification
         .checks
         .iter()
-        .filter(|c| {
-            !c.passed && (!(c.id == "inventory" || c.id == "subledgers") || c.count > 0)
-        })
+        .filter(|c| !c.passed)
         .map(|c| {
             let first = c.issues.first().map(String::as_str).unwrap_or(&c.summary);
             format!("{}: {}", c.label, first)

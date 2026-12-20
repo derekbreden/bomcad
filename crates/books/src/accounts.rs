@@ -164,8 +164,19 @@ impl AccountRole {
 
     /// Maps a [`bomcad_master::MasterAccount::role`] string into a canonical [`AccountRole`].
     pub fn from_master_role(role: Option<&str>, code: &str, account_type: AccountType) -> Self {
+        Self::from_master_role_named(role, code, "", account_type)
+    }
+
+    /// Maps a [`bomcad_master::MasterAccount::role`] string into a canonical [`AccountRole`],
+    /// using the account name so migrated non-FX accounts on `6100`/`6110` are not misclassified.
+    pub fn from_master_role_named(
+        role: Option<&str>,
+        code: &str,
+        name: &str,
+        account_type: AccountType,
+    ) -> Self {
         let Some(raw) = role.map(str::trim).filter(|s| !s.is_empty()) else {
-            return infer_standard_role(code, account_type);
+            return infer_standard_role(code, name, account_type);
         };
         match raw.to_ascii_lowercase().as_str() {
             "bank" => Self::Bank,
@@ -227,7 +238,7 @@ impl AccountRole {
             "fx_unrealized" => Self::FxUnrealized,
             "expense" => Self::Expense,
             "other" => Self::Other,
-            _ => infer_standard_role(code, account_type),
+            _ => infer_standard_role(code, name, account_type),
         }
     }
 
@@ -593,7 +604,7 @@ pub fn default_books_accounts() -> BTreeMap<AccountCode, BooksAccount> {
     let mut map = BTreeMap::new();
     let std_coa = ChartOfAccounts::standard();
     for def in std_coa.all() {
-        let role = infer_standard_role(def.code.as_str(), def.account_type);
+        let role = infer_standard_role(def.code.as_str(), &def.name, def.account_type);
         let name = match def.code.as_str() {
             accounts::CASH => "Checking".to_string(),
             accounts::COMMON_STOCK => "Opening Balance Equity".to_string(),
@@ -669,7 +680,11 @@ pub fn default_books_accounts() -> BTreeMap<AccountCode, BooksAccount> {
     map
 }
 
-fn infer_standard_role(code: &str, account_type: AccountType) -> AccountRole {
+fn infer_standard_role(code: &str, name: &str, account_type: AccountType) -> AccountRole {
+    let is_fx_name = {
+        let l = name.trim().to_ascii_lowercase();
+        l.is_empty() || l.contains("fx") || l.contains("foreign exchange") || l.contains("currency")
+    };
     match code {
         accounts::CASH => AccountRole::Bank,
         accounts::UNDEPOSITED_FUNDS => AccountRole::UndepositedFunds,
@@ -709,8 +724,20 @@ fn infer_standard_role(code: &str, account_type: AccountType) -> AccountRole {
             AccountRole::CostAbsorption
         }
         accounts::PAYROLL_EXPENSE => AccountRole::Payroll,
-        accounts::FX_REALIZED_GAIN_LOSS => AccountRole::FxRealized,
-        accounts::FX_UNREALIZED_GAIN_LOSS => AccountRole::FxUnrealized,
+        accounts::FX_REALIZED_GAIN_LOSS | "6910" => {
+            if is_fx_name {
+                AccountRole::FxRealized
+            } else {
+                AccountRole::Expense
+            }
+        }
+        accounts::FX_UNREALIZED_GAIN_LOSS | "6920" => {
+            if is_fx_name {
+                AccountRole::FxUnrealized
+            } else {
+                AccountRole::Expense
+            }
+        }
         accounts::OUTSIDE_SERVICES_EXPENSE => AccountRole::Contractors1099,
         accounts::FUEL_OIL_EXPENSE => AccountRole::Fuel,
         accounts::DEPRECIATION_EXPENSE => AccountRole::Depreciation,
@@ -795,8 +822,12 @@ pub fn load_accounts_catalog(ws: &BooksWorkspace) -> ErpResult<BTreeMap<AccountC
         master_rows
             .into_iter()
             .map(|row| {
-                let role =
-                    AccountRole::from_master_role(row.role.as_deref(), row.code.as_str(), row.account_type);
+                let role = AccountRole::from_master_role_named(
+                    row.role.as_deref(),
+                    row.code.as_str(),
+                    &row.name,
+                    row.account_type,
+                );
                 let account = BooksAccount {
                     code: row.code.clone(),
                     name: row.name,

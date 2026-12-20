@@ -402,7 +402,10 @@ pub(super) fn parse_csv_statement_internal(
         let amount = if let Some(a_idx) = amt_idx {
             let raw_amt = rec.get(a_idx).unwrap_or("").trim();
             if raw_amt.is_empty() {
-                continue;
+                return Err(ErpError::Validation(format!(
+                    "row {}: missing transaction amount",
+                    row_num + 2
+                )));
             }
             parse_flexible_money(raw_amt).map_err(|e| {
                 ErpError::Validation(format!("row {}: {e}", row_num + 2))
@@ -411,7 +414,10 @@ pub(super) fn parse_csv_statement_internal(
             let raw_debit = debit_idx.and_then(|i| rec.get(i)).unwrap_or("").trim();
             let raw_credit = credit_idx.and_then(|i| rec.get(i)).unwrap_or("").trim();
             if raw_debit.is_empty() && raw_credit.is_empty() {
-                continue;
+                return Err(ErpError::Validation(format!(
+                    "row {}: missing transaction amount (both debit and credit are blank)",
+                    row_num + 2
+                )));
             }
             let debit_mag = if raw_debit.is_empty() {
                 Decimal::ZERO

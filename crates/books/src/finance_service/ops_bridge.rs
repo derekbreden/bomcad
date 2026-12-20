@@ -15,9 +15,9 @@ use crate::reports::{build_schedule_f_report, financial_statements, owner_dashbo
 
 use super::{
     FinanceCaller, FinanceError, FinanceOutcome, FinanceResult, bound_sign_off_for_payload,
-    enforce_export_financials, enforce_read, enforce_write, enforce_write_any, map_books_err,
-    open_books_workspace, parse_basis, parse_optional_date, resolve_company_code,
-    resolve_date_range, today_utc,
+    enforce_export_financials, enforce_read, enforce_read_financials, enforce_write,
+    enforce_write_any, map_books_err, open_books_workspace, parse_basis, parse_optional_date,
+    resolve_company_code, resolve_date_range, today_utc,
 };
 
 /// Executes any tenant-scoped `books.*` command against the company's books in the tenant's
@@ -51,7 +51,26 @@ pub fn execute_books_op(
             | "books.payroll.filing_summary"
             | "books.export.accountant_zip"
     );
+    let is_counter_till_read_op = matches!(
+        op_trimmed,
+        "books.stock.list"
+            | "books.invoices.list"
+            | "books.invoices.pdf"
+            | "books.deposits.list"
+            | "books.service.prepaid.list"
+            | "books.service.customers.list"
+            | "books.service.routes.list"
+            | "books.service.visits.list"
+            | "books.service.jobs.list"
+            | "books.service.chemical_log"
+            | "books.tax.quote"
+            | "books.company.branding"
+            | "books.company.branding.get"
+            | "books.periods.list_closed"
+            | "books.period.list_closed"
+    );
     let is_read = is_read_only_books_op(op_trimmed) || is_extra_read_op;
+    let is_financial_read_op = is_read && !is_counter_till_read_op;
     let is_counter_receipt_return = matches!(
         op_trimmed,
         "books.invoices.credit" | "books.invoice.credit"
@@ -142,6 +161,12 @@ pub fn execute_books_op(
                 "Sensitive financial exports require human ExportFinancials permission".into(),
             ));
         }
+    } else if is_financial_read_op {
+        if !caller.actor.has_permission(Permission::ReadFinancials) {
+            return Err(FinanceError::Forbidden(format!(
+                "Financial operation '{op_trimmed}' requires ReadFinancials permission"
+            )));
+        }
     } else if is_read {
         if !caller.actor.has_permission(Permission::ReadAll) {
             return Err(FinanceError::Forbidden(
@@ -172,6 +197,8 @@ pub fn execute_books_op(
 
     if is_sensitive_export_op {
         enforce_export_financials(caller, &company)?;
+    } else if is_financial_read_op {
+        enforce_read_financials(caller, &company)?;
     } else if is_read {
         enforce_read(caller, &company)?;
     } else if let Some(perms) = write_perms {

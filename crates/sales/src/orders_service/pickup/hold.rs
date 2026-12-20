@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::{
     Commitment, CounterSaleRequest, Error, Result, SalesOrdersCaller, SalesOrdersOutcome,
-    check_permission, evaluate_sales_order_diagnostics, pickup_stock,
+    check_permission, evaluate_sales_order_diagnostics, pickup_stock_all,
 };
 use crate::orders_service::create_order_from_master;
 
@@ -53,14 +53,14 @@ pub(crate) fn check_pickup_date(
     date: chrono::NaiveDate,
 ) -> Result<()> {
     let diag = evaluate_sales_order_diagnostics(db, order.company.as_str(), order)?;
-    pickup_stock(db, caller, &diag, date, Commitment::ExistingOrder)?;
+    pickup_stock_all(db, caller, &diag, date, Commitment::ExistingOrder)?;
     Ok(())
 }
 
 fn terms(order: &mut SalesOrderRecord) -> Result<Decimal> {
-    let [line] = order.lines.as_mut_slice() else {
-        return Err(Error::Validation("Hold one stock item at a time.".into()));
-    };
+    if order.lines.is_empty() {
+        return Err(Error::Validation("Choose at least one stock item to hold.".into()));
+    }
     if order.id.is_empty()
         || order.id.len() > 96
         || !order
@@ -75,39 +75,57 @@ fn terms(order: &mut SalesOrderRecord) -> Result<Decimal> {
         || order.delivery_block.is_some()
         || order.billing_block.is_some()
         || !order.notes.is_empty()
-        || line.line_no != 1
-        || !line.qty_shipped.is_zero()
-        || line.requested_date.is_some() && line.requested_date != order.requested_date
     {
         return Err(Error::Validation(
             "Check the order number, customer and item. The full amount is due at pickup.".into(),
         ));
     }
-    let hold = line
-        .configuration_json
-        .as_mut()
-        .and_then(Value::as_object_mut)
-        .filter(|fields| fields.len() == 1)
-        .and_then(|fields| fields.get_mut("pickup_hold"))
-        .and_then(Value::as_object_mut)
-        .filter(|fields| {
-            fields
-                .keys()
-                .all(|key| matches!(key.as_str(), "tax_rate" | "staff_note"))
-        })
-        .ok_or_else(|| Error::Validation("Choose an item to hold for pickup.".into()))?;
-    staff_note(hold)?;
-    let tax = match hold.get("tax_rate") {
-        Some(value) => value
-            .as_str()
-            .and_then(|raw| Decimal::from_str_exact(raw).ok())
-            .ok_or_else(|| {
-                Error::Validation("Enter a sales tax percentage or leave it blank.".into())
-            })?,
-        None => Decimal::ZERO,
-    };
-    CounterSaleRequest::amounts(line.qty_ordered, line.unit_price, tax, order.currency)?;
-    Ok(tax)
+    let mut order_tax: Option<Decimal> = None;
+    for (idx, line) in order.lines.iter_mut().enumerate() {
+        if line.line_no != (idx as u32) + 1
+            || !line.qty_shipped.is_zero()
+            || line.requested_date.is_some() && line.requested_date != order.requested_date
+        {
+            return Err(Error::Validation(
+                "Check the order number, customer and item. The full amount is due at pickup."
+                    .into(),
+            ));
+        }
+        let hold = line
+            .configuration_json
+            .as_mut()
+            .and_then(Value::as_object_mut)
+            .filter(|fields| fields.len() == 1)
+            .and_then(|fields| fields.get_mut("pickup_hold"))
+            .and_then(Value::as_object_mut)
+            .filter(|fields| {
+                fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "tax_rate" | "staff_note"))
+            })
+            .ok_or_else(|| Error::Validation("Choose an item to hold for pickup.".into()))?;
+        staff_note(hold)?;
+        let tax = match hold.get("tax_rate") {
+            Some(value) => value
+                .as_str()
+                .and_then(|raw| Decimal::from_str_exact(raw).ok())
+                .ok_or_else(|| {
+                    Error::Validation("Enter a sales tax percentage or leave it blank.".into())
+                })?,
+            None => Decimal::ZERO,
+        };
+        if let Some(prev_tax) = order_tax {
+            if prev_tax != tax {
+                return Err(Error::Validation(
+                    "Use one sales tax rate across all items on a pickup hold.".into(),
+                ));
+            }
+        } else {
+            order_tax = Some(tax);
+        }
+        CounterSaleRequest::amounts(line.qty_ordered, line.unit_price, tax, order.currency)?;
+    }
+    Ok(order_tax.unwrap_or(Decimal::ZERO))
 }
 
 pub fn hold_order(
@@ -158,7 +176,7 @@ pub fn hold_order(
             if diag.customer.tax_exempt && !tax.is_zero() {
                 return Err(Error::Validation("This customer is tax exempt. Remove the sales tax.".into()));
             }
-            pickup_stock(db, caller, &diag, day, Commitment::NewHold)?;
+            pickup_stock_all(db, caller, &diag, day, Commitment::NewHold)?;
             let staged = InMemoryEventStore::new();
             create_order_from_master(&order, caller.actor, &staged)?;
             Ok((order, staged.export_snapshot()?))

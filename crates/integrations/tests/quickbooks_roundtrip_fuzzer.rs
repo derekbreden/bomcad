@@ -1336,3 +1336,396 @@ fn advisor_hardening_cpa_gate_dates_qbo_eur_readonly_idem_banking_and_tax() {
         "manifest review_exceptions must call out missing registers: {excs:?}"
     );
 }
+
+#[test]
+fn fx_account_isolation_iif_docnum_conflict_schedule_f_and_partial_registers() {
+    use bomcad_books::{
+        BooksWorkspace, ImportStatementRequest, LoanKind, PayBillV2Request, PaymentFrequency,
+        RecordBillV2Request, RecordVendorCreditRequest, RegisterLoanRequest, StatementFormat,
+        build_accountant_zip_bytes_extended, import_cpa_adjusting_entries_csv, import_statement,
+        list_accounts, list_checks, list_vendor_bills, pay_vendor_bill, record_vendor_bill,
+        record_vendor_credit, register_loan, verify_workspace,
+    };
+    use bomcad_erp_core::{EventEnvelope, EventStore};
+    use bomcad_integrations::migrate::quickbooks::{
+        QuickBooksFormat, QuickBooksImportOptions, QuickBooksImporter,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let company = CompanyCode::new("CEDAR");
+    let sign_off = ActionSignOff {
+        confirmed: true,
+        actor_id: Some("owner".into()),
+        display_name: Some("Owner".into()),
+        role: Some("admin".into()),
+    };
+
+    // 1. Cedar-style chart reusing 6100 for "Parts Expense": paying a EUR bill leaves 6100 intact
+    //    and posts realized FX loss to 6910 Foreign Exchange Realized Gain / (Loss).
+    let cedar_iif = concat!(
+        "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n",
+        "ACCNT\tChecking\tBANK\t1100\n",
+        "ACCNT\tAccounts Payable\tAP\t2100\n",
+        "ACCNT\tOwner Equity\tEQUITY\t3000\n",
+        "ACCNT\tParts Expense\tEXP\t6100\n",
+        "!VEND\tNAME\n",
+        "VEND\tEuro Spindles GmbH\n",
+        "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!ENDTRNS\n",
+        "TRNS\t1\tGENERAL JOURNAL\t01/01/2026\tChecking\t\t5000.00\tOPEN-1\tOpening cash\n",
+        "SPL\t2\tGENERAL JOURNAL\t01/01/2026\tOwner Equity\t\t-5000.00\tOPEN-1\tOpening equity\n",
+        "ENDTRNS\n",
+    );
+    let db_cedar = Arc::new(TenantDb::open(dir.path().join("cedar.sqlite")).unwrap());
+    let rep_cedar = QuickBooksImporter::import_payload(
+        cedar_iif,
+        &db_cedar,
+        &QuickBooksImportOptions {
+            company: company.clone(),
+            currency: Currency::USD,
+            format: QuickBooksFormat::Iif,
+            commit: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_cedar.committed, "{rep_cedar:#?}");
+    let ws_cedar = BooksWorkspace::open_read_only(Arc::clone(&db_cedar), company.clone()).unwrap();
+
+    let eur_bill_req = |fx: &str| RecordBillV2Request {
+        bill_id: "EUR-901".into(),
+        vendor_id: "EURO".into(),
+        vendor_name: "Euro Spindles GmbH".into(),
+        printed_reference: "EUR-901".into(),
+        date: d(2026, 2, 1),
+        due_date: Some(d(2026, 3, 3)),
+        receipt_id: None,
+        offset_account: Some("6100".into()),
+        description: "Precision spindles".into(),
+        amount: Some(dec("1000.00")),
+        currency: Some(Currency::EUR),
+        fx_rate_to_functional: Some(dec(fx)),
+        lines: vec![],
+        dimensions: None,
+        final_receipt_match: false,
+        attachment_id: None,
+        sign_off: sign_off.clone(),
+    };
+    let eur_bill = record_vendor_bill(&ws_cedar, eur_bill_req("1.10")).unwrap();
+    assert_eq!(eur_bill.days_past_due, 0);
+
+    // Identical replay returns sensible days_past_due (not NaiveDate::MAX ~95M days);
+    // changed FX rate on the same bill_id fails closed.
+    let replayed = record_vendor_bill(&ws_cedar, eur_bill_req("1.10")).unwrap();
+    assert_eq!(replayed.days_past_due, 0);
+    assert!(
+        record_vendor_bill(&ws_cedar, eur_bill_req("1.20")).is_err(),
+        "reusing bill_id with changed FX rate must fail closed"
+    );
+
+    // Apply EUR 100 vendor credit against EUR 1,000 bill (inherits EUR @ 1.10 cleanly).
+    let credit = record_vendor_credit(
+        &ws_cedar,
+        RecordVendorCreditRequest {
+            credit_id: "VCR-EUR-1".into(),
+            vendor_id: "EURO".into(),
+            vendor_name: "Euro Spindles GmbH".into(),
+            date: d(2026, 2, 5),
+            offset_account: "6100".into(),
+            amount: dec("100.00"),
+            currency: Some(Currency::EUR),
+            fx_rate_to_functional: Some(dec("1.10")),
+            description: "Damaged spindle credit".into(),
+            apply_to_bill_id: Some("EUR-901".into()),
+            sign_off: sign_off.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(credit.currency, Some(Currency::EUR));
+    assert_eq!(credit.functional_amount, Some(dec("-110.00")));
+
+    // Pay remaining EUR 900 at 1.15 ($1,035 vs $990 booked -> $45.00 realized FX loss on 6910, not 6100).
+    let pay_eur_req = |fx: &str| PayBillV2Request {
+        payment_id: "PAY-EUR-901".into(),
+        bill_id: "EUR-901".into(),
+        vendor_id: Some("EURO".into()),
+        date: d(2026, 2, 20),
+        amount: dec("900.00"),
+        currency: Some(Currency::EUR),
+        fx_rate_to_functional: Some(dec(fx)),
+        pay_from_account: "1100".into(),
+        reference: "WIRE-901".into(),
+        payment_method: None,
+        issue_check: false,
+        check_number: None,
+        sign_off: sign_off.clone(),
+    };
+    pay_vendor_bill(&ws_cedar, pay_eur_req("1.15")).unwrap();
+    // Reusing payment_id with changed FX rate must fail closed.
+    assert!(
+        pay_vendor_bill(&ws_cedar, pay_eur_req("1.18")).is_err(),
+        "reusing payment_id with changed FX rate must fail closed"
+    );
+
+    let accts_cedar = list_accounts(&ws_cedar, d(2026, 12, 31)).unwrap();
+    let parts_6100 = accts_cedar.iter().find(|a| a.code.as_str() == "6100").unwrap();
+    let fx_6910 = accts_cedar.iter().find(|a| a.code.as_str() == "6910").unwrap();
+    assert_eq!(
+        parts_6100.balance,
+        dec("990.00"),
+        "6100 Parts Expense must remain pure parts expense ($1100 - $110 credit = $990)"
+    );
+    assert_eq!(
+        fx_6910.balance,
+        dec("45.00"),
+        "realized FX loss must post to 6910 Foreign Exchange Realized Gain / (Loss)"
+    );
+    assert!(verify_workspace(&ws_cedar).unwrap().passed);
+
+    // 2. Farm IIF migration: doc-number re-import conflicts (BILL-441 -> BILL-442, check 1042 -> 1043),
+    //    Schedule F 6200 Contract Spraying -> Line 13 + review_exceptions, Purchased Fruit Resale -> Line 1a,
+    //    6110 Payroll Taxes kept out of gross_wages, partial loan register tie-out, blank CSV amount, CPA Period change.
+    let farm_co = CompanyCode::new("PRAIRIE");
+    let farm_iif_v1 = concat!(
+        "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n",
+        "ACCNT\tFarm Checking\tBANK\t1100\n",
+        "ACCNT\tAccounts Payable\tAP\t2100\n",
+        "ACCNT\tTractor Note Payable\tLTLIAB\t2500\n",
+        "ACCNT\tOwner Capital\tEQUITY\t3000\n",
+        "ACCNT\tPurchased Fruit Resale\tINC\t4100\n",
+        "ACCNT\tOrchard Wages\tEXP\t6100\n",
+        "ACCNT\tPayroll Taxes\tEXP\t6110\n",
+        "ACCNT\tContract Spraying\tEXP\t6200\n",
+        "!VEND\tNAME\n",
+        "VEND\tMidwest Ag Supply\n",
+        "VEND\tCounty Spraying LLC\n",
+        "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!ENDTRNS\n",
+        "TRNS\t1001\tGENERAL JOURNAL\t01/02/2026\tFarm Checking\t\t50000.00\tOPEN-1\tOpening cash\n",
+        "SPL\t1002\tGENERAL JOURNAL\t01/02/2026\tTractor Note Payable\t\t-20000.00\tOPEN-1\tTwo tractor notes\n",
+        "SPL\t1003\tGENERAL JOURNAL\t01/02/2026\tOwner Capital\t\t-30000.00\tOPEN-1\tEquity\n",
+        "ENDTRNS\n",
+        "TRNS\t1003\tBILL\t03/10/2026\tAccounts Payable\tMidwest Ag Supply\t-1240.50\tBILL-441\tOrchard spray\n",
+        "SPL\t1004\tBILL\t03/10/2026\tContract Spraying\tMidwest Ag Supply\t1240.50\tBILL-441\tContract spraying\n",
+        "ENDTRNS\n",
+        "TRNS\t1005\tCHECK\t03/15/2026\tFarm Checking\tCounty Spraying LLC\t-500.00\t1042\tSpray deposit\n",
+        "SPL\t1006\tCHECK\t03/15/2026\tContract Spraying\tCounty Spraying LLC\t500.00\t1042\tContract spraying\n",
+        "ENDTRNS\n",
+        "TRNS\t1007\tDEPOSIT\t03/18/2026\tFarm Checking\t\t3200.00\tDEP-1\tResale fruit\n",
+        "SPL\t1008\tDEPOSIT\t03/18/2026\tPurchased Fruit Resale\t\t-3200.00\tDEP-1\tResale fruit\n",
+        "ENDTRNS\n",
+        "TRNS\t1009\tGENERAL JOURNAL\t03/20/2026\tOrchard Wages\t\t4000.00\tPR-1\tMarch wages\n",
+        "SPL\t1010\tGENERAL JOURNAL\t03/20/2026\tPayroll Taxes\t\t620.00\tPR-1\tEmployer FICA\n",
+        "SPL\t1011\tGENERAL JOURNAL\t03/20/2026\tFarm Checking\t\t-4620.00\tPR-1\tPayroll cash\n",
+        "ENDTRNS\n",
+    );
+    let db_farm = Arc::new(TenantDb::open(dir.path().join("prairie.sqlite")).unwrap());
+    let rep_farm = QuickBooksImporter::import_payload(
+        farm_iif_v1,
+        &db_farm,
+        &QuickBooksImportOptions {
+            company: farm_co.clone(),
+            currency: Currency::USD,
+            format: QuickBooksFormat::Iif,
+            commit: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_farm.committed, "{rep_farm:#?}");
+
+    // Re-importing with modified DOCNUM (BILL-441 -> BILL-442) fails closed as a conflict.
+    let farm_iif_bill_changed = farm_iif_v1.replace("BILL-441", "BILL-442");
+    let rep_bill_conflict = QuickBooksImporter::import_payload(
+        &farm_iif_bill_changed,
+        &db_farm,
+        &QuickBooksImportOptions {
+            company: farm_co.clone(),
+            currency: Currency::USD,
+            format: QuickBooksFormat::Iif,
+            commit: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!rep_bill_conflict.committed);
+    assert!(
+        rep_bill_conflict.errors.iter().any(|e| e.contains("Re-import conflict")),
+        "expected re-import conflict on BILL-441 -> BILL-442: {:?}",
+        rep_bill_conflict.errors
+    );
+
+    // Re-importing with modified check number (1042 -> 1043) also fails closed.
+    let farm_iif_check_changed = farm_iif_v1.replace("\t1042\t", "\t1043\t");
+    let rep_check_conflict = QuickBooksImporter::import_payload(
+        &farm_iif_check_changed,
+        &db_farm,
+        &QuickBooksImportOptions {
+            company: farm_co.clone(),
+            currency: Currency::USD,
+            format: QuickBooksFormat::Iif,
+            commit: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!rep_check_conflict.committed);
+    assert!(
+        rep_check_conflict.errors.iter().any(|e| e.contains("Re-import conflict")),
+        "expected re-import conflict on check 1042 -> 1043: {:?}",
+        rep_check_conflict.errors
+    );
+
+    let ws_farm = BooksWorkspace::open_read_only(Arc::clone(&db_farm), farm_co.clone()).unwrap();
+    assert_eq!(list_vendor_bills(&ws_farm, d(2026, 12, 31)).unwrap().bills.len(), 1);
+    assert_eq!(list_checks(&ws_farm).unwrap().len(), 1);
+
+    // Register 1 of 2 loans ($8,000 of $20,000 GL debt) to test partial register detection.
+    register_loan(
+        &ws_farm,
+        RegisterLoanRequest {
+            loan_id: "LOAN-PARTIAL-1".into(),
+            lender_name: "Prairie Bank".into(),
+            loan_kind: LoanKind::TermLoan,
+            liability_account: Some("2500".into()),
+            origination_date: d(2026, 1, 2),
+            original_principal: dec("8000.00"),
+            credit_limit: None,
+            apr_percent: dec("6.0"),
+            maturity_date: d(2029, 1, 2),
+            payment_frequency: PaymentFrequency::Monthly,
+            term_periods: Some(36),
+            proceeds_account: None,
+            enterprise_tag: None,
+            is_mortgage: Some(false),
+            notes: String::new(),
+            sign_off: sign_off.clone(),
+        },
+    )
+    .unwrap();
+
+    // Blank amount in bank CSV must fail closed rather than silently skipping the row.
+    let bad_bank_csv = "Date,Description,Amount\n2026-03-01,Missing amount row,\n";
+    assert!(
+        import_statement(
+            &ws_farm,
+            ImportStatementRequest {
+                account_code: "1100".into(),
+                format: StatementFormat::Csv,
+                source_label: "blank-amt.csv".into(),
+                sign_convention: None,
+                statement_id: Some("STMT-BLANK-AMT".into()),
+                period_start: None,
+                period_end: None,
+                opening_balance: None,
+                closing_balance: None,
+                raw_content: Some(bad_bank_csv.into()),
+                lines: Vec::new(),
+                sign_off: sign_off.clone(),
+            },
+        )
+        .is_err(),
+        "dated bank CSV row with blank amount must fail closed"
+    );
+
+    // CPA adjustment with Period 13 -> 12 under same EntryRef must fail closed.
+    let aje_p13_cash = "Date,EntryRef,AccountCode,Debit,Credit,Enterprise,Memo,Period\n\
+                        2026-12-31,AJE-99,6100,100.00,,,Year-end accrual,13\n\
+                        2026-12-31,AJE-99,1100,,100.00,,Year-end accrual,13\n";
+    let aje_p12_cash = aje_p13_cash.replace(",13", ",12");
+    import_cpa_adjusting_entries_csv(&ws_farm, aje_p13_cash, sign_off.clone()).unwrap();
+    assert!(
+        import_cpa_adjusting_entries_csv(&ws_farm, &aje_p12_cash, sign_off.clone()).is_err(),
+        "re-importing CPA adjustment with changed Period (13 -> 12) must fail closed"
+    );
+
+    // Export extended ag_farm CPA ZIP and verify Schedule F placement, payroll split, partial loan warning, and review_exceptions.
+    let farm_zip = build_accountant_zip_bytes_extended(
+        &ws_farm,
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+        "ag_farm",
+        true,
+    )
+    .unwrap();
+    let farm_files = assert_cpa_zip_manifest_valid(&farm_zip.zip_bytes);
+    let sched_f = String::from_utf8(farm_files["06_schedule_f_form_1040.csv"].clone()).unwrap();
+    assert!(
+        sched_f.contains("1a,") && sched_f.contains("3200.00"),
+        "Purchased Fruit Resale must land on Schedule F Line 1a:\n{sched_f}"
+    );
+    assert!(
+        sched_f.contains("13,") && sched_f.contains("1740.50"),
+        "6200 Contract Spraying must land on Schedule F Line 13 (not Line 20 Insurance):\n{sched_f}"
+    );
+    assert!(
+        !sched_f.contains("20,Insurance (other than health),1740.50"),
+        "6200 Contract Spraying must NOT land on Line 20 Insurance:\n{sched_f}"
+    );
+
+    let pr_csv = String::from_utf8(farm_files["13_form_943_payroll_summary.csv"].clone()).unwrap();
+    assert!(
+        pr_csv.contains("4100.00") && pr_csv.contains("620.00") && !pr_csv.contains("4720.00"),
+        "6110 Payroll Taxes ($620) must be separated from gross_wages ($4100):\n{pr_csv}"
+    );
+
+    let loan_csv = String::from_utf8(farm_files["14_loan_loc_interest_schedule.csv"].clone()).unwrap();
+    assert!(
+        loan_csv.contains("unreconciled_partial_register") && loan_csv.contains("12000.00"),
+        "partial loan register must emit variance row for $12,000 unregistered debt:\n{loan_csv}"
+    );
+
+    let farm_manifest: serde_json::Value =
+        serde_json::from_slice(&farm_files["manifest.json"]).unwrap();
+    let farm_excs: Vec<&str> = farm_manifest["review_exceptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        farm_excs.iter().any(|s| s.contains("6200") && s.contains("Contract Spraying")),
+        "6200 Contract Spraying must be flagged in review_exceptions (not suppressed by template code 6200): {farm_excs:?}"
+    );
+    assert!(
+        farm_excs.iter().any(|s| s.contains("registered loan principal")),
+        "partial loan register mismatch must be flagged in review_exceptions: {farm_excs:?}"
+    );
+
+    // 3. Injecting a duplicate active check sharing the same journal_entry_id fails verify_workspace.
+    let existing_chk = list_checks(&ws_farm).unwrap().remove(0);
+    db_farm
+        .append(&[EventEnvelope::new(
+            farm_co.clone(),
+            None,
+            "owner",
+            "test",
+            "books_check",
+            "CHK-DUP-1043",
+            "books.check_written",
+            serde_json::json!({
+                "check_id": "CHK-DUP-1043",
+                "check_number": "1043",
+                "bank_account_code": existing_chk.bank_account_code,
+                "date": existing_chk.date,
+                "payee_vendor_id": existing_chk.payee_vendor_id,
+                "payee_name": existing_chk.payee_name,
+                "memo": existing_chk.memo,
+                "lines": existing_chk.lines,
+                "total_amount": existing_chk.total_amount.to_string(),
+                "journal_entry_id": existing_chk.journal_entry_id,
+                "applied_bill_ids": [],
+                "payee_address_lines": [],
+                "bank_name": null,
+                "micr": null,
+            }),
+        )])
+        .unwrap();
+    let v_after_dup = verify_workspace(&ws_farm).unwrap();
+    assert!(
+        !v_after_dup.passed,
+        "duplicate active check on same journal_entry_id must fail verify_workspace"
+    );
+}

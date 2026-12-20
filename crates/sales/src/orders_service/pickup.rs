@@ -185,21 +185,28 @@ pub(crate) fn offer(
     date: NaiveDate,
 ) -> Result<(PickupOffer, ItemRecord)> {
     let order = &diag.order;
-    let [line] = order.lines.as_slice() else {
+    let Some(first) = order.lines.first() else {
         return Err(changed());
     };
-    let plant = so_line_fulfillment_plant(line, &order.plant_id);
+    let plant = so_line_fulfillment_plant(first, &order.plant_id);
+    for line in &order.lines {
+        let line_plant = so_line_fulfillment_plant(line, &order.plant_id);
+        if line_plant != plant {
+            return Err(changed());
+        }
+    }
     authorize(caller, order, &plant)?;
     if has_linked_document(db, caller, order)? {
         return Err(Error::Conflict(
             "Check the existing delivery or invoice before taking another payment.".into(),
         ));
     }
-    let (shelves, item) = pickup_stock(db, caller, diag, date, Commitment::ExistingOrder)?;
+    let mut offers = pickup_stock_all(db, caller, diag, date, Commitment::ExistingOrder)?;
+    let (shelves, item) = offers.remove(0);
     Ok((
         PickupOffer {
             order_version,
-            line_no: line.line_no,
+            line_no: first.line_no,
             plant,
             shelves,
         },
@@ -207,31 +214,18 @@ pub(crate) fn offer(
     ))
 }
 
-fn pickup_stock(
+fn pickup_stock_all(
     db: &TenantDb,
     caller: SalesOrdersCaller<'_>,
     diag: &SalesOrderDiagnosticsResult,
     date: NaiveDate,
     commitment: Commitment,
-) -> Result<(Vec<PickupShelf>, ItemRecord)> {
+) -> Result<Vec<(Vec<PickupShelf>, ItemRecord)>> {
     let order = &diag.order;
-    let [line] = order.lines.as_slice() else {
+    if order.lines.is_empty() {
         return Err(changed());
-    };
-    let plant = so_line_fulfillment_plant(line, &order.plant_id);
+    }
     if order.status != SalesOrderStatus::Confirmed
-        || !line.qty_shipped.is_zero()
-        || line.qty_ordered <= Decimal::ZERO
-        || line.unit_price <= Decimal::ZERO
-        || line.unit_price != line.unit_price.round_dp(order.currency.minor_units())
-        || line.unit.dimension() == Dimension::Count && !line.qty_ordered.fract().is_zero()
-        || line.wbs_id.is_some()
-        || line.service_visit().is_some()
-        || line.is_configured_mto
-        || line.configured_sku.is_some()
-        || line.configured_file_id.is_some()
-        || line.configured_bom_json.is_some()
-        || line.configured_routing_json.is_some()
         || order.currency != company_currency(db, &order.company)?
         || diag.customer.payer_id != order.customer_id.as_str()
         || order.partners.as_ref().is_some_and(|p| {
@@ -278,63 +272,96 @@ fn pickup_stock(
     {
         return Err(changed());
     }
-    let part = line.item_id.as_str();
-    let item = counter_stock_item(db, &order.company, &plant, part, date)?;
-    if line.unit != item.base_unit {
-        return Err(changed());
-    }
+
     let ledger = StockLedger::project(db, &order.company)?;
-    let stock = plant_stock_report(db, caller.actor, &order.company, Some(part.to_owned()))?
-        .stock(part, plant.as_str());
-    let days = item.min_remaining_shelf_life_days.unwrap_or_default();
-    let usable = ledger.available_for_part_on_date(&item.id, Some(&plant), date, days);
-    let available = match commitment {
-        Commitment::NewHold => stock.available_for_sale(usable),
-        // Confirmed demand already includes this line. Protect every other order and transfer.
-        Commitment::ExistingOrder => {
-            usable - (stock.open_demand_qty - line.qty_ordered).max(Decimal::ZERO)
-        }
-    };
-    if available < line.qty_ordered {
-        return Err(match commitment {
-            Commitment::NewHold => Error::Conflict(format!(
-                "{} has {} {} available to hold at {} after orders and reserves.",
-                item.name,
-                available.normalize(),
-                line.unit,
-                plant
-            )),
-            Commitment::ExistingOrder => no_stock(),
-        });
-    }
-    let mut shelves = Vec::new();
-    for position in ledger.positions() {
-        let key = &position.key;
-        if key.plant != plant
-            || key.part_id != item.id
-            || key.bucket != StockBucket::Unrestricted
-            || position.base_unit != line.unit
-            || position.currency != order.currency
-            || key.serial_no.is_some() && line.qty_ordered != Decimal::ONE
+    let mut order_totals_by_part_plant: BTreeMap<(String, String), Decimal> = BTreeMap::new();
+    for line in &order.lines {
+        let plant = so_line_fulfillment_plant(line, &order.plant_id);
+        if !line.qty_shipped.is_zero()
+            || line.qty_ordered <= Decimal::ZERO
+            || line.unit_price <= Decimal::ZERO
+            || line.unit_price != line.unit_price.round_dp(order.currency.minor_units())
+            || line.unit.dimension() == Dimension::Count && !line.qty_ordered.fract().is_zero()
+            || line.wbs_id.is_some()
+            || line.service_visit().is_some()
+            || line.is_configured_mto
+            || line.configured_sku.is_some()
+            || line.configured_file_id.is_some()
+            || line.configured_bom_json.is_some()
+            || line.configured_routing_json.is_some()
         {
-            continue;
+            return Err(changed());
         }
-        let available = ledger
-            .usable_on_date_with_mhdrz(key, date, days)
-            .min(available);
-        if available >= line.qty_ordered {
-            shelves.push(PickupShelf {
-                storage_location: key.storage_location.clone(),
-                lot_id: key.lot_id.clone(),
-                serial_no: key.serial_no.clone(),
-                available,
+        *order_totals_by_part_plant
+            .entry((line.item_id.as_str().to_owned(), plant.as_str().to_owned()))
+            .or_insert(Decimal::ZERO) += line.qty_ordered;
+    }
+
+    let mut out = Vec::with_capacity(order.lines.len());
+    for line in &order.lines {
+        let plant = so_line_fulfillment_plant(line, &order.plant_id);
+        let part = line.item_id.as_str();
+        let item = counter_stock_item(db, &order.company, &plant, part, date)?;
+        if line.unit != item.base_unit {
+            return Err(changed());
+        }
+        let stock = plant_stock_report(db, caller.actor, &order.company, Some(part.to_owned()))?
+            .stock(part, plant.as_str());
+        let days = item.min_remaining_shelf_life_days.unwrap_or_default();
+        let usable = ledger.available_for_part_on_date(&item.id, Some(&plant), date, days);
+        let total_requested = order_totals_by_part_plant
+            .get(&(part.to_owned(), plant.as_str().to_owned()))
+            .copied()
+            .unwrap_or(line.qty_ordered);
+        let available = match commitment {
+            Commitment::NewHold => stock.available_for_sale(usable),
+            // Confirmed demand already includes this order's lines. Protect every other order and transfer.
+            Commitment::ExistingOrder => {
+                usable - (stock.open_demand_qty - total_requested).max(Decimal::ZERO)
+            }
+        };
+        if available < total_requested {
+            return Err(match commitment {
+                Commitment::NewHold => Error::Conflict(format!(
+                    "{} has {} {} available to hold at {} after orders and reserves.",
+                    item.name,
+                    available.normalize(),
+                    line.unit,
+                    plant
+                )),
+                Commitment::ExistingOrder => no_stock(),
             });
         }
+        let mut shelves = Vec::new();
+        for position in ledger.positions() {
+            let key = &position.key;
+            if key.plant != plant
+                || key.part_id != item.id
+                || key.bucket != StockBucket::Unrestricted
+                || position.base_unit != line.unit
+                || position.currency != order.currency
+                || key.serial_no.is_some() && line.qty_ordered != Decimal::ONE
+            {
+                continue;
+            }
+            let shelf_avail = ledger
+                .usable_on_date_with_mhdrz(key, date, days)
+                .min(available);
+            if shelf_avail >= line.qty_ordered {
+                shelves.push(PickupShelf {
+                    storage_location: key.storage_location.clone(),
+                    lot_id: key.lot_id.clone(),
+                    serial_no: key.serial_no.clone(),
+                    available: shelf_avail,
+                });
+            }
+        }
+        if shelves.is_empty() {
+            return Err(no_stock());
+        }
+        out.push((shelves, item));
     }
-    if shelves.is_empty() {
-        return Err(no_stock());
-    }
-    Ok((shelves, item))
+    Ok(out)
 }
 
 pub fn pick_up_order(
@@ -345,9 +372,9 @@ pub fn pick_up_order(
     req: PickupRequest,
 ) -> Result<SalesOrdersOutcome> {
     let sale = &req.sale;
-    let [selection] = sale.lines.as_slice() else {
+    if sale.lines.is_empty() {
         return Err(changed());
-    };
+    }
     let company = &sale.company;
     let original = load_sales_order_for_company(db, company, id)?;
     authorize(caller, &original.data, &sale.plant)?;
@@ -357,7 +384,7 @@ pub fn pick_up_order(
         let stored = load_sales_order_for_company(db, company, id)?;
         let order = &stored.data;
         authorize(caller, order, &sale.plant)?;
-        if order.customer_id.as_str() != req.customer_id {
+        if order.customer_id.as_str() != req.customer_id || sale.lines.len() != order.lines.len() {
             return Err(changed());
         }
         let shipment_id = format!("PICKUP-{}", sale.receipt_id);
@@ -374,25 +401,52 @@ pub fn pick_up_order(
         if stored.version != req.order_version || sale.date < order.order_date {
             return Err(changed());
         }
+        if has_linked_document(db, caller, order)? {
+            return Err(Error::Conflict(
+                "Check the existing delivery or invoice before taking another payment.".into(),
+            ));
+        }
         let diag = evaluate_sales_order_diagnostics(db, company.as_str(), order)?;
-        let (offer, item) = offer(db, caller, &diag, stored.version, sale.date)?;
-        let line = &order.lines[0];
-        if offer.line_no != req.line_no
-            || sale.plant != offer.plant
+        let line_offers = pickup_stock_all(db, caller, &diag, sale.date, Commitment::ExistingOrder)?;
+        if order.lines[0].line_no != req.line_no
             || sale.currency != order.currency
-            || selection.part_id != line.item_id.as_str()
-            || selection.quantity != line.qty_ordered
-            || selection.unit_price != line.unit_price
             || diag.customer.tax_exempt && !sale.tax_rate.is_zero()
         {
             return Err(changed());
         }
-        if !offer.shelves.iter().any(|s| {
-            s.storage_location == selection.storage_location
-                && s.lot_id == selection.lot_id
-                && s.serial_no == selection.serial_no
-        }) {
-            return Err(no_stock());
+        let mut ship_lines = Vec::with_capacity(order.lines.len());
+        let mut items = Vec::with_capacity(order.lines.len());
+        for ((line, selection), (shelves, item)) in order
+            .lines
+            .iter()
+            .zip(sale.lines.iter())
+            .zip(line_offers.into_iter())
+        {
+            let line_plant = so_line_fulfillment_plant(line, &order.plant_id);
+            if sale.plant != line_plant
+                || selection.part_id != line.item_id.as_str()
+                || selection.quantity != line.qty_ordered
+                || selection.unit_price != line.unit_price
+            {
+                return Err(changed());
+            }
+            if !shelves.iter().any(|s| {
+                s.storage_location == selection.storage_location
+                    && s.lot_id == selection.lot_id
+                    && s.serial_no == selection.serial_no
+            }) {
+                return Err(no_stock());
+            }
+            ship_lines.push(ShipmentLineInput {
+                so_line_no: line.line_no,
+                quantity: line.qty_ordered,
+                storage_location: selection.storage_location.clone(),
+                lot_id: selection.lot_id.clone(),
+                serial_nos: selection.serial_no.iter().cloned().collect(),
+                source_bucket: None,
+                consume_reservation: false,
+            });
+            items.push(item);
         }
         let (mut so, _) = ensure_so_in_event_store(db, staged, caller.actor, company, id)?;
         if so.customer_id != order.customer_id
@@ -415,32 +469,35 @@ pub fn pick_up_order(
                 ship_from_plant: Some(sale.plant.clone()),
                 carrier: "Counter pickup".into(),
                 tracking_no: None,
-                lines: vec![ShipmentLineInput {
-                    so_line_no: line.line_no,
-                    quantity: line.qty_ordered,
-                    storage_location: selection.storage_location.clone(),
-                    lot_id: selection.lot_id.clone(),
-                    serial_nos: selection.serial_no.iter().cloned().collect(),
-                    source_bucket: None,
-                    consume_reservation: false,
-                }],
+                lines: ship_lines,
             },
             &build_tenant_ledger_policy(db, company, "sales")?,
             caller.actor,
             staged,
             "sales",
         )?;
-        let [stock_id] = shipment.lines[0].stock_event_ids.as_slice() else {
-            return Err(no_stock());
-        };
-        let invoice =
-            checkout.settle(staged, vec![(*stock_id, item)], Some(&diag.customer.name))?;
+        let mut settled_pairs = Vec::with_capacity(items.len());
+        let mut invoice_lines = Vec::with_capacity(order.lines.len());
+        for ((ship_line, item), order_line) in shipment
+            .lines
+            .iter()
+            .zip(items.into_iter())
+            .zip(order.lines.iter())
+        {
+            let [stock_id] = ship_line.stock_event_ids.as_slice() else {
+                return Err(no_stock());
+            };
+            settled_pairs.push((*stock_id, item));
+            invoice_lines.push((order_line.line_no, order_line.qty_ordered));
+        }
+        let first_stock_id = settled_pairs[0].0;
+        let invoice = checkout.settle(staged, settled_pairs, Some(&diag.customer.name))?;
         record_order_invoice(
             &mut so,
             &invoice.invoice_id,
-            vec![(line.line_no, line.qty_ordered)],
+            invoice_lines,
             Money::new(invoice.grand_total, order.currency),
-            Some(*stock_id),
+            Some(first_stock_id),
             caller.actor,
             staged,
             "sales",

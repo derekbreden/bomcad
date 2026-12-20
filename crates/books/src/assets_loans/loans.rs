@@ -265,12 +265,26 @@ pub fn register_loan(ws: &BooksWorkspace, req: RegisterLoanRequest) -> ErpResult
         ));
     }
 
-    if let Some(existing) = list_loans(ws)?.into_iter().find(|l| l.loan_id == lid) {
-        return Ok(existing);
-    }
-
     let ccy = ws.currency();
     let original_principal = round_ccy(req.original_principal, ccy);
+    if let Some(existing) = list_loans(ws)?.into_iter().find(|l| l.loan_id == lid) {
+        if existing.original_principal != original_principal
+            || existing.apr_percent != req.apr_percent
+            || existing.origination_date != req.origination_date
+            || existing.maturity_date != req.maturity_date
+            || existing.loan_kind != req.loan_kind
+            || existing.lender_name != req.lender_name.trim()
+        {
+            return Err(ErpError::Validation(format!(
+                "loan_id '{lid}' already exists with different terms (principal {}, APR {}%, {}..{}); use a new loan_id",
+                existing.original_principal,
+                existing.apr_percent,
+                existing.origination_date,
+                existing.maturity_date
+            )));
+        }
+        return Ok(existing);
+    }
     if original_principal < Decimal::ZERO {
         return Err(ErpError::Validation(
             "original_principal cannot be negative".into(),
@@ -560,9 +574,21 @@ pub fn record_loan_draw(ws: &BooksWorkspace, req: RecordLoanDrawRequest) -> ErpR
         event_type: Some("books.loan_drawn".to_string()),
         ..Default::default()
     })?;
+    let ccy = ws.currency();
+    let amount = round_ccy(req.amount, ccy);
     for ev in prior {
         let rec: LoanDrawRecord = serde_json::from_value(ev.payload)?;
         if rec.draw_id == did {
+            if rec.loan_id != req.loan_id.trim() || rec.date != req.date || rec.amount != amount {
+                return Err(ErpError::Validation(format!(
+                    "draw_id '{did}' already exists for loan '{}' ({} on {}) and cannot be altered to loan '{}' ({amount} on {})",
+                    rec.loan_id,
+                    rec.amount,
+                    rec.date,
+                    req.loan_id.trim(),
+                    req.date
+                )));
+            }
             return Ok(rec);
         }
     }
@@ -571,9 +597,6 @@ pub fn record_loan_draw(ws: &BooksWorkspace, req: RecordLoanDrawRequest) -> ErpR
         .into_iter()
         .find(|l| l.loan_id == req.loan_id.trim())
         .ok_or_else(|| ErpError::NotFound(format!("loan '{}' not found", req.loan_id)))?;
-
-    let ccy = ws.currency();
-    let amount = round_ccy(req.amount, ccy);
     if amount <= Decimal::ZERO {
         return Err(ErpError::Validation("loan draw amount must be positive".into()));
     }

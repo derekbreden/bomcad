@@ -48,6 +48,9 @@ pub const PERMS_POST_JOURNAL: &[Permission] = &[Permission::PostJournal];
 /// Permissions accepted for closing or reopening fiscal periods.
 pub const PERMS_CLOSE_PERIOD: &[Permission] = &[Permission::ClosePeriod];
 
+/// Permissions accepted for reading company financial statements, general ledger, and bank data.
+pub const PERMS_READ_FINANCIALS: &[Permission] = &[Permission::ReadFinancials];
+
 /// Permissions accepted for statutory tax, payroll, and accountant archive exports.
 pub const PERMS_EXPORT_FINANCIALS: &[Permission] = &[Permission::ExportFinancials];
 
@@ -353,6 +356,14 @@ pub(crate) fn enforce_read(caller: FinanceCaller<'_>, company: &CompanyCode) -> 
     Authorizer::check(caller.actor, Permission::ReadAll, company, None).map_err(FinanceError::Erp)
 }
 
+pub(crate) fn enforce_read_financials(
+    caller: FinanceCaller<'_>,
+    company: &CompanyCode,
+) -> FinanceResult<()> {
+    Authorizer::check(caller.actor, Permission::ReadFinancials, company, None)
+        .map_err(FinanceError::Erp)
+}
+
 pub(crate) fn enforce_write(
     caller: FinanceCaller<'_>,
     company: &CompanyCode,
@@ -632,7 +643,7 @@ pub fn get_trial_balance(
     query: &TrialBalanceQuery,
 ) -> FinanceResult<Value> {
     let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
-    enforce_read(caller, &company)?;
+    enforce_read_financials(caller, &company)?;
     let as_of = parse_optional_date(query.as_of.as_deref(), "as_of")?.unwrap_or_else(today_utc);
     let ws = open_books_workspace(db, tenant_dir, &company)?;
     let engine = build_finance_engine(&ws).map_err(map_books_err)?;
@@ -650,7 +661,7 @@ pub fn get_financial_statements(
     query: &StatementsQuery,
 ) -> FinanceResult<Value> {
     let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
-    enforce_read(caller, &company)?;
+    enforce_read_financials(caller, &company)?;
     let basis = parse_basis(query.basis.as_deref())?;
     let (from, to) = resolve_date_range(query.from.as_deref(), query.to.as_deref(), query.tax_year)?;
     let ws = open_books_workspace(db, tenant_dir, &company)?;
@@ -665,7 +676,7 @@ pub fn get_schedule_f(
     query: &StatementsQuery,
 ) -> FinanceResult<Value> {
     let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
-    enforce_read(caller, &company)?;
+    enforce_read_financials(caller, &company)?;
     let basis = parse_basis(query.basis.as_deref().or(Some("cash")))?;
     let (from, to) = resolve_date_range(query.from.as_deref(), query.to.as_deref(), query.tax_year)?;
     let ws = open_books_workspace(db, tenant_dir, &company)?;
@@ -680,7 +691,7 @@ pub fn get_dimension_pnl(
     query: &DimensionPnlQuery,
 ) -> FinanceResult<Value> {
     let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
-    enforce_read(caller, &company)?;
+    enforce_read_financials(caller, &company)?;
     let dim_key = query
         .dimension
         .as_deref()
@@ -707,7 +718,7 @@ pub fn get_finance_journal(
     query: &FinanceJournalQuery,
 ) -> FinanceResult<Value> {
     let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
-    enforce_read(caller, &company)?;
+    enforce_read_financials(caller, &company)?;
     let from = parse_optional_date(query.from.as_deref(), "from")?;
     let to = parse_optional_date(query.to.as_deref(), "to")?;
     let ws = open_books_workspace(db, tenant_dir, &company)?;
@@ -1194,7 +1205,7 @@ pub fn resolve_consolidation_targets(
                 continue;
             }
             let co = CompanyCode::new(trimmed);
-            enforce_read(caller, &co)?;
+            enforce_read_financials(caller, &co)?;
             if idx == 0 {
                 primary_currency = company_base_currency(db, &co);
             }
@@ -1211,7 +1222,7 @@ pub fn resolve_consolidation_targets(
             })?;
             let requested_co = company_overrides.get(slug).map(String::as_str);
             let co = resolve_company_code(db, caller.actor, requested_co)?;
-            enforce_read(caller, &co)?;
+            enforce_read_financials(caller, &co)?;
             if idx == 0 {
                 primary_currency = company_base_currency(db, &co);
             }

@@ -1021,6 +1021,34 @@ fn check_subledgers(ws: &BooksWorkspace, currency: &str) -> VerificationCheck {
         }
     }
 
+    match crate::checks::list_checks(ws) {
+        Ok(checks) => {
+            let mut checks_by_je: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for chk in checks {
+                if chk.status == crate::checks::CheckStatus::Voided
+                    || chk.journal_entry_id.trim().is_empty()
+                {
+                    continue;
+                }
+                checks_by_je
+                    .entry(chk.journal_entry_id.clone())
+                    .or_default()
+                    .push(format!("{} (#{})", chk.check_id, chk.check_number));
+            }
+            for (je_id, dupes) in checks_by_je {
+                if dupes.len() > 1 {
+                    issues.push(format!(
+                        "Duplicate active checks ({}) reference the same journal entry '{je_id}'",
+                        dupes.join(", ")
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            issues.push(format!("Check register replay failed: {err}"));
+        }
+    }
+
     let passed = issues.is_empty();
     let summary = if !passed {
         format!("{} payables or receivables tie-out issue(s) found", issues.len())

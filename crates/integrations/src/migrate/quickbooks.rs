@@ -5671,6 +5671,7 @@ fn journal_financial_fingerprint(
     je: &JournalEntry,
 ) -> (
     NaiveDate,
+    String,
     Vec<(String, Decimal, Decimal, Decimal, Decimal, Option<String>)>,
 ) {
     let mut lines: Vec<(String, Decimal, Decimal, Decimal, Decimal, Option<String>)> = je
@@ -5692,7 +5693,7 @@ fn journal_financial_fingerprint(
         })
         .collect();
     lines.sort();
-    (je.posting_date, lines)
+    (je.posting_date, je.reference.trim().to_string(), lines)
 }
 
 fn finalize_and_maybe_commit(
@@ -5869,10 +5870,110 @@ fn finalize_and_maybe_commit(
         {
             tied_out_to_source = false;
             staged.errors.push(format!(
-                "Re-import conflict: journal '{}' already exists in company '{}' with different date, accounts, or amounts; refusing silent skip",
+                "Re-import conflict: journal '{}' already exists in company '{}' with different date, document reference, accounts, or amounts; refusing silent skip",
                 je.id, options.company
             ));
         }
+    }
+
+    // Refuse hydrating a second bill, invoice, or check under a journal_entry_id that is already
+    // bound to a different subledger document (e.g. corrected DOCNUM/check number on re-import).
+    let query_existing_je_docs = |agg: &str, ev_type: &str, id_key: &str| -> ErpResult<BTreeMap<String, String>> {
+        Ok(db
+            .query(&EventFilter {
+                company: Some(options.company.clone()),
+                aggregate_type: Some(agg.to_string()),
+                event_type: Some(ev_type.to_string()),
+                ..Default::default()
+            })?
+            .into_iter()
+            .filter_map(|ev| {
+                let je_id = ev.payload.get("journal_entry_id")?.as_str()?.to_string();
+                let doc_id = ev.payload.get(id_key)?.as_str()?.to_string();
+                Some((je_id, doc_id))
+            })
+            .collect())
+    };
+    let existing_bill_by_je =
+        query_existing_je_docs("books_bill", "books.bill_recorded", "internal_bill_id")?;
+    for bill in &staged.bills {
+        if let Some(prev_id) = existing_bill_by_je.get(&bill.journal_entry_id)
+            && prev_id != &bill.internal_bill_id
+        {
+            tied_out_to_source = false;
+            staged.errors.push(format!(
+                "Re-import conflict: journal '{}' is already bound to bill '{}'; refusing to hydrate duplicate bill '{}'",
+                bill.journal_entry_id, prev_id, bill.internal_bill_id
+            ));
+        }
+    }
+    let existing_inv_by_je =
+        query_existing_je_docs("books_invoice", "books.invoice_recorded", "invoice_id")?;
+    for inv in &staged.invoices {
+        if let Some(prev_id) = existing_inv_by_je.get(&inv.journal_entry_id)
+            && prev_id != &inv.invoice_id
+        {
+            tied_out_to_source = false;
+            staged.errors.push(format!(
+                "Re-import conflict: journal '{}' is already bound to invoice '{}'; refusing to hydrate duplicate invoice '{}'",
+                inv.journal_entry_id, prev_id, inv.invoice_id
+            ));
+        }
+    }
+    let existing_check_by_je =
+        query_existing_je_docs("books_check", "books.check_written", "check_id")?;
+    for chk in &staged.checks {
+        if let Some(prev_id) = existing_check_by_je.get(&chk.journal_entry_id)
+            && prev_id != &chk.check_id
+        {
+            tied_out_to_source = false;
+            staged.errors.push(format!(
+                "Re-import conflict: journal '{}' is already bound to check '{}'; refusing to hydrate duplicate check '{}'",
+                chk.journal_entry_id, prev_id, chk.check_id
+            ));
+        }
+    }
+
+    // Warn when imported GL journals carry inventory or customer-deposit balances without
+    // supporting stock layers or deposit subledger records.
+    let gl_inv_net: Decimal = per_account
+        .iter()
+        .filter(|(code, _)| {
+            matches!(
+                code.as_str(),
+                accounts::INVENTORY_RAW
+                    | accounts::INVENTORY_WIP
+                    | accounts::INVENTORY_FG
+                    | accounts::INVENTORY_Q_STOCK
+                    | accounts::INVENTORY_QUARANTINE
+                    | accounts::INVENTORY_AT_SUBCONTRACTOR
+            ) || acct_meta
+                .get(code.as_str())
+                .is_some_and(|a| a.role.as_deref() == Some("inventory"))
+        })
+        .map(|(_, (dr, cr))| *dr - *cr)
+        .sum::<Decimal>()
+        .round_dp(2);
+    if !gl_inv_net.is_zero() {
+        staged.warnings.push(format!(
+            "Imported journals carry GL inventory balance ({gl_inv_net}) without opening stock FIFO layers; record opening stock layers or reconcile GL inventory before period close or CPA export"
+        ));
+    }
+    let gl_dep_net: Decimal = per_account
+        .iter()
+        .filter(|(code, _)| {
+            code.as_str() == accounts::DEFERRED_REVENUE
+                || acct_meta
+                    .get(code.as_str())
+                    .is_some_and(|a| a.role.as_deref() == Some("deferred_revenue"))
+        })
+        .map(|(_, (dr, cr))| *cr - *dr)
+        .sum::<Decimal>()
+        .round_dp(2);
+    if !gl_dep_net.is_zero() {
+        staged.warnings.push(format!(
+            "Imported journals carry GL customer deposits / deferred revenue ({gl_dep_net}) without customer deposit subledger records; record opening customer deposits before period close or CPA export"
+        ));
     }
 
     let mut all_tb_codes: BTreeSet<String> = per_account.keys().cloned().collect();
@@ -6176,13 +6277,37 @@ fn build_books_subledger_envelopes(
             .collect())
     };
 
+    let query_existing_ids_and_jes =
+        |agg: &str, ev_type: Option<&str>| -> ErpResult<(BTreeSet<EventId>, BTreeSet<String>)> {
+            let mut ids = BTreeSet::new();
+            let mut jes = BTreeSet::new();
+            for ev in db.query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some(agg.to_string()),
+                ..Default::default()
+            })? {
+                ids.insert(ev.id);
+                if ev_type.is_none_or(|t| ev.event_type == t)
+                    && let Some(je_id) = ev.payload.get("journal_entry_id").and_then(|v| v.as_str())
+                {
+                    jes.insert(je_id.to_string());
+                }
+            }
+            Ok((ids, jes))
+        };
+
     let existing_vtp = query_existing_ids("books_vendor_tax_profile")?;
     let existing_sc = query_existing_ids("books_service_customer")?;
-    let existing_bills = query_existing_ids("books_bill")?;
-    let existing_invs = query_existing_ids("books_invoice")?;
-    let existing_checks = query_existing_ids("books_check")?;
-    let existing_ap = query_existing_ids("ap")?;
-    let existing_ar = query_existing_ids("ar")?;
+    let (existing_bills, existing_bill_jes) =
+        query_existing_ids_and_jes("books_bill", Some("books.bill_recorded"))?;
+    let (existing_invs, existing_inv_jes) =
+        query_existing_ids_and_jes("books_invoice", Some("books.invoice_recorded"))?;
+    let (existing_checks, existing_check_jes) =
+        query_existing_ids_and_jes("books_check", Some("books.check_written"))?;
+    let (existing_ap, existing_ap_inv_jes) =
+        query_existing_ids_and_jes("ap", Some("ap.invoice_posted"))?;
+    let (existing_ar, existing_ar_inv_jes) =
+        query_existing_ids_and_jes("ar", Some("ar.invoice_posted"))?;
 
     let default_rev_code = ordered_accounts
         .iter()
@@ -6286,7 +6411,7 @@ fn build_books_subledger_envelopes(
         );
         let ap_ev_id =
             deterministic_event_id("qb-ap-invoice", company.as_str(), &bill.internal_bill_id);
-        if !existing_ap.contains(&ap_ev_id) {
+        if !existing_ap.contains(&ap_ev_id) && !existing_ap_inv_jes.contains(&bill.journal_entry_id) {
             let ap_payload = serde_json::json!({
                 "invoice_id": bill.internal_bill_id,
                 "journal_entry_id": bill.journal_entry_id,
@@ -6320,7 +6445,7 @@ fn build_books_subledger_envelopes(
 
         let bill_ev_id =
             deterministic_event_id("qb-books-bill", company.as_str(), &bill.internal_bill_id);
-        if !existing_bills.contains(&bill_ev_id) {
+        if !existing_bills.contains(&bill_ev_id) && !existing_bill_jes.contains(&bill.journal_entry_id) {
             let bill_payload = serde_json::json!({
                 "internal_bill_id": bill.internal_bill_id,
                 "bill_id": bill.bill_id,
@@ -6426,7 +6551,7 @@ fn build_books_subledger_envelopes(
         );
         let ar_ev_id =
             deterministic_event_id("qb-ar-invoice", company.as_str(), &inv.invoice_id);
-        if !existing_ar.contains(&ar_ev_id) {
+        if !existing_ar.contains(&ar_ev_id) && !existing_ar_inv_jes.contains(&inv.journal_entry_id) {
             let ar_payload = serde_json::json!({
                 "invoice_id": inv.invoice_id,
                 "journal_entry_id": inv.journal_entry_id,
@@ -6460,7 +6585,7 @@ fn build_books_subledger_envelopes(
 
         let inv_ev_id =
             deterministic_event_id("qb-books-invoice", company.as_str(), &inv.invoice_id);
-        if !existing_invs.contains(&inv_ev_id) {
+        if !existing_invs.contains(&inv_ev_id) && !existing_inv_jes.contains(&inv.journal_entry_id) {
             let inv_payload = serde_json::json!({
                 "invoice_id": inv.invoice_id,
                 "date": inv.date,
@@ -6610,7 +6735,7 @@ fn build_books_subledger_envelopes(
     // 8. Checks -> `books_check` (`books.check_written`)
     for chk in &staged.checks {
         let ev_id = deterministic_event_id("qb-books-check", company.as_str(), &chk.check_id);
-        if existing_checks.contains(&ev_id) {
+        if existing_checks.contains(&ev_id) || existing_check_jes.contains(&chk.journal_entry_id) {
             continue;
         }
         let resolved_applied: Vec<String> = chk

@@ -925,13 +925,7 @@ pub(super) fn prepare_month_close(
         )));
     }
     let inv = crate::verify::check_inventory_for_close(ws)?;
-    if !inv.passed
-        && (inv.count > 0
-            || inv
-                .issues
-                .iter()
-                .any(|i| i.contains("Work order") || i.contains("GL WIP")))
-    {
+    if !inv.passed {
         return Err(ErpError::Validation(format!(
             "cannot close period {}: inventory or work-order WIP reconciliation failed ({})",
             period.key(),

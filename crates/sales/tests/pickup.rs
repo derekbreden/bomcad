@@ -1458,3 +1458,100 @@ fn a_staff_note_accepts_240_characters_and_cannot_inject_sales_notes() {
         json!({})
     );
 }
+
+#[test]
+fn a_multi_line_pickup_hold_reserves_and_settles_every_item_atomically() {
+    let shop = Shop::stocked(1);
+    shop.db
+        .with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &from_value::<ItemRecord>(json!({
+                    "id":"TUBE","company":"BIKES","sku":"TUBE","name":"700x28c Tube",
+                    "kind":"purchased","base_unit":"ea","standard_unit_cost_6dp":"4",
+                    "default_sell_price":"9"
+                }))?,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let company = CompanyCode::new("BIKES");
+    let policy = build_tenant_ledger_policy(&shop.db, &company, "stock").unwrap();
+    LedgerService::post_movement(
+        &*shop.db,
+        &shop.clerk,
+        &policy,
+        MovementRequest::goods_receipt_po(
+            "BIKES",
+            "SHOP",
+            "Counter",
+            "TUBE",
+            Qty::each(1),
+            Decimal::new(400, 2),
+            date(),
+            "PO-10",
+        ),
+    )
+    .unwrap();
+
+    // Multi-line hold where line 2 is short (qty 2 > 1 on hand) must fail with zero hold on LIGHT.
+    let short_hold: SalesOrderRecord = from_value(json!({
+        "id":"SO-SHORT", "company":"BIKES", "plant_id":"SHOP", "customer_id":"NELL",
+        "order_date":date(), "requested_date":date(), "status":"confirmed", "currency":"USD",
+        "payment_terms_days":0,
+        "lines":[
+            {"line_no":1, "item_id":"LIGHT","description":"Rear light", "qty_ordered":"1",
+             "unit":"ea", "unit_price":"24", "requested_date":date(),
+             "configuration_json":{"pickup_hold":{"tax_rate":"8.25"}}},
+            {"line_no":2, "item_id":"TUBE","description":"700x28c Tube", "qty_ordered":"2",
+             "unit":"ea", "unit_price":"9", "requested_date":date(),
+             "configuration_json":{"pickup_hold":{"tax_rate":"8.25"}}}
+        ]
+    }))
+    .unwrap();
+    assert!(shop.set_aside(short_hold).is_err());
+    assert_eq!(shop.count("so.created"), 0);
+
+    // Valid 2-line hold reserves BOTH LIGHT and TUBE atomically.
+    let two_line_hold: SalesOrderRecord = from_value(json!({
+        "id":"SO-1", "company":"BIKES", "plant_id":"SHOP", "customer_id":"NELL",
+        "order_date":date(), "requested_date":date(), "status":"confirmed", "currency":"USD",
+        "payment_terms_days":0,
+        "lines":[
+            {"line_no":1, "item_id":"LIGHT","description":"Rear light", "qty_ordered":"1",
+             "unit":"ea", "unit_price":"24", "requested_date":date(),
+             "configuration_json":{"pickup_hold":{"tax_rate":"8.25"}}},
+            {"line_no":2, "item_id":"TUBE","description":"700x28c Tube", "qty_ordered":"1",
+             "unit":"ea", "unit_price":"9", "requested_date":date(),
+             "configuration_json":{"pickup_hold":{"tax_rate":"8.25"}}}
+        ]
+    }))
+    .unwrap();
+    shop.set_aside(two_line_hold).unwrap();
+    assert!(shop.diagnostics().pickup.is_some());
+
+    // A walk-in buyer cannot grab the held TUBE while the 2-line hold is active.
+    let walkin_tube = json!({
+        "company":"BIKES", "receipt_id":"WALK-TUBE", "date":date(),
+        "part_id":"TUBE", "plant":"SHOP", "storage_location":"Counter",
+        "quantity":"1", "unit_price":"9", "currency":"USD", "tax_rate":"8.25",
+        "amount_paid":"9.74", "payment":"cash", "confirmed":true
+    });
+    assert!(shop.books("books.counter.sale", walkin_tube).is_err());
+
+    // Picking up the 2-line hold settles both items on one receipt ($24 + $9 = $33, 8.25% tax = $2.72 -> $35.72).
+    let pickup_both = json!({
+        "company":"BIKES", "receipt_id":"RCPT-MULTI", "date":date(),
+        "customer_id":"NELL", "line_no":1, "order_version":1,
+        "plant":"SHOP", "currency":"USD", "tax_rate":"8.25",
+        "amount_paid":"35.72", "payment":"card", "confirmed":true,
+        "lines":[
+            {"part_id":"LIGHT", "storage_location":"Counter", "quantity":"1", "unit_price":"24"},
+            {"part_id":"TUBE", "storage_location":"Counter", "quantity":"1", "unit_price":"9"}
+        ]
+    });
+    let paid: BooksInvoice = from_value(shop.pickup(pickup_both).unwrap().data).unwrap();
+    assert_eq!(paid.grand_total, Decimal::new(3572, 2));
+    assert_eq!(paid.lines.len(), 2);
+    assert_eq!(shop.stock(), Decimal::ZERO);
+}

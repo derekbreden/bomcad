@@ -1383,7 +1383,7 @@ fn gzip_decompress(gz: &[u8]) -> ErpResult<Vec<u8>> {
     Ok(out)
 }
 
-fn encode_tar_gz(files: &[(&str, &[u8])]) -> ErpResult<Vec<u8>> {
+pub(crate) fn encode_tar_gz(files: &[(&str, &[u8])]) -> ErpResult<Vec<u8>> {
     let tar = encode_ustar(files)?;
     Ok(gzip_compress_stored(&tar))
 }
@@ -1402,6 +1402,22 @@ fn decode_and_verify_backup_entries(
             "unsupported tenant backup format version {}",
             manifest.format_version
         )));
+    }
+    if !manifest.files_sha256.contains_key(TENANT_DB_FILENAME) {
+        return Err(ErpError::Validation(format!(
+            "backup manifest missing required SHA-256 checksum for '{TENANT_DB_FILENAME}'"
+        )));
+    }
+    for rel in extracted.keys() {
+        if rel == "manifest.json" {
+            continue;
+        }
+        validate_backup_entry_name(rel)?;
+        if !manifest.files_sha256.contains_key(rel) {
+            return Err(ErpError::Validation(format!(
+                "backup archive file '{rel}' is not covered by manifest.json files_sha256"
+            )));
+        }
     }
     for (rel, expected_sha) in &manifest.files_sha256 {
         validate_backup_entry_name(rel)?;
@@ -1437,7 +1453,7 @@ pub fn extract_verified_backup_sqlite(archive_bytes: &[u8]) -> ErpResult<Vec<u8>
     Ok(sqlite_bytes)
 }
 
-fn decode_tar_gz(gz_bytes: &[u8]) -> ErpResult<BTreeMap<String, Vec<u8>>> {
+pub(crate) fn decode_tar_gz(gz_bytes: &[u8]) -> ErpResult<BTreeMap<String, Vec<u8>>> {
     let tar = gzip_decompress(gz_bytes)?;
     decode_ustar(&tar)
 }

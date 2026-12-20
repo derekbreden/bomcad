@@ -382,24 +382,50 @@ pub(super) fn build_form_4136_fuel_csv(
     csv_into_string(wtr)
 }
 
-pub(super) fn gl_payroll_expense_total(
+fn is_payroll_tax_account_name(lower: &str) -> bool {
+    let has_word = |w: &str| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == w)
+    };
+    lower.contains("payroll tax")
+        || (lower.contains("payroll") && lower.contains("tax"))
+        || has_word("fica")
+        || has_word("futa")
+        || has_word("suta")
+}
+
+/// Splits GL payroll expenses into `(gross_wages, employer_payroll_taxes)` so payroll tax
+/// accounts (e.g. `6110 Payroll Taxes`) are never lumped into gross wages.
+pub(super) fn gl_payroll_expense_breakdown(
     catalog: &BTreeMap<AccountCode, BooksAccount>,
     is: &bomcad_finance::IncomeStatement,
-) -> Decimal {
-    is.account_balances
-        .iter()
-        .filter(|(code, amt)| {
-            !amt.is_zero()
-                && catalog.get(*code).is_some_and(|a| {
-                    a.account_type == AccountType::Expense
-                        && (a.role == AccountRole::Payroll
-                            || a.name.to_ascii_lowercase().contains("wage")
-                            || a.name.to_ascii_lowercase().contains("payroll")
-                            || a.name.to_ascii_lowercase().contains("salar"))
-                })
-        })
-        .map(|(_, amt)| *amt)
-        .sum()
+) -> (Decimal, Decimal) {
+    let mut wages = Decimal::ZERO;
+    let mut payroll_taxes = Decimal::ZERO;
+    for (code, amt) in &is.account_balances {
+        if amt.is_zero() {
+            continue;
+        }
+        let Some(a) = catalog.get(code) else {
+            continue;
+        };
+        if a.account_type != AccountType::Expense {
+            continue;
+        }
+        let lower = a.name.to_ascii_lowercase();
+        if is_payroll_tax_account_name(&lower) {
+            payroll_taxes += *amt;
+        } else if a.role == AccountRole::Payroll
+            || lower.contains("wage")
+            || lower.contains("payroll")
+            || lower.contains("salar")
+            || lower.contains("labor hired")
+        {
+            wages += *amt;
+        }
+    }
+    (wages, payroll_taxes)
 }
 
 pub(super) fn gl_debt_and_interest_totals(
@@ -447,30 +473,32 @@ pub(super) fn collect_cpa_review_exceptions(
 ) -> ErpResult<Vec<String>> {
     let mut exceptions = Vec::new();
 
-    // 1. Fixed assets & depreciation without an asset register.
+    let cent = Decimal::new(1, 2);
+
+    // 1. Fixed assets & depreciation without an asset register (or with partial register mismatch).
     let assets = list_fixed_assets(ws)?;
     let has_assets_in_period = assets.iter().any(|a| a.in_service_date <= to);
+    let fa_cost: Decimal = bs
+        .assets
+        .iter()
+        .filter(|(c, _)| {
+            c.as_str() == accounts::FIXED_ASSETS
+                || catalog.get(*c).is_some_and(|a| a.role == AccountRole::FixedAsset)
+        })
+        .map(|(_, v)| *v)
+        .sum();
+    let depr_exp: Decimal = is
+        .account_balances
+        .iter()
+        .filter(|(c, _)| {
+            catalog
+                .get(*c)
+                .is_some_and(|a| a.role == AccountRole::Depreciation)
+                || c.as_str() == accounts::DEPRECIATION_EXPENSE
+        })
+        .map(|(_, v)| *v)
+        .sum();
     if !has_assets_in_period {
-        let fa_cost: Decimal = bs
-            .assets
-            .iter()
-            .filter(|(c, _)| {
-                c.as_str() == accounts::FIXED_ASSETS
-                    || catalog.get(*c).is_some_and(|a| a.role == AccountRole::FixedAsset)
-            })
-            .map(|(_, v)| *v)
-            .sum();
-        let depr_exp: Decimal = is
-            .account_balances
-            .iter()
-            .filter(|(c, _)| {
-                catalog
-                    .get(*c)
-                    .is_some_and(|a| a.role == AccountRole::Depreciation)
-                    || c.as_str() == accounts::DEPRECIATION_EXPENSE
-            })
-            .map(|(_, v)| *v)
-            .sum();
         if !fa_cost.is_zero() || !depr_exp.is_zero() {
             exceptions.push(format!(
                 "GL fixed assets ({}) / depreciation ({}) lack supporting fixed-asset register records; 08_fixed_assets_depreciation.csv leaves in_service_date blank for CPA review",
@@ -478,41 +506,135 @@ pub(super) fn collect_cpa_review_exceptions(
                 fmt_money_2(depr_exp)
             ));
         }
+    } else {
+        let register_fa_cost: Decimal = assets
+            .iter()
+            .filter(|a| {
+                a.in_service_date <= to
+                    && !a.disposal.as_ref().is_some_and(|d| d.disposal_date <= to)
+            })
+            .map(|a| {
+                let future_partial: Decimal = a
+                    .partial_disposals
+                    .iter()
+                    .filter(|d| d.disposal_date > to)
+                    .map(|d| d.cost_basis)
+                    .sum();
+                a.cost_basis + future_partial
+            })
+            .sum();
+        if (fa_cost - register_fa_cost).abs() > cent {
+            exceptions.push(format!(
+                "GL fixed assets ({}) differ from fixed-asset register cost basis ({}) by {}; reconcile unregistered or partially registered assets in 08_fixed_assets_depreciation.csv",
+                fmt_money_2(fa_cost),
+                fmt_money_2(register_fa_cost),
+                fmt_money_2(fa_cost - register_fa_cost)
+            ));
+        }
     }
 
-    // 2. Payroll / wages in GL without payroll register batches.
-    let gl_wages = gl_payroll_expense_total(catalog, is);
-    if !gl_wages.is_zero() {
+    // 2. Payroll / wages / employer payroll taxes in GL vs payroll register batches.
+    let (gl_wages, gl_payroll_taxes) = gl_payroll_expense_breakdown(catalog, is);
+    if !gl_wages.is_zero() || !gl_payroll_taxes.is_zero() {
+        let mut reversed_je_ids: BTreeSet<String> = BTreeSet::new();
+        for ev in ws.store().query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("journal".to_string()),
+            event_type: Some("journal.reversed".to_string()),
+            ..Default::default()
+        })? {
+            if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload)
+                && let Some(orig) = je.reverses_entry_id
+            {
+                reversed_je_ids.insert(orig);
+            }
+        }
         let pr_events = ws.store().query(&EventFilter {
             company: Some(ws.company().clone()),
             aggregate_type: Some("books_payroll".to_string()),
             event_type: Some("books.payroll_imported".to_string()),
             ..Default::default()
         })?;
-        let has_batch_in_period = pr_events.iter().any(|ev| {
+        let mut batch_count = 0usize;
+        let mut reg_gross = Decimal::ZERO;
+        let mut reg_emp_tax = Decimal::ZERO;
+        for ev in pr_events {
             let d = ev.occurred_at.date_naive();
-            d >= from && d <= to
-        });
-        if !has_batch_in_period {
+            if d < from || d > to {
+                continue;
+            }
+            if let Ok(b) = serde_json::from_value::<PayrollImportSummary>(ev.payload) {
+                if reversed_je_ids.contains(&b.payroll_journal_id) {
+                    continue;
+                }
+                batch_count += 1;
+                reg_gross += b.total_gross_wages;
+                reg_emp_tax += b.total_employer_taxes;
+            }
+        }
+        if batch_count == 0 {
             exceptions.push(format!(
-                "GL payroll/wages expense ({}) has no supporting payroll register batches for {from}..{to}; reconcile 13_form_943_payroll_summary.csv against Form 941/943 filings",
-                fmt_money_2(gl_wages)
+                "GL payroll wages ({}) / employer payroll taxes ({}) have no supporting payroll register batches for {from}..{to}; reconcile 13_form_943_payroll_summary.csv against Form 941/943 filings",
+                fmt_money_2(gl_wages),
+                fmt_money_2(gl_payroll_taxes)
+            ));
+        } else if (gl_wages - reg_gross).abs() > cent
+            || (gl_payroll_taxes - reg_emp_tax).abs() > cent
+        {
+            exceptions.push(format!(
+                "GL payroll wages ({}) / employer payroll taxes ({}) differ from payroll register batches ({} / {}) for {from}..{to}; reconcile 13_form_943_payroll_summary.csv against Form 941/943 filings",
+                fmt_money_2(gl_wages),
+                fmt_money_2(gl_payroll_taxes),
+                fmt_money_2(reg_gross),
+                fmt_money_2(reg_emp_tax)
             ));
         }
     }
 
-    // 3. Debt / loan payable or interest in GL without registered loans.
+    // 3. Debt / loan payable or interest in GL vs registered loans.
     let (gl_loan_bal, gl_interest) = gl_debt_and_interest_totals(catalog, bs, is);
-    if (!gl_loan_bal.is_zero() || !gl_interest.is_zero())
-        && loan_summaries(ws)?
+    if !gl_loan_bal.is_zero() || !gl_interest.is_zero() {
+        let active_loans: Vec<_> = loan_summaries(ws)?
             .into_iter()
-            .all(|l| l.loan.origination_date > to)
-    {
-        exceptions.push(format!(
-            "GL debt balance ({}) / interest expense ({}) have no supporting loan register records; attach lender statements to 14_loan_loc_interest_schedule.csv",
-            fmt_money_2(gl_loan_bal),
-            fmt_money_2(gl_interest)
-        ));
+            .filter(|l| l.loan.origination_date <= to)
+            .collect();
+        if active_loans.is_empty() {
+            exceptions.push(format!(
+                "GL debt balance ({}) / interest expense ({}) have no supporting loan register records; attach lender statements to 14_loan_loc_interest_schedule.csv",
+                fmt_money_2(gl_loan_bal),
+                fmt_money_2(gl_interest)
+            ));
+        } else {
+            let all_draws = list_loan_draws(ws, None, None)?;
+            let all_payments = list_loan_payments(ws, None, None)?;
+            let ccy = ws.currency();
+            let reg_loan_bal: Decimal = active_loans
+                .iter()
+                .map(|summary| {
+                    let loan = &summary.loan;
+                    let cum_draws_to: Decimal = all_draws
+                        .iter()
+                        .filter(|d| d.loan_id == loan.loan_id && d.date <= to)
+                        .map(|d| d.amount)
+                        .sum();
+                    let cum_principal_to: Decimal = all_payments
+                        .iter()
+                        .filter(|p| p.loan_id == loan.loan_id && p.date <= to)
+                        .map(|p| p.principal_amount)
+                        .sum();
+                    round_ccy(loan.original_principal + cum_draws_to - cum_principal_to, ccy)
+                        .max(Decimal::ZERO)
+                })
+                .sum();
+            if (gl_loan_bal - reg_loan_bal).abs() > cent {
+                exceptions.push(format!(
+                    "GL debt balance ({}) differs from registered loan principal ({}) by {}; reconcile unregistered loans in 14_loan_loc_interest_schedule.csv",
+                    fmt_money_2(gl_loan_bal),
+                    fmt_money_2(reg_loan_bal),
+                    fmt_money_2(gl_loan_bal - reg_loan_bal)
+                ));
+            }
+        }
     }
 
     // 4. Farm accounts mapped onto Schedule F without an explicit tax_line_hint.
@@ -523,7 +645,7 @@ pub(super) fn collect_cpa_review_exceptions(
             }
             if let Some(acct) = catalog.get(code)
                 && acct.tax_line_hint.as_deref().map(str::trim).unwrap_or("").is_empty()
-                && farm_template_hint(code.as_str()).is_none()
+                && !crate::reports::account_matches_farm_template(acct)
             {
                 exceptions.push(format!(
                     "Account {} ({}) has balance {} and no explicit tax_line_hint; Schedule F placement was inferred by account name/role and requires CPA confirmation",
@@ -652,17 +774,37 @@ pub(super) fn build_form_943_payroll_csv(
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
-    let gl_wages = gl_payroll_expense_total(catalog, is);
-    if form_941_count == 0 && form_943_count == 0 && !gl_wages.is_zero() {
+    let (gl_wages, gl_payroll_taxes) = gl_payroll_expense_breakdown(catalog, is);
+    let cent = Decimal::new(1, 2);
+    if form_941_count == 0
+        && form_943_count == 0
+        && (!gl_wages.is_zero() || !gl_payroll_taxes.is_zero())
+    {
         wtr.write_record([
             "unreconciled_gl_balance",
             "GL-PAYROLL",
             "UNRECONCILED",
-            "GL wages posted without payroll register — reconcile against 941/943 filings",
+            "GL wages/payroll taxes posted without payroll register — reconcile against 941/943 filings",
             &fmt_money_2(gl_wages),
             "",
             "",
+            &fmt_money_2(gl_payroll_taxes),
             "",
+            "",
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    } else if (form_941_count > 0 || form_943_count > 0)
+        && ((gl_wages - total_gross).abs() > cent || (gl_payroll_taxes - total_emp_tax).abs() > cent)
+    {
+        wtr.write_record([
+            "unreconciled_gl_variance",
+            "GL-PAYROLL-DIFF",
+            "UNRECONCILED",
+            "GL payroll exceeds/differs from payroll register batches — reconcile against 941/943 filings",
+            &fmt_money_2(gl_wages - total_gross),
+            "",
+            "",
+            &fmt_money_2(gl_payroll_taxes - total_emp_tax),
             "",
             "",
         ])
@@ -703,6 +845,7 @@ pub(super) fn build_loan_loc_interest_csv(
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
     let mut has_registered_loans = false;
+    let mut total_registered_ending_principal = Decimal::ZERO;
     for summary in loans.into_iter().filter(|l| l.loan.origination_date <= to) {
         has_registered_loans = true;
         let loan = summary.loan;
@@ -750,6 +893,7 @@ pub(super) fn build_loan_loc_interest_csv(
         let ending_principal =
             round_ccy(loan.original_principal + cum_draws_to - cum_principal_to, ccy)
                 .max(Decimal::ZERO);
+        total_registered_ending_principal += ending_principal;
         let status_as_of = if !pending.is_empty() {
             "review_payment"
         } else if loan.loan_kind == LoanKind::TermLoan && ending_principal.is_zero() {
@@ -779,6 +923,7 @@ pub(super) fn build_loan_loc_interest_csv(
     }
 
     let (gl_loan_bal, gl_interest) = gl_debt_and_interest_totals(catalog, bs, is);
+    let cent = Decimal::new(1, 2);
     if !has_registered_loans && (!gl_loan_bal.is_zero() || !gl_interest.is_zero()) {
         wtr.write_record([
             "GL-UNRECONCILED",
@@ -792,6 +937,22 @@ pub(super) fn build_loan_loc_interest_csv(
             &fmt_money_2(gl_interest),
             &fmt_money_2(gl_loan_bal),
             "unreconciled_no_register",
+            "",
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    } else if has_registered_loans && (gl_loan_bal - total_registered_ending_principal).abs() > cent {
+        wtr.write_record([
+            "GL-UNRECONCILED-DIFF",
+            "unreconciled_gl_variance",
+            "GL debt balance differs from registered loan principal — reconcile unregistered loans",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            &fmt_money_2(gl_loan_bal - total_registered_ending_principal),
+            "unreconciled_partial_register",
             "",
         ])
         .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;

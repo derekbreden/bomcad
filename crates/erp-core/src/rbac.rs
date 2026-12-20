@@ -70,6 +70,9 @@ pub enum Permission {
     /// Explicitly decoupled from `PostStock` so QA cannot ship/receive inventory and
     /// Warehouse/ShopFloor cannot issue MRB concessions or close CAPAs.
     ManageQuality,
+    /// Read company financial statements, general ledger, bank statements, AP/bills, and attachments.
+    /// Separated from `ReadAll` so counter cashiers and shop-floor staff cannot view owner earnings or bank activity.
+    ReadFinancials,
     /// Sensitive financial & statutory exports: CPA ZIP, 1099-IRIS/TINs, Payroll summaries.
     ExportFinancials,
     /// Legacy broad master-data permission reserved exclusively for `Role::Admin`.
@@ -98,6 +101,7 @@ impl fmt::Display for Permission {
             Self::ManageProcurementMaster => "manage_procurement_master",
             Self::ManageFinanceMaster => "manage_finance_master",
             Self::ManageQuality => "manage_quality",
+            Self::ReadFinancials => "read_financials",
             Self::ExportFinancials => "export_financials",
             Self::ManageMasterData => "manage_master_data",
             Self::RunSimulation => "run_simulation",
@@ -129,6 +133,7 @@ impl Role {
                 ManageProcurementMaster,
                 ManageFinanceMaster,
                 ManageQuality,
+                ReadFinancials,
                 ExportFinancials,
                 ManageMasterData,
                 RunSimulation,
@@ -183,13 +188,14 @@ impl Role {
                 CollectPayment,
                 WriteSales,
                 ManageFinanceMaster,
+                ReadFinancials,
                 ExportFinancials,
             ],
             Role::QualityInspector => &[ReadAll, WriteDraft, ManageQuality],
-            Role::Auditor => &[ReadAll, ExportFinancials, RunSimulation],
+            Role::Auditor => &[ReadAll, ReadFinancials, ExportFinancials, RunSimulation],
             // Agents can inspect, draft, configure, and simulate freely; posting, financial
             // exports, quality disposition, and approvals require a human actor.
-            Role::Agent => &[ReadAll, WriteDraft, ConfigureQuote, RunSimulation],
+            Role::Agent => &[ReadAll, ReadFinancials, WriteDraft, ConfigureQuote, RunSimulation],
         }
     }
 }
@@ -500,6 +506,9 @@ mod tests {
         assert!(!auditor.can_write_draft && !auditor.can_post_journal && !auditor.can_post_stock);
 
         let cashier = capabilities_for_actor(&actor_with(Role::Cashier), false);
+        assert!(!actor_with(Role::Cashier).has_permission(Permission::ReadFinancials));
+        assert!(actor_with(Role::Accountant).has_permission(Permission::ReadFinancials));
+        assert!(actor_with(Role::Auditor).has_permission(Permission::ReadFinancials));
         assert!(
             cashier.can_write_sales
                 && cashier.can_post_stock

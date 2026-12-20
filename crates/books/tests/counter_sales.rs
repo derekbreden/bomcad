@@ -841,6 +841,16 @@ fn posting_requires_a_human_with_sales_stock_and_accounting_access_at_this_locat
                 "description": "Arbitrary credit without receipt"
             }),
         ),
+        ("books.statements.list", json!({ "company": "BIKES" })),
+        (
+            "books.reports.statements",
+            json!({ "company": "BIKES", "from": "2026-01-01", "to": "2026-12-31" }),
+        ),
+        ("books.journal.list", json!({ "company": "BIKES" })),
+        ("books.reconcile.status", json!({ "company": "BIKES", "account_code": "1100", "cutoff_date": "2026-04-03" })),
+        ("books.accounts.list", json!({ "company": "BIKES" })),
+        ("books.bills.list", json!({ "company": "BIKES" })),
+        ("books.attachments.read", json!({ "company": "BIKES", "attachment_id": "ATT-1" })),
     ] {
         let err = execute_books_op(&shop.db, shop.dir.path(), cashier_caller, op, body)
             .expect_err(&format!("Role::Cashier must be blocked from {op}"));

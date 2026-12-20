@@ -152,9 +152,7 @@ pub fn build_accountant_zip_bytes_extended(
     let blocking_failures: Vec<String> = verification
         .checks
         .iter()
-        .filter(|c| {
-            !c.passed && (!(c.id == "inventory" || c.id == "subledgers") || c.count > 0)
-        })
+        .filter(|c| !c.passed)
         .map(|c| {
             let first = c.issues.first().map(String::as_str).unwrap_or(&c.summary);
             format!("{}: {}", c.label, first)
@@ -663,11 +661,11 @@ pub fn import_cpa_adjusting_entries_csv_with_options(
                     })
                     .collect();
                 rows.sort();
-                (je.posting_date, rows)
+                (je.posting_date, je.period, rows)
             };
             if canon(&existing.entry) != canon(&entry) {
                 return Err(ErpError::Validation(format!(
-                    "CPA adjustment '{}' already exists with different date, accounts, or amounts; use a new EntryRef or reversing entry instead of overwriting",
+                    "CPA adjustment '{}' already exists with different date, period, accounts, or amounts; use a new EntryRef or reversing entry instead of overwriting",
                     entry.id
                 )));
             }

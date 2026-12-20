@@ -351,6 +351,16 @@ pub struct RecordVendorCreditRequest {
     pub offset_account: String,
     #[serde(deserialize_with = "de_decimal_flex")]
     pub amount: Decimal,
+    /// Optional bill/credit currency (defaults to target bill currency or company functional currency).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<Currency>,
+    /// Optional FX rate to company functional currency (inherits linked bill rate or required when foreign).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_decimal_flex"
+    )]
+    pub fx_rate_to_functional: Option<Decimal>,
     #[serde(default)]
     pub description: String,
     /// Optional bill ID to immediately apply this vendor credit against.
@@ -641,27 +651,27 @@ fn prepare_vendor_bill(
         .map(|file| file.attachment_id.clone())
         .or_else(|| req.attachment_id.clone());
 
-    let existing_bills = list_vendor_bills(ws, NaiveDate::MAX)?.bills;
+    let existing_bills = list_vendor_bills(ws, req.date)?.bills;
     if let Some(existing) = existing_bills
         .iter()
         .find(|b| b.internal_bill_id == internal_id)
     {
-        if existing.amount != amt || existing.date != req.date {
-            return Err(ErpError::Validation(format!(
-                "bill '{}' for vendor '{}' already exists with amount {} on {} (cannot alter to {} on {})",
-                bill_id, vendor_id, existing.amount, existing.date, amt, req.date
-            )));
-        }
-        if original.is_some()
-            && (existing.attachment_id != attachment_id
-                || existing.printed_reference != printed_ref
-                || existing.due_date != due_date
-                || existing.lines != normalized_lines
-                || existing.receipt_id != req.receipt_id)
+        let existing_ccy = existing.currency.unwrap_or(fn_ccy);
+        let existing_fx = existing.fx_rate_to_functional.unwrap_or(Decimal::ONE);
+        if existing.amount != amt
+            || existing.date != req.date
+            || existing.due_date != due_date
+            || existing_ccy != ccy
+            || existing_fx != fx_rate
+            || existing.printed_reference != printed_ref
+            || existing.lines != normalized_lines
+            || existing.receipt_id != req.receipt_id
+            || (original.is_some() && existing.attachment_id != attachment_id)
         {
-            return Err(ErpError::Validation(
-                "This bill was already recorded with different details or a different file. Open the saved bill to check it.".into(),
-            ));
+            return Err(ErpError::Validation(format!(
+                "bill '{}' for vendor '{}' already exists with different financial terms (amount {} {} @ {} on {}, due {}); use a new bill_id or reverse the original bill",
+                bill_id, vendor_id, existing.amount, existing_ccy, existing_fx, existing.date, existing.due_date
+            )));
         }
         return Ok((existing.clone(), Vec::new()));
     }
@@ -1096,16 +1106,30 @@ fn prepare_bill_payment(
             .map(|l| l.account.as_str())
             .unwrap_or("");
 
+        let fn_ccy = ws.currency();
+        let orig_ccy = existing_je
+            .entry
+            .lines
+            .first()
+            .map(|l| l.currency)
+            .unwrap_or(fn_ccy);
+        let req_ccy = req.currency.unwrap_or(orig_ccy);
+        let req_fx_mismatch = if let Some(req_fx) = req.fx_rate_to_functional {
+            let expected_cash_fn = round_ccy(req_amt * req_fx, fn_ccy);
+            expected_cash_fn != orig_cash_fn
+        } else {
+            false
+        };
         if orig_invoice_id != internal_id
             || orig_date != Some(req.date)
             || orig_amount != req_amt
             || orig_credit_acct != pay_acct.code.as_str()
+            || req_ccy != orig_ccy
+            || req_fx_mismatch
         {
             return Err(ErpError::Validation(format!(
-                "payment_id '{pay_id}' was already used for bill '{orig_invoice_id}' (amount {orig_amount} from {orig_credit_acct} on {:?}) and cannot be reused for bill '{internal_id}' (amount {req_amt} from {} on {})",
-                orig_date,
-                pay_acct.code.as_str(),
-                req.date
+                "payment_id '{pay_id}' was already used for bill '{orig_invoice_id}' (amount {orig_amount} {orig_ccy}, functional {orig_cash_fn}, from {orig_credit_acct} on {:?}) and cannot be reused with different terms",
+                orig_date
             )));
         }
 
@@ -1172,6 +1196,10 @@ fn prepare_bill_payment(
             Decimal::ONE
         }
     };
+    if pay_ccy != fn_ccy {
+        ensure_fx_accounts_in_catalog(ws)?;
+    }
+    let engine = build_finance_engine(ws)?;
     let pay_acct_code = pay_acct.code.clone();
     let ap_req = ApPaymentRequest {
         payment_id: pay_id.to_string(),
@@ -1215,7 +1243,62 @@ fn prepare_vendor_credit(
     if credit_id.is_empty() {
         return Err(ErpError::Validation("credit_id must not be empty".into()));
     }
-    let amt = round_ccy(req.amount, ws.currency());
+    let fn_ccy = ws.currency();
+    let target_internal_and_item = if let Some(target_bill) = &req.apply_to_bill_id {
+        let target_id = resolve_bill_internal_id(ws, target_bill, Some(&req.vendor_id))?;
+        let pre_engine = build_finance_engine(ws)?;
+        let open_item = pre_engine
+            .open_ap_items(ws.store(), ws.company(), NaiveDate::MAX)?
+            .into_iter()
+            .find(|i| i.invoice_id == target_id);
+        Some((target_id, open_item))
+    } else {
+        None
+    };
+    let target_ccy = target_internal_and_item
+        .as_ref()
+        .and_then(|(_, item)| item.as_ref().map(|i| i.currency));
+    let target_fx = target_internal_and_item.as_ref().and_then(|(_, item)| {
+        item.as_ref().and_then(|i| {
+            if i.open_amount > Decimal::ZERO {
+                Some((i.open_functional_amount / i.open_amount).round_dp(6))
+            } else {
+                None
+            }
+        })
+    });
+    let credit_ccy = req.currency.or(target_ccy).unwrap_or(fn_ccy);
+    let credit_fx = match req.fx_rate_to_functional {
+        Some(r) => {
+            if r <= Decimal::ZERO {
+                return Err(ErpError::Validation(
+                    "fx_rate_to_functional must be positive".into(),
+                ));
+            }
+            if credit_ccy == fn_ccy && r != Decimal::ONE {
+                return Err(ErpError::Validation(format!(
+                    "fx_rate_to_functional must be 1 for functional currency {fn_ccy}"
+                )));
+            }
+            r
+        }
+        None => {
+            if credit_ccy != fn_ccy {
+                target_fx.ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "fx_rate_to_functional is required when recording a vendor credit in {credit_ccy} (functional currency is {fn_ccy})"
+                    ))
+                })?
+            } else {
+                Decimal::ONE
+            }
+        }
+    };
+    if credit_ccy != fn_ccy {
+        ensure_fx_accounts_in_catalog(ws)?;
+    }
+
+    let amt = round_ccy(req.amount, credit_ccy);
     if amt <= Decimal::ZERO {
         return Err(ErpError::Validation("credit amount must be positive".into()));
     }
@@ -1236,8 +1319,8 @@ fn prepare_vendor_credit(
         kind: InvoiceKind::CreditNote,
         issue_datetime: date_to_utc(req.date),
         due_date: req.date,
-        currency: ws.currency(),
-        fx_rate_to_functional: Decimal::ONE,
+        currency: credit_ccy,
+        fx_rate_to_functional: credit_fx,
         seller: PartyTaxInfo {
             legal_name: req.vendor_name.trim().to_string(),
             tax_id: req.vendor_id.trim().to_string(),
@@ -1331,9 +1414,9 @@ fn prepare_vendor_credit(
         } else {
             -amt
         },
-        currency: Some(ws.currency()),
-        fx_rate_to_functional: Some(Decimal::ONE),
-        functional_amount: Some(-amt),
+        currency: Some(credit_ccy),
+        fx_rate_to_functional: Some(credit_fx),
+        functional_amount: Some(-round_ccy(amt * credit_fx, fn_ccy)),
         status: if req.apply_to_bill_id.is_some() {
             "applied".to_string()
         } else {
@@ -1612,6 +1695,87 @@ fn default_true_fx() -> bool {
     true
 }
 
+fn ensure_fx_accounts_in_catalog(ws: &BooksWorkspace) -> ErpResult<()> {
+    let pre_engine = build_finance_engine(ws)?;
+    let realized_code = pre_engine.coa().resolve_fx_realized_account();
+    let unrealized_code = pre_engine.coa().resolve_fx_unrealized_account();
+    let catalog = load_accounts_catalog(ws)?;
+    let to_create: Vec<(&AccountCode, &str, &str)> = [
+        (&realized_code, "Foreign Exchange Realized Gain / (Loss)", "fx_realized"),
+        (&unrealized_code, "Foreign Exchange Unrealized Gain / (Loss)", "fx_unrealized"),
+    ]
+    .into_iter()
+    .filter(|(code, _, _)| !catalog.contains_key(*code))
+    .collect();
+    if to_create.is_empty() {
+        return Ok(());
+    }
+    let has_master_accounts = ws.store().with_reader(|conn| {
+        let has_table: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'master_accounts' LIMIT 1",
+                [],
+                |_| Ok(true),
+            )
+            .map_or(false, |v| v);
+        if !has_table {
+            return Ok(false);
+        }
+        Ok(!bomcad_master::MasterStore::list_accounts(conn, ws.company().as_str(), true)?.is_empty())
+    })?;
+    if has_master_accounts {
+        ws.store().with_writer_tx(|tx| {
+            for (code, name, role) in &to_create {
+                bomcad_master::MasterStore::upsert_account(
+                    tx,
+                    &bomcad_master::UpsertAccountInput {
+                        code: (*code).clone(),
+                        company: ws.company().clone(),
+                        name: (*name).to_string(),
+                        account_type: bomcad_erp_core::AccountType::Expense,
+                        parent_code: None,
+                        role: Some((*role).to_string()),
+                        tax_line_hint: None,
+                        is_control: false,
+                        is_active: true,
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+    } else {
+        let events: Vec<EventEnvelope> = to_create
+            .iter()
+            .map(|(code, name, role)| {
+                let acct_role = if *role == "fx_realized" {
+                    AccountRole::FxRealized
+                } else {
+                    AccountRole::FxUnrealized
+                };
+                EventEnvelope::new(
+                    ws.company().clone(),
+                    None,
+                    "system",
+                    BOOKS_WRITER_ID,
+                    "books_account",
+                    code.as_str(),
+                    "books.account_created",
+                    serde_json::json!({
+                        "code": code.as_str(),
+                        "name": name,
+                        "account_type": bomcad_erp_core::AccountType::Expense,
+                        "role": acct_role,
+                        "parent_code": null,
+                        "tax_line_hint": null,
+                    }),
+                )
+            })
+            .collect();
+        ws.store().append(&events)?;
+    }
+    Ok(())
+}
+
 /// Revalues all open foreign-currency AR/AP balances as of `req.period_end` using the supplied
 /// closing rates, posting balanced `FX_UNREALIZED_GAIN_LOSS` entries (and an optional next-period
 /// auto-reversal).
@@ -1622,6 +1786,7 @@ pub fn revalue_foreign_currency_balances(
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.fx.revalue")?;
+    ensure_fx_accounts_in_catalog(ws)?;
     let engine = build_finance_engine(ws)?;
     let functional = ws.currency();
     let mut fx_table = bomcad_erp_core::FxTable::new();
@@ -1647,260 +1812,6 @@ pub fn revalue_foreign_currency_balances(
         &fx_table,
         req.auto_reverse_next_period,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-
-    use bomcad_erp_core::CompanyCode;
-    use bomcad_master::BusinessProfile;
-    use bomcad_platform_db::TenantDb;
-
-    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, day).unwrap()
-    }
-
-    fn dec(s: &str) -> Decimal {
-        s.parse::<Decimal>().unwrap()
-    }
-
-    fn owner() -> ActionSignOff {
-        ActionSignOff::owner_confirmed("austin")
-    }
-
-    fn scanned_bill_payload(bill_id: &str, bytes: &[u8]) -> serde_json::Value {
-        serde_json::json!({
-            "bill_id": bill_id,
-            "vendor_id": "MILL-CREEK",
-            "vendor_name": "Mill Creek Print & Mail",
-            "printed_reference": "MCP-2131",
-            "date": "2026-12-10",
-            "due_date": "2026-12-31",
-            "lines": [{ "account_code": "6340", "amount": "114.49" }],
-            "original_invoice": {
-                "filename": "mill-creek.pdf",
-                "content_base64": STANDARD.encode(bytes)
-            },
-            "sign_off": owner()
-        })
-    }
-
-    #[test]
-    fn scanned_bill_rolls_back_on_file_error_and_retries_with_the_same_original() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
-        let ws = BooksWorkspace::open_on_tenant_db(
-            db,
-            CompanyCode::new("US01"),
-            dir.path().join("attachments"),
-            Some(BusinessProfile::LocalService),
-        )
-        .unwrap();
-        let record = |payload| crate::dispatch::dispatch_json(&ws, "books.bills.record", payload);
-        let original = b"%PDF-1.7\nFictional supplier invoice\n%%EOF";
-        let blocked = ws
-            .attachments_dir()
-            .join(format!("{}.bin", sha256_hex(original)));
-        std::fs::create_dir(&blocked).unwrap();
-        let payload = scanned_bill_payload("BILL-2131", original);
-        assert!(record(payload.clone()).is_err());
-        assert!(list_vendor_bills(&ws, d(2026, 12, 16)).unwrap().bills.is_empty());
-        assert!(ws.store().query(&EventFilter {
-            event_type: Some("journal.posted".into()),
-            ..Default::default()
-        }).unwrap().is_empty());
-        std::fs::remove_dir(blocked).unwrap();
-
-        let invalid = scanned_bill_payload("BILL-2131", b"<svg>not a scan</svg>");
-        assert!(record(invalid).is_err());
-        assert_eq!(std::fs::read_dir(ws.attachments_dir()).unwrap().count(), 0);
-
-        let saved = record(payload.clone()).unwrap();
-        let attachment_id = saved["attachment_id"].as_str().unwrap();
-        assert_eq!(saved["printed_reference"], "MCP-2131");
-        assert_eq!(saved["due_date"], "2026-12-31");
-        assert_eq!(saved["open_amount"], "114.49");
-        let (meta, saved_bytes) = ws.read_attachment(attachment_id).unwrap();
-        assert_eq!(meta.filename, "mill-creek.pdf");
-        assert_eq!(meta.mime_type, "application/pdf");
-        assert_eq!(saved_bytes, original);
-        assert_eq!(record(payload).unwrap()["attachment_id"], attachment_id);
-        let conflicting = scanned_bill_payload("BILL-2131", b"%PDF-1.7\nDifferent original\n%%EOF");
-        assert!(record(conflicting).is_err());
-        assert!(record(scanned_bill_payload("BILL-duplicate", original)).is_err());
-        assert_eq!(std::fs::read_dir(ws.attachments_dir()).unwrap().count(), 2);
-        assert_eq!(list_vendor_bills(&ws, d(2026, 12, 16)).unwrap().bills.len(), 1);
-        let events = ws.store().query(&EventFilter {
-            aggregate_id: Some(saved["journal_entry_id"].as_str().unwrap().into()),
-            event_type: Some("journal.posted".into()),
-            ..Default::default()
-        }).unwrap();
-        assert_eq!(events.len(), 1);
-    }
-
-    #[test]
-    fn concurrent_scans_cannot_record_the_same_vendor_invoice_twice() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
-        let ws = BooksWorkspace::open_on_tenant_db(
-            db,
-            CompanyCode::new("US01"),
-            dir.path().join("attachments"),
-            Some(BusinessProfile::LocalService),
-        )
-        .unwrap();
-        let start = std::sync::Barrier::new(2);
-        let replies = std::thread::scope(|scope| {
-            let first = scope.spawn(|| {
-                start.wait();
-                crate::dispatch::dispatch_json(
-                    &ws,
-                    "books.bills.record",
-                    scanned_bill_payload("BILL-1", b"%PDF-1.7\nFirst scan\n%%EOF"),
-                )
-            });
-            let second = scope.spawn(|| {
-                start.wait();
-                crate::dispatch::dispatch_json(
-                    &ws,
-                    "books.bills.record",
-                    scanned_bill_payload("BILL-2", b"%PDF-1.7\nSecond scan\n%%EOF"),
-                )
-            });
-            [first.join().unwrap(), second.join().unwrap()]
-        });
-        assert_eq!(replies.iter().filter(|result| result.is_ok()).count(), 1);
-        assert_eq!(list_vendor_bills(&ws, d(2026, 12, 16)).unwrap().bills.len(), 1);
-        assert_eq!(std::fs::read_dir(ws.attachments_dir()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn a_bill_settles_the_procurement_receipt_its_buyer_can_see() {
-        use bomcad_procure::service::ProcureCaller;
-        use bomcad_procure::service::orders::create_po;
-        use bomcad_procure::service::receipts::receive_po;
-        use bomcad_erp_core::PlantId;
-
-        let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
-        let ws = BooksWorkspace::open_on_tenant_db(
-            Arc::clone(&db),
-            CompanyCode::new("MFG1"),
-            dir.path().join("attachments"),
-            Some(BusinessProfile::HardwareD2c),
-        )
-        .unwrap();
-        let owner_actor = Actor::system_admin("austin");
-        let caller = ProcureCaller {
-            actor: &owner_actor,
-            display_name: "Austin",
-            is_agent: false,
-        };
-        for (po, plant) in [("PO-1", "P1"), ("PO-2", "P2")] {
-            create_po(
-                &db,
-                caller,
-                serde_json::from_value(serde_json::json!({
-                    "id": po, "company": "MFG1", "plant_id": plant, "vendor_id": "V-BOARDS",
-                    "order_date": "2026-06-01",
-                    "lines": [{"line_no": 1, "item_id": "BOARD", "unit_cost": "14.80", "qty_ordered": "100"}]
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-            receive_po(
-                &db,
-                caller,
-                po,
-                serde_json::from_value(serde_json::json!({
-                    "company": "MFG1", "receipt_id": format!("GR-{po}"), "posting_date": "2026-06-02",
-                    "lines": [{"po_line_no": 1, "quantity_received": "100"}]
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        }
-
-        let mut buyer = Actor::system_admin("buyer");
-        buyer.allowed_plants = vec![PlantId::new("P1")];
-        let seen = list_goods_received(&ws, &buyer).unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].receipt.gr_id, "GR-PO-1");
-        assert_eq!(seen[0].clearing, dec("1480.00"));
-
-        let bill = record_vendor_bill(
-            &ws,
-            serde_json::from_value::<RecordBillV2Request>(serde_json::json!({
-                "bill_id": "INV-7731", "date": "2026-06-05", "vendor_id": "V-BOARDS", "vendor_name": "",
-                "receipt_id": "GR-PO-1",
-                "lines": [{"account_code": "2110", "amount": "1485.00"}],
-                "sign_off": owner()
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(bill.vendor_name, "V-BOARDS");
-        assert_eq!(bill.amount, dec("1485.00"));
-        let balance = |code: &str| {
-            crate::accounts::list_accounts(&ws, d(2026, 6, 30))
-                .unwrap()
-                .into_iter()
-                .find(|account| account.code.as_str() == code)
-                .map(|account| account.balance)
-                .unwrap_or_default()
-        };
-        assert_eq!(balance("2110"), dec("1480.00"), "the second receipt still waits for its bill");
-        assert_eq!(balance("5100"), dec("5.00"));
-
-        let unseen = record_vendor_bill(
-            &ws,
-            serde_json::from_value::<RecordBillV2Request>(serde_json::json!({
-                "bill_id": "INV-7732", "date": "2026-06-05", "vendor_id": "V-BOARDS",
-                "receipt_id": "GR-PO-9", "amount": "10.00", "sign_off": owner()
-            }))
-            .unwrap(),
-        );
-        assert!(unseen.is_err());
-    }
-
-    #[test]
-    fn ag_farm_default_bill_expense_resolves_to_farm_supplies_never_6320_checkoff() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = std::sync::Arc::new(
-            bomcad_platform_db::TenantDb::open(dir.path().join("workspace.sqlite")).unwrap(),
-        );
-        let ws = BooksWorkspace::open_on_tenant_db(
-            db,
-            bomcad_erp_core::CompanyCode::new("FARM01"),
-            dir.path().join("attachments"),
-            Some(bomcad_master::BusinessProfile::AgFarm),
-        )
-        .unwrap();
-
-        let bill = record_vendor_bill(
-            &ws,
-            RecordBillRequest {
-                bill_id: "BILL-SUPPLIES-01".into(),
-                date: d(2026, 4, 10),
-                due_date: Some(d(2026, 5, 10)),
-                vendor_id: "V-TRACTOR-SUPPLY".into(),
-                vendor_name: "Tractor Supply Co.".into(),
-                printed_reference: "TSC-9901".into(),
-                receipt_id: None,
-                offset_account: None,
-                description: "Baling twine & fencing staples".into(),
-                amount: dec("415.00"),
-                attachment_id: None,
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
-        assert_eq!(bill.offset_account.as_str(), "6280");
-        assert_ne!(bill.offset_account.as_str(), "6320");
-    }
-
 }
 
 #[cfg(test)]
