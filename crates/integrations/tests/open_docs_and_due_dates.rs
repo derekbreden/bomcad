@@ -408,3 +408,159 @@ Account,Date,Type,Num,Name,Memo,Split,Debit,Credit,Balance
         r3.warnings
     );
 }
+
+#[test]
+fn iif_rejects_blank_amounts_and_bad_split_dates_and_cash_pnl_includes_split_fx_loss_and_gain() {
+    let dir = TempDir::new().unwrap();
+    let company = CompanyCode::new("MFX");
+
+    // 1. Damaged check with blank AMOUNT cells must fail closed (0 written), not skip silently.
+    let blank_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tChecking\tBANK\t1100
+ACCNT\tRent\tEXP\t6200
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t1005\tCHECK\t01/15/2026\tChecking\tLandlord\t\t1042\tDamaged check
+SPL\t1006\tCHECK\t01/15/2026\tRent\tLandlord\t\t1042\tDamaged check
+ENDTRNS
+";
+    let blank_path = dir.path().join("blank.iif");
+    std::fs::write(&blank_path, blank_iif).unwrap();
+    let db_blank = Arc::new(TenantDb::open(dir.path().join("blank.sqlite")).unwrap());
+    let opts = QuickBooksImportOptions {
+        company: company.clone(),
+        currency: Currency::USD,
+        commit: true,
+        ..Default::default()
+    };
+    let rb = QuickBooksImporter::import_path(&blank_path, &db_blank, &opts).unwrap();
+    assert!(!rb.committed, "blank AMOUNT check must not commit");
+    assert!(
+        rb.errors.iter().any(|e| e.contains("missing AMOUNT")),
+        "expected missing AMOUNT error, got {:?}",
+        rb.errors
+    );
+
+    // 2. Malformed SPL DATE (01/45/2026) must fail closed.
+    let bad_date_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tChecking\tBANK\t1100
+ACCNT\tRent\tEXP\t6200
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t1007\tCHECK\t01/15/2026\tChecking\tLandlord\t-500.00\t1043\tRent
+SPL\t1008\tCHECK\t01/45/2026\tRent\tLandlord\t500.00\t1043\tRent
+ENDTRNS
+";
+    let bad_date_path = dir.path().join("bad_date.iif");
+    std::fs::write(&bad_date_path, bad_date_iif).unwrap();
+    let db_date = Arc::new(TenantDb::open(dir.path().join("bad_date.sqlite")).unwrap());
+    let rd = QuickBooksImporter::import_path(&bad_date_path, &db_date, &opts).unwrap();
+    assert!(!rd.committed, "malformed SPL date must not commit");
+    assert!(
+        rd.errors.iter().any(|e| e.contains("invalid SPL DATE")),
+        "expected invalid SPL DATE error, got {:?}",
+        rd.errors
+    );
+
+    // 3. Imported EUR bill (€100 @ 1.15 = $115) paid at 1.19 ($119) with a separate $4 realized FX
+    //    loss journal must match Accrual and Cash P&L ($640 - $119 = $521) and keep Cash BS balanced.
+    let fx_loss_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tChecking\tBANK\t1100
+ACCNT\tAccounts Receivable\tAR\t1200
+ACCNT\tAccounts Payable\tAP\t2100
+ACCNT\tSales\tINC\t4000
+ACCNT\tRealized FX Loss\tEXP\t6110
+ACCNT\tSupplies\tEXP\t6150
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\tCURRENCY\tEXCHRATE
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\tCURRENCY\tEXCHRATE
+!ENDTRNS
+TRNS\t1\tDEPOSIT\t02/05/2026\tChecking\tCustomer A\t640.00\tDEP-1\tCash sale\tUSD\t1
+SPL\t2\tDEPOSIT\t02/05/2026\tSales\tCustomer A\t-640.00\tDEP-1\tCash sale\tUSD\t1
+ENDTRNS
+TRNS\t3\tBILL\t01/15/2026\tAccounts Payable\tBosch GmbH\t-100.00\tEUR-1\tCastings\tEUR\t1.15
+SPL\t4\tBILL\t01/15/2026\tSupplies\tBosch GmbH\t100.00\tEUR-1\tCastings\tEUR\t1.15
+ENDTRNS
+TRNS\t5\tBILLPMT\t02/15/2026\tChecking\tBosch GmbH\t-100.00\tWIRE-1\tPay EUR-1\tEUR\t1.19
+SPL\t6\tBILLPMT\t02/15/2026\tAccounts Payable\tBosch GmbH\t100.00\tWIRE-1\tPay EUR-1\tEUR\t1.19
+ENDTRNS
+TRNS\t7\tGENERAL JOURNAL\t02/15/2026\tRealized FX Loss\tBosch GmbH\t4.00\tFX-1\tFX loss on EUR-1\tUSD\t1
+SPL\t8\tGENERAL JOURNAL\t02/15/2026\tAccounts Payable\tBosch GmbH\t-4.00\tFX-1\tFX loss on EUR-1\tUSD\t1
+ENDTRNS
+";
+    let fx_path = dir.path().join("fx_loss.iif");
+    std::fs::write(&fx_path, fx_loss_iif).unwrap();
+    let db_fx = Arc::new(TenantDb::open(dir.path().join("fx_loss.sqlite")).unwrap());
+    let rf = QuickBooksImporter::import_path(&fx_path, &db_fx, &opts).unwrap();
+    assert!(rf.committed, "fx_loss import failed: {:?}", rf.errors);
+
+    let ws_fx = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_fx),
+        company.clone(),
+        dir.path().join("att_fx"),
+        Some(BusinessProfile::EnterpriseMfg),
+    )
+    .unwrap();
+    assert!(verify_workspace(&ws_fx).unwrap().passed);
+    let feb_cash = bomcad_books::financial_statements(
+        &ws_fx,
+        d(2026, 2, 1),
+        d(2026, 2, 28),
+        bomcad_books::AccountingBasis::Cash,
+    )
+    .unwrap();
+    assert_eq!(feb_cash.income_statement.net_income, dec("521.00"));
+    assert!(feb_cash.balance_sheet.is_balanced);
+
+    // 4. Symmetric FX gain case (€100 @ 1.15 paid at 1.11 = $111 with separate $4 FX gain journal)
+    //    yields Cash P&L $640 - $111 = $529 and balanced Cash BS.
+    let fx_gain_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tChecking\tBANK\t1100
+ACCNT\tAccounts Payable\tAP\t2100
+ACCNT\tSales\tINC\t4000
+ACCNT\tRealized FX Gain\tINC\t4910
+ACCNT\tSupplies\tEXP\t6150
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\tCURRENCY\tEXCHRATE
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\tCURRENCY\tEXCHRATE
+!ENDTRNS
+TRNS\t1\tDEPOSIT\t02/05/2026\tChecking\tCustomer A\t640.00\tDEP-1\tCash sale\tUSD\t1
+SPL\t2\tDEPOSIT\t02/05/2026\tSales\tCustomer A\t-640.00\tDEP-1\tCash sale\tUSD\t1
+ENDTRNS
+TRNS\t3\tBILL\t01/15/2026\tAccounts Payable\tBosch GmbH\t-100.00\tEUR-2\tCastings\tEUR\t1.15
+SPL\t4\tBILL\t01/15/2026\tSupplies\tBosch GmbH\t100.00\tEUR-2\tCastings\tEUR\t1.15
+ENDTRNS
+TRNS\t5\tBILLPMT\t02/15/2026\tChecking\tBosch GmbH\t-100.00\tWIRE-2\tPay EUR-2\tEUR\t1.11
+SPL\t6\tBILLPMT\t02/15/2026\tAccounts Payable\tBosch GmbH\t100.00\tWIRE-2\tPay EUR-2\tEUR\t1.11
+ENDTRNS
+TRNS\t7\tGENERAL JOURNAL\t02/15/2026\tAccounts Payable\tBosch GmbH\t4.00\tFX-2\tFX gain on EUR-2\tUSD\t1
+SPL\t8\tGENERAL JOURNAL\t02/15/2026\tRealized FX Gain\tBosch GmbH\t-4.00\tFX-2\tFX gain on EUR-2\tUSD\t1
+ENDTRNS
+";
+    let fxg_path = dir.path().join("fx_gain.iif");
+    std::fs::write(&fxg_path, fx_gain_iif).unwrap();
+    let db_fxg = Arc::new(TenantDb::open(dir.path().join("fx_gain.sqlite")).unwrap());
+    let rfg = QuickBooksImporter::import_path(&fxg_path, &db_fxg, &opts).unwrap();
+    assert!(rfg.committed, "fx_gain import failed: {:?}", rfg.errors);
+    let ws_fxg = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_fxg),
+        company,
+        dir.path().join("att_fxg"),
+        Some(BusinessProfile::EnterpriseMfg),
+    )
+    .unwrap();
+    assert!(verify_workspace(&ws_fxg).unwrap().passed);
+    let feb_gain_cash = bomcad_books::financial_statements(
+        &ws_fxg,
+        d(2026, 2, 1),
+        d(2026, 2, 28),
+        bomcad_books::AccountingBasis::Cash,
+    )
+    .unwrap();
+    assert_eq!(feb_gain_cash.income_statement.net_income, dec("529.00"));
+    assert!(feb_gain_cash.balance_sheet.is_balanced);
+}

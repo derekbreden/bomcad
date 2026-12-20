@@ -85,6 +85,8 @@ pub struct AccountantZipArtifact {
     pub sha256: String,
     pub size_bytes: usize,
     pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_exceptions: Vec<String>,
     #[serde(skip_serializing, default)]
     pub zip_bytes: Vec<u8>,
 }
@@ -348,6 +350,7 @@ pub fn build_accountant_zip_bytes_extended(
         from,
         to,
         is_ag_farm,
+        include_supplemental,
     )?;
     if !is_ag_farm && cogs_rollforward_variance.abs() > Decimal::new(1, 2) {
         review_exceptions.push(format!(
@@ -395,7 +398,7 @@ pub fn build_accountant_zip_bytes_extended(
         generated_at: Utc::now(),
         audit_digest_sha256: Some(verification.audit_digest_sha256),
         verified_latest_seq: verification.latest_seq,
-        review_exceptions,
+        review_exceptions: review_exceptions.clone(),
         files_sha256,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -428,6 +431,7 @@ pub fn build_accountant_zip_bytes_extended(
         sha256,
         size_bytes,
         files,
+        review_exceptions,
         zip_bytes,
     })
 }
@@ -1238,6 +1242,69 @@ fn infer_schedule_c_hint_from_name(acct: &BooksAccount) -> Option<&'static str> 
         return Some("Schedule C Line 8 (Advertising)");
     }
     None
+}
+
+pub(crate) fn normalize_profile_for_workspace(ws: &BooksWorkspace, profile: &str) -> String {
+    let trimmed = profile.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "auto" {
+        ws.business_profile()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| "smb_general".to_string())
+    } else {
+        trimmed
+    }
+}
+
+pub(crate) fn sanitize_slug(s: &str) -> String {
+    let cleaned: String = s
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "company".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn csv_into_string(wtr: csv::Writer<Vec<u8>>) -> ErpResult<String> {
+    let bytes = wtr
+        .into_inner()
+        .map_err(|e| ErpError::Storage(format!("csv flush error: {e}")))?;
+    String::from_utf8(bytes)
+        .map_err(|e| ErpError::Storage(format!("csv utf8 error: {e}")))
+}
+
+pub(crate) fn parse_cpa_date(raw: &str) -> Option<NaiveDate> {
+    let s = raw.trim();
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(s, "%m/%d/%Y"))
+        .or_else(|_| NaiveDate::parse_from_str(s, "%Y/%m/%d"))
+        .ok()
+}
+
+pub(crate) fn parse_cpa_amount(raw: &str, row_no: usize, field: &str) -> ErpResult<Decimal> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| c != '$' && c != ',')
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(Decimal::ZERO);
+    }
+    cleaned.parse::<Decimal>().map_err(|e| {
+        ErpError::Validation(format!(
+            "row {row_no}: invalid {field} amount '{raw}': {e}"
+        ))
+    })
 }
 
 

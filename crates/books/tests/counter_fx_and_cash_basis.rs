@@ -586,3 +586,475 @@ fn bearing_trees_reject_declining_balance_macrs_classes_and_accept_macrs10_sl() 
     .unwrap();
     assert_eq!(ok.method, DepreciationMethod::Macrs10Sl);
 }
+
+#[test]
+fn direct_invoice_enforces_sku_resolution_plant_wo_reserve_cap_and_fifo_arrival_order() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+    let company = CompanyCode::new("MFG");
+    let plant = PlantId::new("P100");
+    db.with_writer_tx(|tx| {
+        MasterStore::init_schema(tx)?;
+        MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::EnterpriseMfg)?;
+        let comp: CompanyRecord = from_value(json!({
+            "company_code": "MFG",
+            "legal_name": "Cedar Valve & Pump",
+            "business_profile": "enterprise_mfg",
+            "base_currency": "USD"
+        }))
+        .unwrap();
+        MasterStore::create(tx, &comp)?;
+        let plant_rec: bomcad_master::PlantRecord = from_value(json!({
+            "plant_id": "P100",
+            "company": "MFG",
+            "name": "Main Plant",
+            "country_iso2": "US",
+            "timezone": "UTC",
+            "calendar_code": "STD"
+        }))
+        .unwrap();
+        MasterStore::create(tx, &plant_rec)?;
+        for (id, sku, name, kind, price) in [
+            ("ITEM-SKU349", "SKU349", "Sold-Out Spare 349", "purchased", "12.50"),
+            ("ITEM-SKU348", "SKU348", "Valve Seal 348", "purchased", "50.00"),
+            ("PUMP-ASM", "PUMP-ASM", "Custom Pump Assembly", "manufactured", "500.00"),
+        ] {
+            let item: ItemRecord = from_value(json!({
+                "company": "MFG",
+                "id": id,
+                "sku": sku,
+                "name": name,
+                "kind": kind,
+                "base_unit": "ea",
+                "valuation_method": "fifo",
+                "standard_unit_cost_6dp": "10.000000",
+                "default_sell_price": price
+            }))
+            .unwrap();
+            MasterStore::create(tx, &item)?;
+        }
+        let bom: bomcad_master::BomRecord = from_value(json!({
+            "id": "BOM-PUMP-P100",
+            "company": "MFG",
+            "plant_id": "P100",
+            "parent_item_id": "PUMP-ASM",
+            "revision": "A",
+            "alt_bom": "01",
+            "valid_from": "2026-01-01",
+            "base_qty": "1",
+            "lines": [{
+                "component_item_id": "ITEM-SKU348",
+                "qty_per": "6",
+                "unit": "ea",
+                "is_phantom": false,
+                "is_optional": false,
+                "fixed_qty": false,
+                "component_scrap_pct": "0",
+                "is_co_product": false,
+                "is_by_product": false
+            }]
+        }))
+        .unwrap();
+        MasterStore::create(tx, &bom)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        company.clone(),
+        dir.path().join("att"),
+        Some(BusinessProfile::EnterpriseMfg),
+    )
+    .unwrap();
+    let actor = Actor::system_admin("owner");
+    let policy = LedgerPolicy::new(Currency::USD);
+
+    // Receive older LOT-Z at $10 first, then newer LOT-A at $12 (lexicographically earlier).
+    let mut rec_z = MovementRequest::goods_receipt_po(
+        company.clone(),
+        plant.clone(),
+        "MAIN",
+        "ITEM-SKU348",
+        Qty::each(10),
+        dec("10.00"),
+        d(2026, 12, 1),
+        "OPEN-Z",
+    );
+    rec_z.movement_type = MovementType::OpeningStock;
+    rec_z.lot_id = Some(bomcad_erp_core::LotId::new("LOT-Z"));
+    LedgerService::post_movement(db.as_ref(), &actor, &policy, rec_z).unwrap();
+
+    let mut rec_a = MovementRequest::goods_receipt_po(
+        company.clone(),
+        plant.clone(),
+        "MAIN",
+        "ITEM-SKU348",
+        Qty::each(10),
+        dec("12.00"),
+        d(2026, 12, 2),
+        "OPEN-A",
+    );
+    rec_a.movement_type = MovementType::OpeningStock;
+    rec_a.lot_id = Some(bomcad_erp_core::LotId::new("LOT-A"));
+    LedgerService::post_movement(db.as_ref(), &actor, &policy, rec_a).unwrap();
+
+    // Release a work order for 2 pumps requiring 12 units of ITEM-SKU348, leaving 8 available.
+    let ops_actor = Actor::system_admin("planner");
+    let wo_body: bomcad_ops::service::work_orders::CreateWorkOrderBody = from_value(json!({
+        "id": "WO-2043",
+        "company": "MFG",
+        "plant_id": "P100",
+        "item_id": "PUMP-ASM",
+        "qty_ordered": "2",
+        "start_date": "2026-12-03",
+        "due_date": "2026-12-20",
+        "auto_release": true
+    }))
+    .unwrap();
+    bomcad_ops::service::work_orders::create_work_order(
+        db.as_ref(),
+        bomcad_ops::service::OpsCaller {
+            actor: &ops_actor,
+            is_agent: false,
+        },
+        wo_body,
+    )
+    .unwrap();
+
+    let make_inv = |id: &str, part_id: &str, desc: &str, qty: &str, is_service: bool| {
+        bomcad_books::create_customer_invoice(
+            &ws,
+            bomcad_books::CreateInvoiceRequest {
+                invoice_id: id.into(),
+                date: d(2026, 12, 5),
+                due_date: Some(d(2027, 1, 4)),
+                customer_id: "C-1".into(),
+                customer_name: "River Works".into(),
+                estimate_id: None,
+                revenue_account: None,
+                lines: vec![bomcad_books::InvoiceLineInput {
+                    part_id: part_id.into(),
+                    description: desc.into(),
+                    quantity: dec(qty),
+                    unit_price: dec("50.00"),
+                    is_service,
+                }],
+                tax_amount: Some(Decimal::ZERO),
+                tax_note: String::new(),
+                sign_off: owner(),
+            },
+        )
+    };
+
+    // 1. SKU349 (0 stock) rejected by SKU, blank part_id, unknown part_id, and is_service=true on stocked SKU.
+    let err_sku_zero = make_inv("INV-01", "SKU349", "Spare 349", "1", false)
+        .expect_err("sold-out SKU must fail");
+    assert!(err_sku_zero.to_string().contains("0 ea available"), "{err_sku_zero}");
+
+    let err_blank = make_inv("INV-02", "", "SKU349 Spare 349", "1", false)
+        .expect_err("blank part_id on non-service line must fail when stocked catalog exists");
+    assert!(err_blank.to_string().contains("SKU349"), "{err_blank}");
+
+    let err_unknown = make_inv("INV-03", "NO-SUCH-SKU", "Unknown part", "1", false)
+        .expect_err("unknown part_id must fail when stocked catalog exists");
+    assert!(err_unknown.to_string().contains("Unknown catalog item"), "{err_unknown}");
+
+    let err_service_override = make_inv("INV-04", "SKU348", "Valve Seal", "1", true)
+        .expect_err("stocked catalog item cannot be billed with is_service=true");
+    assert!(err_service_override.to_string().contains("stocked catalog item"), "{err_service_override}");
+
+    // 2. Requesting 9 units across two 10-unit lots with 12-unit WO demand must fail at plant cap 8.
+    let err_wo_cap = make_inv("INV-05", "SKU348", "Valve Seal", "9", false)
+        .expect_err("invoice must respect plant-wide availability after released WO demand");
+    assert!(err_wo_cap.to_string().contains("8 ea available"), "{err_wo_cap}");
+
+    // 3. Selling 1 unit via SKU348 draws from older LOT-Z ($10) rather than newer LOT-A ($12),
+    //    leaving $210.00 inventory value (from $220.00) and passing full verification.
+    let ok = make_inv("INV-06", "SKU348", "Valve Seal", "1", false).unwrap();
+    assert_eq!(ok.invoice_id, "INV-06");
+    let ledger = bomcad_ledger::StockLedger::project(db.as_ref(), &company).unwrap();
+    assert_eq!(ledger.total_stock_value(), dec("210.00"));
+    assert!(verify_workspace(&ws).unwrap().passed);
+}
+
+#[test]
+fn farm_schedule_f_same_day_loan_bank_csv_obbba_sec179_and_baseline_manifest_guards() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        CompanyCode::new("FARM"),
+        dir.path().join("att"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+
+    // 1. Schedule F inference routes Sprayer services to Line 7 and Plant maintenance to Line 25.
+    let att_dir = dir.path().join("att");
+    let admin = Actor::system_admin("owner");
+    let make_caller = || FinanceCaller {
+        actor: &admin,
+        display_name: "Owner",
+        is_agent: false,
+    };
+    execute_books_op(
+        &db,
+        &att_dir,
+        make_caller(),
+        "books.accounts.create",
+        json!({
+            "company": "FARM",
+            "code": "4810",
+            "name": "Sprayer services",
+            "account_type": "revenue",
+            "role": "revenue",
+            "sign_off": owner()
+        }),
+    )
+    .unwrap();
+    execute_books_op(
+        &db,
+        &att_dir,
+        make_caller(),
+        "books.accounts.create",
+        json!({
+            "company": "FARM",
+            "code": "6810",
+            "name": "Plant maintenance",
+            "account_type": "expense",
+            "role": "expense",
+            "sign_off": owner()
+        }),
+    )
+    .unwrap();
+    for (id, dt, ref_s, acct_dr, acct_cr, amt, memo) in [
+        ("JE-FARM-1", "2026-03-10", "SPRAY-1", "1100", "4810", "640.00", "Sprayer services"),
+        ("JE-FARM-2", "2026-03-12", "MAINT-1", "6810", "1100", "210.00", "Plant maintenance"),
+        ("JE-FARM-PR", "2026-03-15", "PR-UNREG", "6220", "1100", "400.00", "Unregistered wages"),
+    ] {
+        execute_books_op(
+            &db,
+            &att_dir,
+            make_caller(),
+            "books.journal.post",
+            json!({
+                "company": "FARM",
+                "entry_id": id,
+                "date": dt,
+                "reference": ref_s,
+                "description": memo,
+                "lines": [
+                    {"account": acct_dr, "debit": amt, "credit": "0.00", "memo": memo},
+                    {"account": acct_cr, "debit": "0.00", "credit": amt, "memo": memo}
+                ],
+                "sign_off": owner()
+            }),
+        )
+        .unwrap();
+    }
+
+    let sf = build_schedule_f_report(&ws, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash)
+        .unwrap();
+    assert_eq!(
+        sf.part_i_income.iter().find(|l| l.line == "7").unwrap().amount,
+        dec("640.00")
+    );
+    assert_eq!(
+        sf.part_ii_expenses.iter().find(|l| l.line == "25").unwrap().amount,
+        dec("210.00")
+    );
+    assert_eq!(
+        sf.part_ii_expenses.iter().find(|l| l.line == "26").unwrap().amount,
+        Decimal::ZERO
+    );
+
+    // 2. Baseline CPA ZIP surfaces review_exceptions directly and notes --extended for omitted schedules.
+    let zip = build_accountant_zip_bytes(&ws, d(2026, 1, 1), d(2026, 12, 31), "ag_farm").unwrap();
+    assert!(
+        zip.review_exceptions
+            .iter()
+            .any(|e| e.contains("--extended") && e.contains("13_form_943_payroll_summary.csv")),
+        "expected --extended note in baseline exceptions, got {:?}",
+        zip.review_exceptions
+    );
+    assert!(
+        zip.review_exceptions
+            .iter()
+            .any(|e| e.contains("4810") && e.contains("Schedule F Line 7")),
+        "expected inferred Schedule F line in review_exceptions, got {:?}",
+        zip.review_exceptions
+    );
+
+    // 3. Bank CSV with both non-zero Debit and Credit fails closed instead of silently netting.
+    let dual_csv = "Date,Description,Debit,Credit\n2026-03-15,Ambiguous Row,1000.00,800.00\n";
+    let csv_err = bomcad_books::import_statement(
+        &ws,
+        bomcad_books::ImportStatementRequest {
+            account_code: "1100".into(),
+            format: bomcad_books::StatementFormat::Csv,
+            source_label: "two.csv".into(),
+            sign_convention: None,
+            statement_id: None,
+            period_start: None,
+            period_end: None,
+            opening_balance: None,
+            closing_balance: None,
+            raw_content: Some(dual_csv.into()),
+            lines: vec![],
+            sign_off: owner(),
+        },
+    )
+    .expect_err("bank row with both non-zero debit and credit must fail closed");
+    assert!(csv_err.to_string().contains("both non-zero debit"), "{csv_err}");
+
+    // 4. Same-day second total-only periodic loan payment fails closed; explicit principal curtailment succeeds.
+    register_loan(
+        &ws,
+        RegisterLoanRequest {
+            loan_id: "LOAN-TRACTOR".into(),
+            loan_kind: LoanKind::TermLoan,
+            lender_name: "AgCredit".into(),
+            origination_date: d(2026, 1, 1),
+            maturity_date: d(2031, 1, 1),
+            original_principal: dec("50000.00"),
+            credit_limit: None,
+            apr_percent: dec("6.00"),
+            payment_frequency: PaymentFrequency::Monthly,
+            term_periods: Some(60),
+            liability_account: Some("2520".into()),
+            proceeds_account: Some("1100".into()),
+            is_mortgage: Some(false),
+            enterprise_tag: None,
+            notes: String::new(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    let p1 = record_loan_payment(
+        &ws,
+        RecordLoanPaymentRequest {
+            payment_id: "LP-1".into(),
+            loan_id: "LOAN-TRACTOR".into(),
+            date: d(2026, 2, 1),
+            pay_from_account: "1100".into(),
+            principal_amount: None,
+            interest_amount: None,
+            total_payment: Some(dec("1250.00")),
+            use_actual_365_interest: false,
+            memo: "Regular monthly payment".into(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(p1.interest_amount, dec("250.00"));
+    assert_eq!(p1.principal_amount, dec("1000.00"));
+
+    let same_day_err = record_loan_payment(
+        &ws,
+        RecordLoanPaymentRequest {
+            payment_id: "LP-2-AUTO".into(),
+            loan_id: "LOAN-TRACTOR".into(),
+            date: d(2026, 2, 1),
+            pay_from_account: "1100".into(),
+            principal_amount: None,
+            interest_amount: None,
+            total_payment: Some(dec("1000.00")),
+            use_actual_365_interest: false,
+            memo: "Extra curtailment".into(),
+            sign_off: owner(),
+        },
+    )
+    .expect_err("second same-day total-only periodic payment must fail closed");
+    assert!(same_day_err.to_string().contains("already exists on 2026-02-01"), "{same_day_err}");
+
+    let curtail = record_loan_payment(
+        &ws,
+        RecordLoanPaymentRequest {
+            payment_id: "LP-2-EXPLICIT".into(),
+            loan_id: "LOAN-TRACTOR".into(),
+            date: d(2026, 2, 1),
+            pay_from_account: "1100".into(),
+            principal_amount: Some(dec("1000.00")),
+            interest_amount: Some(Decimal::ZERO),
+            total_payment: Some(dec("1000.00")),
+            use_actual_365_interest: false,
+            memo: "Extra principal curtailment".into(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(curtail.remaining_principal_balance, dec("48000.00"));
+
+    // 5. OBBBA 100% bonus requires explicit acquisition_date and Sec 179 requires business_income_limit.
+    let obbba_err = register_fixed_asset(
+        &ws,
+        bomcad_books::RegisterFixedAssetV2Request {
+            asset_id: "OBBBA-NO-ACQ".into(),
+            name: "Orchard Sprayer".into(),
+            category: "machinery".into(),
+            in_service_date: d(2026, 3, 1),
+            acquisition_date: None,
+            cost_basis: dec("50000.00"),
+            salvage_value: Decimal::ZERO,
+            method: DepreciationMethod::Macrs7,
+            useful_life_months: None,
+            section_179_election: None,
+            bonus_depreciation_elected: true,
+            bonus_depreciation_rate_override: None,
+            is_real_property: false,
+            head_count: None,
+            livestock_class: LivestockClass::None,
+            asset_account: "1500".into(),
+            funding_account: None,
+            enterprise_tag: None,
+            serial_or_vin: None,
+            declining_balance_pct: None,
+            tax_regime: Some(bomcad_books::DepreciationTaxRegime::Obbba2025),
+            opening_accumulated_depreciation: None,
+            opening_depreciated_through_year: None,
+            opening_section_179_carryforward: None,
+            notes: String::new(),
+            sign_off: owner(),
+        },
+    )
+    .expect_err("OBBBA bonus after 2025-01-19 without acquisition_date must fail closed");
+    assert!(obbba_err.to_string().contains("acquisition_date"), "{obbba_err}");
+
+    register_fixed_asset(
+        &ws,
+        RegisterFixedAssetRequest {
+            asset_id: "SEC179-REQ-LIMIT".into(),
+            name: "Compact Loader".into(),
+            category: "machinery".into(),
+            in_service_date: d(2026, 3, 1),
+            cost_basis: dec("20000.00"),
+            salvage_value: Decimal::ZERO,
+            method: DepreciationMethod::Macrs7,
+            useful_life_months: None,
+            section_179_election: Some(dec("15000.00")),
+            livestock_class: LivestockClass::None,
+            asset_account: "1500".into(),
+            funding_account: None,
+            enterprise_tag: None,
+            serial_or_vin: None,
+            notes: String::new(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    let sec179_err = bomcad_books::preview_depreciation(
+        &ws,
+        &bomcad_books::PostDepreciationRunV2Request {
+            run_id: "DEPR-NO-LIMIT".into(),
+            tax_year: 2026,
+            posting_date: d(2026, 12, 31),
+            asset_ids: vec!["SEC179-REQ-LIMIT".into()],
+            business_income_limit: None,
+            tax_regime: None,
+            sign_off: owner(),
+        },
+    )
+    .expect_err("Section 179 without business_income_limit must fail closed");
+    assert!(sec179_err.to_string().contains("business_income_limit"), "{sec179_err}");
+}

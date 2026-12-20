@@ -522,6 +522,7 @@ pub(super) fn collect_cpa_review_exceptions(
     from: NaiveDate,
     to: NaiveDate,
     is_ag_farm: bool,
+    include_supplemental: bool,
 ) -> ErpResult<Vec<String>> {
     let mut exceptions = Vec::new();
 
@@ -617,9 +618,14 @@ pub(super) fn collect_cpa_review_exceptions(
                 reg_emp_tax += b.total_employer_taxes;
             }
         }
+        let payroll_schedule_hint = if include_supplemental {
+            "reconcile 13_form_943_payroll_summary.csv against Form 941/943 filings"
+        } else {
+            "reconcile against Form 941/943 filings (export with --extended to include 13_form_943_payroll_summary.csv)"
+        };
         if batch_count == 0 {
             exceptions.push(format!(
-                "GL payroll wages ({}) / employer payroll taxes ({}) have no supporting payroll register batches for {from}..{to}; reconcile 13_form_943_payroll_summary.csv against Form 941/943 filings",
+                "GL payroll wages ({}) / employer payroll taxes ({}) have no supporting payroll register batches for {from}..{to}; {payroll_schedule_hint}",
                 fmt_money_2(gl_wages),
                 fmt_money_2(gl_payroll_taxes)
             ));
@@ -627,7 +633,7 @@ pub(super) fn collect_cpa_review_exceptions(
             || (gl_payroll_taxes - reg_emp_tax).abs() > cent
         {
             exceptions.push(format!(
-                "GL payroll wages ({}) / employer payroll taxes ({}) differ from payroll register batches ({} / {}) for {from}..{to}; reconcile 13_form_943_payroll_summary.csv against Form 941/943 filings",
+                "GL payroll wages ({}) / employer payroll taxes ({}) differ from payroll register batches ({} / {}) for {from}..{to}; {payroll_schedule_hint}",
                 fmt_money_2(gl_wages),
                 fmt_money_2(gl_payroll_taxes),
                 fmt_money_2(reg_gross),
@@ -639,13 +645,18 @@ pub(super) fn collect_cpa_review_exceptions(
     // 3. Debt / loan payable or interest in GL vs registered loans.
     let (gl_loan_bal, gl_interest) = gl_debt_and_interest_totals(catalog, bs, is);
     if !gl_loan_bal.is_zero() || !gl_interest.is_zero() {
+        let loan_schedule_hint = if include_supplemental {
+            "attach lender statements to 14_loan_loc_interest_schedule.csv"
+        } else {
+            "attach lender statements (export with --extended to include 14_loan_loc_interest_schedule.csv)"
+        };
         let active_loans: Vec<_> = loan_summaries_as_of(ws, to)?
             .into_iter()
             .filter(|l| l.loan.origination_date <= to)
             .collect();
         if active_loans.is_empty() {
             exceptions.push(format!(
-                "GL debt balance ({}) / interest expense ({}) have no supporting loan register records; attach lender statements to 14_loan_loc_interest_schedule.csv",
+                "GL debt balance ({}) / interest expense ({}) have no supporting loan register records; {loan_schedule_hint}",
                 fmt_money_2(gl_loan_bal),
                 fmt_money_2(gl_interest)
             ));
@@ -672,8 +683,13 @@ pub(super) fn collect_cpa_review_exceptions(
                 })
                 .sum();
             if (gl_loan_bal - reg_loan_bal).abs() > cent {
+                let diff_hint = if include_supplemental {
+                    "reconcile unregistered loans in 14_loan_loc_interest_schedule.csv"
+                } else {
+                    "reconcile unregistered loans (export with --extended to include 14_loan_loc_interest_schedule.csv)"
+                };
                 exceptions.push(format!(
-                    "GL debt balance ({}) differs from registered loan principal ({}) by {}; reconcile unregistered loans in 14_loan_loc_interest_schedule.csv",
+                    "GL debt balance ({}) differs from registered loan principal ({}) by {}; {diff_hint}",
                     fmt_money_2(gl_loan_bal),
                     fmt_money_2(reg_loan_bal),
                     fmt_money_2(gl_loan_bal - reg_loan_bal)
@@ -702,11 +718,13 @@ pub(super) fn collect_cpa_review_exceptions(
                 && acct.tax_line_hint.as_deref().map(str::trim).unwrap_or("").is_empty()
                 && !crate::reports::account_matches_farm_template(acct)
             {
+                let inferred = crate::reports::canonical_schedule_f_hint(acct);
                 exceptions.push(format!(
-                    "Account {} ({}) has balance {} and no explicit tax_line_hint; Schedule F placement was inferred by account name/role and requires CPA confirmation",
+                    "Account {} ({}) has balance {} and no explicit tax_line_hint; Schedule F placement was inferred as '{}' by account name/role and requires CPA confirmation",
                     code.as_str(),
                     acct.name,
-                    fmt_money_2(*amt)
+                    fmt_money_2(*amt),
+                    inferred
                 ));
             }
         }
@@ -1918,73 +1936,6 @@ pub fn build_1099_iris_export_with_branding(
         rows: base.rows,
         csv_content,
         xml_content,
-    })
-}
-
-// =============================================================================
-// Utilities
-// =============================================================================
-
-pub(super) fn normalize_profile_for_workspace(ws: &BooksWorkspace, profile: &str) -> String {
-    let trimmed = profile.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed == "auto" {
-        ws.business_profile()
-            .map(|p| p.as_str().to_string())
-            .unwrap_or_else(|| "smb_general".to_string())
-    } else {
-        trimmed
-    }
-}
-
-pub(super) fn sanitize_slug(s: &str) -> String {
-    let cleaned: String = s
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('-');
-    if trimmed.is_empty() {
-        "company".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-pub(super) fn csv_into_string(wtr: csv::Writer<Vec<u8>>) -> ErpResult<String> {
-    let bytes = wtr
-        .into_inner()
-        .map_err(|e| ErpError::Storage(format!("csv flush error: {e}")))?;
-    String::from_utf8(bytes)
-        .map_err(|e| ErpError::Storage(format!("csv utf8 error: {e}")))
-}
-
-pub(super) fn parse_cpa_date(raw: &str) -> Option<NaiveDate> {
-    let s = raw.trim();
-    NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(s, "%m/%d/%Y"))
-        .or_else(|_| NaiveDate::parse_from_str(s, "%Y/%m/%d"))
-        .ok()
-}
-
-pub(super) fn parse_cpa_amount(raw: &str, row_no: usize, field: &str) -> ErpResult<Decimal> {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|&c| c != '$' && c != ',')
-        .collect();
-    if cleaned.is_empty() {
-        return Ok(Decimal::ZERO);
-    }
-    cleaned.parse::<Decimal>().map_err(|e| {
-        ErpError::Validation(format!(
-            "row {row_no}: invalid {field} amount '{raw}': {e}"
-        ))
     })
 }
 

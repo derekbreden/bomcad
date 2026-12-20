@@ -270,6 +270,7 @@ pub fn run_books(
                             "sha256": artifact.sha256,
                             "size_bytes": artifact.size_bytes,
                             "files": artifact.files,
+                            "review_exceptions": artifact.review_exceptions,
                         },
                     }))?
                 );
@@ -278,6 +279,12 @@ pub fn run_books(
                 println!("  Output: {}", out_path.display());
                 println!("  Files:  {} ({} bytes)", artifact.files.len(), artifact.size_bytes);
                 println!("  SHA256: {}", artifact.sha256);
+                if !artifact.review_exceptions.is_empty() {
+                    println!("  CPA Review Exceptions ({}):", artifact.review_exceptions.len());
+                    for exc in &artifact.review_exceptions {
+                        println!("    - {exc}");
+                    }
+                }
             }
             Ok(0)
         }

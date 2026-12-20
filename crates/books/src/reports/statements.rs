@@ -1,6 +1,7 @@
 //! Cash-basis and accrual financial statements and dimensional P&L reporting.
 
 use super::*;
+use super::cash_basis_gl::allocate_cumulative_lines;
 
 /// Computes a Cash-Basis Balance Sheet as of `as_of` directly from ledger journals, removing only
 /// the receivable, payable, and deferred-revenue balances attributable to unrecognized accrual P&L
@@ -1103,21 +1104,18 @@ pub(super) fn evaluate_cash_basis_ledger(
                 })
             })
         {
+            let mut subledger_ar_settled = Decimal::ZERO;
             for (inv_id, settled_amt) in receipts {
                 if let Some((orig_je_id, orig_grand)) = ar_inv_meta.get(inv_id)
                     && let Some(&orig_je) = entries_by_id.get(orig_je_id)
                 {
+                    subledger_ar_settled += *settled_amt;
                     let mut inv_lines = Vec::new();
                     trace_originating(&mut inv_lines, entry, orig_je, *settled_amt, *orig_grand, sign);
                     if compute_bs {
                         let traced_inv_ni = pnl_lines_net_income(&inv_lines);
                         if !traced_inv_ni.is_zero() {
-                            let ar_acct = find_cash_basis_ar_account(
-                                entry,
-                                Some(orig_je),
-                                engine.coa(),
-                                catalog,
-                            );
+                            let ar_acct = find_cash_basis_ar_account(entry, Some(orig_je), engine.coa(), catalog);
                             *assets.entry(ar_acct).or_insert(Decimal::ZERO) += traced_inv_ni;
                         }
                     }
@@ -1125,26 +1123,33 @@ pub(super) fn evaluate_cash_basis_ledger(
                     if let Some(basis_entries) = deferred_grain_basis_by_inv.get(inv_id) {
                         for &basis_je in basis_entries {
                             let mut basis_lines = Vec::new();
-                            trace_originating(
-                                &mut basis_lines,
-                                entry,
-                                basis_je,
-                                *settled_amt,
-                                *orig_grand,
-                                sign,
-                            );
+                            trace_originating(&mut basis_lines, entry, basis_je, *settled_amt, *orig_grand, sign);
                             if compute_bs {
                                 let traced_basis_ni = pnl_lines_net_income(&basis_lines);
                                 if !traced_basis_ni.is_zero() {
-                                    let basis_acct =
-                                        find_non_pnl_asset_account(basis_je, engine.coa());
-                                    *assets.entry(basis_acct).or_insert(Decimal::ZERO) +=
-                                        traced_basis_ni;
+                                    let basis_acct = find_non_pnl_asset_account(basis_je, engine.coa());
+                                    *assets.entry(basis_acct).or_insert(Decimal::ZERO) += traced_basis_ni;
                                 }
                             }
                             entry_cash_lines.extend(basis_lines);
                         }
                     }
+                }
+            }
+            for (_, orig_id, orig_grand, settled_amt, r_sign) in
+                gl_tracer.trace_subledger_residual(entry, true, subledger_ar_settled, sign, catalog)
+            {
+                if let Some(&orig_je) = entries_by_id.get(&orig_id) {
+                    let mut traced = Vec::new();
+                    trace_originating(&mut traced, entry, orig_je, settled_amt, orig_grand, r_sign);
+                    if compute_bs {
+                        let ni = pnl_lines_net_income(&traced);
+                        if !ni.is_zero() {
+                            let a = find_cash_basis_ar_account(entry, Some(orig_je), engine.coa(), catalog);
+                            *assets.entry(a).or_insert(Decimal::ZERO) += ni;
+                        }
+                    }
+                    entry_cash_lines.extend(traced);
                 }
             }
             // Deposit application against AR (Dr 2400 / Cr 1200) reverses the prepayment revenue
@@ -1221,25 +1226,38 @@ pub(super) fn evaluate_cash_basis_ledger(
         {
             // 3. AP bill payments trace originating bill expense lines while leaving fixed-asset,
             // inventory, and prepaid AP bills out of P&L.
+            let mut subledger_ap_settled = Decimal::ZERO;
             for (bill_id, paid_amt) in paid_bills {
                 if let Some((orig_je_id, orig_grand)) = ap_inv_meta.get(bill_id)
                     && let Some(&orig_je) = entries_by_id.get(orig_je_id)
                 {
+                    subledger_ap_settled += *paid_amt;
                     let mut bill_lines = Vec::new();
                     trace_originating(&mut bill_lines, entry, orig_je, *paid_amt, *orig_grand, sign);
                     if compute_bs {
                         let traced_bill_ni = pnl_lines_net_income(&bill_lines);
                         if !traced_bill_ni.is_zero() {
-                            let ap_acct = find_cash_basis_ap_account(
-                                orig_je,
-                                Some(entry),
-                                engine.coa(),
-                                catalog,
-                            );
+                            let ap_acct = find_cash_basis_ap_account(orig_je, Some(entry), engine.coa(), catalog);
                             *liabilities.entry(ap_acct).or_insert(Decimal::ZERO) -= traced_bill_ni;
                         }
                     }
                     entry_cash_lines.extend(bill_lines);
+                }
+            }
+            for (_, orig_id, orig_grand, settled_amt, r_sign) in
+                gl_tracer.trace_subledger_residual(entry, false, subledger_ap_settled, sign, catalog)
+            {
+                if let Some(&orig_je) = entries_by_id.get(&orig_id) {
+                    let mut traced = Vec::new();
+                    trace_originating(&mut traced, entry, orig_je, settled_amt, orig_grand, r_sign);
+                    if compute_bs {
+                        let ni = pnl_lines_net_income(&traced);
+                        if !ni.is_zero() {
+                            let a = find_cash_basis_ap_account(orig_je, Some(entry), engine.coa(), catalog);
+                            *liabilities.entry(a).or_insert(Decimal::ZERO) -= ni;
+                        }
+                    }
+                    entry_cash_lines.extend(traced);
                 }
             }
             push_direct_pnl_lines(&mut entry_cash_lines, entry);
@@ -1466,6 +1484,11 @@ pub(super) fn evaluate_cash_basis_ledger(
                     let (deferred_tax_lines, settled_tax_lines, tax_liab_bs_deltas) =
                         payroll_tax_tracer.process_entry(entry, touches_settlement);
                     entry_cash_lines.extend(settled_tax_lines);
+                    for (_, _, orig_grand, settled_amt, r_sign) in
+                        gl_tracer.settle_deferred_origin_if_prepaid(entry)
+                    {
+                        trace_originating(&mut entry_cash_lines, entry, entry, settled_amt, orig_grand, r_sign);
+                    }
                     for (line_idx, l) in entry.lines.iter().enumerate() {
                         let acct_type = engine.coa().classify(&l.account);
                         if !matches!(acct_type, AccountType::Revenue | AccountType::Expense) {
@@ -1950,44 +1973,5 @@ pub fn dimension_profit_and_loss(
         columns,
         total,
     })
-}
-
-fn allocate_cumulative_lines(
-    bases: &[Decimal],
-    cum_settled: Decimal,
-    orig_grand: Decimal,
-    ccy: Currency,
-) -> Vec<Decimal> {
-    if bases.is_empty() || cum_settled.is_zero() || orig_grand <= Decimal::ZERO {
-        return vec![Decimal::ZERO; bases.len()];
-    }
-    if cum_settled == orig_grand {
-        return bases.to_vec();
-    }
-    let total_base: Decimal = bases.iter().copied().sum();
-    let target_total = round_ccy(total_base * cum_settled / orig_grand, ccy);
-    let mut rounded = Vec::with_capacity(bases.len());
-    let mut errs = Vec::with_capacity(bases.len());
-    for &b in bases {
-        let exact = b * cum_settled / orig_grand;
-        let r = round_ccy(exact, ccy);
-        rounded.push(r);
-        errs.push(exact - r);
-    }
-    let step = Decimal::new(1, ccy.minor_units());
-    let mut rem = target_total - rounded.iter().copied().sum::<Decimal>();
-    while !rem.is_zero() {
-        let delta = if rem > Decimal::ZERO { step } else { -step };
-        let best = if rem > Decimal::ZERO {
-            errs.iter().enumerate().max_by(|(ai, a), (bi, b)| a.cmp(b).then_with(|| bi.cmp(ai))).map(|(i, _)| i)
-        } else {
-            errs.iter().enumerate().min_by(|(ai, a), (bi, b)| a.cmp(b).then_with(|| ai.cmp(bi))).map(|(i, _)| i)
-        };
-        let Some(idx) = best else { break };
-        rounded[idx] += delta;
-        errs[idx] -= delta;
-        rem -= delta;
-    }
-    rounded
 }
 

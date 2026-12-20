@@ -803,19 +803,31 @@ pub fn record_loan_payment(
                 ));
             }
             let rate = loan.apr_percent / Decimal::from(100);
+            let anchor = loan.last_activity_date.unwrap_or(loan.origination_date);
+            if req.date < anchor {
+                return Err(ErpError::Validation(format!(
+                    "backdated loan payment ({}) precedes latest loan activity ({anchor}); supply explicit principal_amount and interest_amount from the lender statement",
+                    req.date
+                )));
+            }
             let computed_interest = if req.use_actual_365_interest {
-                let anchor = loan.last_activity_date.unwrap_or(loan.origination_date);
-                if req.date < anchor {
-                    return Err(ErpError::Validation(format!(
-                        "backdated loan payment ({}) precedes latest loan activity ({anchor}); supply explicit principal_amount and interest_amount from the lender statement",
-                        req.date
-                    )));
-                }
                 let days = (req.date - anchor).num_days();
                 let period_accrual = loan.current_principal_balance * rate * Decimal::from(days)
                     / Decimal::from(365);
                 round_ccy(loan.accrued_unpaid_interest + period_accrual, ccy)
             } else {
+                if loan.last_activity_date.is_some_and(|last| req.date == last) {
+                    return Err(ErpError::Validation(format!(
+                        "another loan activity already exists on {}; supply explicit principal_amount and interest_amount (e.g. 0.00 interest for a same-day principal curtailment) so a second period of interest is not charged",
+                        req.date
+                    )));
+                }
+                if loan.last_activity_date.is_none() && req.date == loan.origination_date {
+                    return Err(ErpError::Validation(format!(
+                        "periodic loan payment on origination date ({}) has zero elapsed period; supply explicit principal_amount and interest_amount",
+                        req.date
+                    )));
+                }
                 let ppy = Decimal::from(loan.payment_frequency.periods_per_year());
                 round_ccy(
                     loan.accrued_unpaid_interest + loan.current_principal_balance * rate / ppy,

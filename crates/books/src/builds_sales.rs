@@ -945,7 +945,7 @@ pub fn create_customer_invoice(
     ws: &BooksWorkspace,
     req: impl Into<CreateInvoiceV4Request>,
 ) -> ErpResult<BooksInvoice> {
-    let req: CreateInvoiceV4Request = req.into();
+    let mut req: CreateInvoiceV4Request = req.into();
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.invoices.create")?;
@@ -969,21 +969,136 @@ pub fn create_customer_invoice(
         if !has_entities {
             return Ok(found);
         }
-        for (idx, line) in req.lines.iter().enumerate() {
-            let pid = line.part_id.trim();
-            if line.is_service || pid.is_empty() || line.unit_price < Decimal::ZERO {
+
+        let is_stocked_kind = |kind: bomcad_master::ItemKind| {
+            matches!(
+                kind,
+                bomcad_master::ItemKind::Purchased
+                    | bomcad_master::ItemKind::Manufactured
+                    | bomcad_master::ItemKind::RawBarStock
+            )
+        };
+
+        let mut active_by_id: BTreeMap<String, bomcad_master::ItemRecord> = BTreeMap::new();
+        let mut active_by_sku_lc: BTreeMap<String, Vec<bomcad_master::ItemRecord>> = BTreeMap::new();
+        let mut inactive_keys_lc: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut active_stocked_items: Vec<bomcad_master::ItemRecord> = Vec::new();
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, status, payload_json FROM master_entities \
+                 WHERE entity_kind = 'item' AND company = ?1",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![ws.company().as_str()])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let status: String = row.get(1)?;
+                let payload_json: String = row.get(2)?;
+                let Ok(item) = serde_json::from_str::<bomcad_master::ItemRecord>(&payload_json) else {
+                    continue;
+                };
+                if status == "active" {
+                    let sku_lc = item.sku.trim().to_ascii_lowercase();
+                    if !sku_lc.is_empty() {
+                        active_by_sku_lc.entry(sku_lc).or_default().push(item.clone());
+                    }
+                    if is_stocked_kind(item.kind) {
+                        active_stocked_items.push(item.clone());
+                    }
+                    active_by_id.insert(id, item);
+                } else {
+                    inactive_keys_lc.insert(id.to_ascii_lowercase());
+                    let sku_lc = item.sku.trim().to_ascii_lowercase();
+                    if !sku_lc.is_empty() {
+                        inactive_keys_lc.insert(sku_lc);
+                    }
+                }
+            }
+        }
+
+        let has_active_stocked_catalog = !active_stocked_items.is_empty();
+        let resolve_active_item =
+            |raw: &str| -> ErpResult<Option<bomcad_master::ItemRecord>> {
+                if let Some(item) = active_by_id.get(raw) {
+                    return Ok(Some(item.clone()));
+                }
+                let lc = raw.to_ascii_lowercase();
+                if let Some(matches) = active_by_sku_lc.get(&lc) {
+                    if matches.len() == 1 {
+                        return Ok(Some(matches[0].clone()));
+                    }
+                    let ids: Vec<&str> = matches.iter().map(|i| i.id.as_str()).collect();
+                    return Err(ErpError::Validation(format!(
+                        "SKU '{raw}' matches multiple active catalog items ({}); specify the exact item_id.",
+                        ids.join(", ")
+                    )));
+                }
+                Ok(None)
+            };
+
+        for (idx, line) in req.lines.iter_mut().enumerate() {
+            if line.unit_price < Decimal::ZERO {
                 continue;
             }
-            if let Some(stored) = MasterStore::get::<bomcad_master::ItemRecord>(conn, pid)?
-                .filter(|s| &s.company == ws.company() && s.status == "active")
-                && matches!(
-                    stored.data.kind,
-                    bomcad_master::ItemKind::Purchased
-                        | bomcad_master::ItemKind::Manufactured
-                        | bomcad_master::ItemKind::RawBarStock
-                )
-            {
-                found.push((idx, stored.data));
+            let pid = line.part_id.trim().to_string();
+            if line.is_service {
+                if !pid.is_empty()
+                    && let Some(item) = resolve_active_item(&pid)?
+                    && is_stocked_kind(item.kind)
+                {
+                    return Err(ErpError::Validation(format!(
+                        "Item {} ({}) is a stocked catalog item and cannot be billed with is_service=true; clear is_service so inventory is checked and issued.",
+                        item.id, item.name
+                    )));
+                }
+                continue;
+            }
+
+            if pid.is_empty() {
+                if has_active_stocked_catalog {
+                    let desc_lc = line.description.trim().to_ascii_lowercase();
+                    let first_tok = desc_lc
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                        .find(|t| !t.is_empty())
+                        .unwrap_or("");
+                    let matched_hint = active_stocked_items.iter().find(|it| {
+                        let name_lc = it.name.trim().to_ascii_lowercase();
+                        let sku_lc = it.sku.trim().to_ascii_lowercase();
+                        let id_lc = it.id.as_str().to_ascii_lowercase();
+                        (!name_lc.is_empty() && desc_lc == name_lc)
+                            || (!sku_lc.is_empty() && (first_tok == sku_lc || desc_lc == sku_lc))
+                            || (!id_lc.is_empty() && (first_tok == id_lc || desc_lc == id_lc))
+                    });
+                    if let Some(item) = matched_hint {
+                        return Err(ErpError::Validation(format!(
+                            "Invoice line '{}' matches stocked catalog item {} (SKU {}); select it from the catalog so inventory is checked and issued, or mark the line as labor/non-stock (is_service=true).",
+                            line.description.trim(),
+                            item.id,
+                            item.sku
+                        )));
+                    }
+                    return Err(ErpError::Validation(format!(
+                        "Invoice line '{}' has no catalog item selected; pick an active item so inventory is checked and issued, or mark the line as labor/non-stock (is_service=true).",
+                        line.description.trim()
+                    )));
+                }
+                continue;
+            }
+
+            if let Some(item) = resolve_active_item(&pid)? {
+                if is_stocked_kind(item.kind) {
+                    line.part_id = item.id.as_str().to_string();
+                    found.push((idx, item));
+                }
+            } else if inactive_keys_lc.contains(&pid.to_ascii_lowercase()) {
+                return Err(ErpError::Validation(format!(
+                    "Item '{pid}' is inactive or archived and cannot be billed as stock."
+                )));
+            } else if has_active_stocked_catalog {
+                return Err(ErpError::Validation(format!(
+                    "Unknown catalog item '{pid}'; select an active item by ID or unique SKU so inventory is checked and issued, or mark the line as labor/non-stock (is_service=true)."
+                )));
             }
         }
         Ok(found)
@@ -1027,40 +1142,78 @@ pub fn create_customer_invoice(
                 }
                 let ledger = StockLedger::project(&staged, ws.company())?;
                 let days = item.min_remaining_shelf_life_days.unwrap_or_default();
-                let mut candidates: Vec<(StockKey, Decimal, ValuationMethod, InventoryClass)> =
-                    ledger
-                        .positions()
-                        .filter(|pos| {
-                            pos.key.part_id == item.id
-                                && pos.key.bucket == StockBucket::Unrestricted
-                                && pos.base_unit == item.base_unit
-                                && pos.currency == ccy
-                        })
-                        .filter_map(|pos| {
-                            let plant_stock = report.stock(item.id.as_str(), pos.key.plant.as_str());
+
+                // Enforce one plant-wide available-to-sell cap per (item, plant) across all lots
+                // and draw candidate cost layers strictly oldest-first by (received_at, layer_id).
+                let mut plant_remaining_avail: BTreeMap<PlantId, Decimal> = BTreeMap::new();
+                let mut key_remaining_avail: BTreeMap<StockKey, Decimal> = BTreeMap::new();
+                let mut key_meta: BTreeMap<StockKey, (ValuationMethod, InventoryClass)> =
+                    BTreeMap::new();
+                let mut slices: Vec<(chrono::DateTime<chrono::Utc>, String, StockKey, Decimal)> =
+                    Vec::new();
+
+                for pos in ledger.positions().filter(|pos| {
+                    pos.key.part_id == item.id
+                        && pos.key.bucket == StockBucket::Unrestricted
+                        && pos.base_unit == item.base_unit
+                        && pos.currency == ccy
+                }) {
+                    let key_avail = ledger.usable_on_date_with_mhdrz(&pos.key, req.date, days);
+                    if key_avail <= Decimal::ZERO {
+                        continue;
+                    }
+                    plant_remaining_avail
+                        .entry(pos.key.plant.clone())
+                        .or_insert_with(|| {
+                            let plant_stock =
+                                report.stock(item.id.as_str(), pos.key.plant.as_str());
                             let usable_plant = ledger.available_for_part_on_date(
                                 &item.id,
                                 Some(&pos.key.plant),
                                 req.date,
                                 days,
                             );
-                            let avail = ledger
-                                .usable_on_date_with_mhdrz(&pos.key, req.date, days)
-                                .min(plant_stock.available_for_sale(usable_plant));
-                            (avail > Decimal::ZERO).then(|| {
-                                (
-                                    pos.key.clone(),
-                                    avail,
-                                    pos.valuation_method,
-                                    pos.inventory_class,
-                                )
-                            })
-                        })
-                        .collect();
-                candidates.sort_by(|a, b| a.0.cmp(&b.0));
+                            plant_stock.available_for_sale(usable_plant)
+                        });
+                    key_remaining_avail.insert(pos.key.clone(), key_avail);
+                    key_meta.insert(
+                        pos.key.clone(),
+                        (pos.valuation_method, pos.inventory_class),
+                    );
+
+                    let mut layered_qty = Decimal::ZERO;
+                    for layer in &pos.layers {
+                        if layer.remaining_qty > Decimal::ZERO {
+                            slices.push((
+                                layer.received_at,
+                                layer.layer_id.clone(),
+                                pos.key.clone(),
+                                layer.remaining_qty,
+                            ));
+                            layered_qty += layer.remaining_qty;
+                        }
+                    }
+                    if key_avail > layered_qty {
+                        slices.push((
+                            chrono::DateTime::<chrono::Utc>::MAX_UTC,
+                            String::new(),
+                            pos.key.clone(),
+                            key_avail - layered_qty,
+                        ));
+                    }
+                }
+
+                for (plant, cap) in &mut plant_remaining_avail {
+                    let plant_keys_sum: Decimal = key_remaining_avail
+                        .iter()
+                        .filter(|(k, _)| &k.plant == plant)
+                        .map(|(_, q)| *q)
+                        .sum();
+                    *cap = (*cap).min(plant_keys_sum);
+                }
 
                 let mut remaining = line.quantity;
-                let total_avail: Decimal = candidates.iter().map(|c| c.1).sum();
+                let total_avail: Decimal = plant_remaining_avail.values().copied().sum();
                 if total_avail < remaining {
                     return Err(ErpError::Validation(format!(
                         "{} has {} {} available for sale after orders and reserves.",
@@ -1070,11 +1223,44 @@ pub fn create_customer_invoice(
                     )));
                 }
 
-                for (key, avail, val_method, inv_class) in candidates {
+                slices.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+
+                let mut drawn_by_key: Vec<(StockKey, Decimal)> = Vec::new();
+                for (_, _, key, layer_qty) in slices {
                     if remaining <= Decimal::ZERO {
                         break;
                     }
-                    let take = remaining.min(avail);
+                    let plant_cap = plant_remaining_avail
+                        .get_mut(&key.plant)
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    let key_cap = key_remaining_avail
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    let take = remaining.min(layer_qty).min(key_cap).min(plant_cap);
+                    if take <= Decimal::ZERO {
+                        continue;
+                    }
+                    if let Some(p) = plant_remaining_avail.get_mut(&key.plant) {
+                        *p -= take;
+                    }
+                    if let Some(k) = key_remaining_avail.get_mut(&key) {
+                        *k -= take;
+                    }
+                    remaining -= take;
+                    match drawn_by_key.iter_mut().find(|(k, _)| k == &key) {
+                        Some((_, qty)) => *qty += take,
+                        None => drawn_by_key.push((key, take)),
+                    }
+                }
+
+                for (key, take) in drawn_by_key {
+                    let (val_method, inv_class) = key_meta[&key];
                     let policy = LedgerPolicy::new(ccy)
                         .with_writer(BOOKS_WRITER_ID)
                         .with_company_part(
@@ -1100,7 +1286,6 @@ pub fn create_customer_invoice(
                     mvt.lot_id = key.lot_id;
                     mvt.serial_no = key.serial_no;
                     LedgerService::post_movement(&staged, &actor, &policy, mvt)?;
-                    remaining -= take;
                 }
             }
 

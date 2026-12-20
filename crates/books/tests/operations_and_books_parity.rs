@@ -1311,7 +1311,7 @@ fn opening_sec179_carryforward_loan_reversal_cutoff_and_atomic_payroll_reversal(
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
             asset_ids: vec!["SPRAY-CF".into()],
-            business_income_limit: None,
+            business_income_limit: Some(dec("50000.00")),
             tax_regime: None,
             sign_off: owner_sign_off(),
         },

@@ -511,6 +511,14 @@ pub(super) fn parse_csv_statement_internal(
                     .map_err(|e| ErpError::Validation(format!("row {} credit: {e}", row_num + 2)))?
                     .abs()
             };
+            if debit_mag > Decimal::ZERO && credit_mag > Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "row {}: ambiguous bank statement row has both non-zero debit ({}) and credit ({}); split into separate rows",
+                    row_num + 2,
+                    debit_mag,
+                    credit_mag
+                )));
+            }
             normalize_zero(credit_mag - debit_mag)
         };
 

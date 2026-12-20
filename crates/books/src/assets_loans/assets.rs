@@ -173,6 +173,22 @@ pub fn register_fixed_asset(
             "bonus_depreciation_rate_override ({rate}) must be within 0..=1"
         )));
     }
+    let obbba_cutoff = NaiveDate::from_ymd_opt(2025, 1, 19).expect("valid OBBBA cutoff date");
+    let effective_regime = req
+        .tax_regime
+        .unwrap_or_else(|| DepreciationTaxRegime::default_for_year(req.in_service_date.year()));
+    if req.bonus_depreciation_elected
+        && resolved_method.is_bonus_eligible()
+        && !is_real_property
+        && req.bonus_depreciation_rate_override.is_none()
+        && effective_regime == DepreciationTaxRegime::Obbba2025
+        && req.in_service_date > obbba_cutoff
+        && req.acquisition_date.is_none()
+    {
+        return Err(ErpError::Validation(
+            "OBBBA 100% bonus depreciation requires an explicit acquisition_date (binding contract date) for property placed in service after 2025-01-19; supply acquisition_date or select tcja_phase_down".into(),
+        ));
+    }
 
     let useful_life_months = req.useful_life_months.unwrap_or(match resolved_method {
         DepreciationMethod::StraightLine => 60,
@@ -1063,14 +1079,14 @@ pub fn preview_depreciation(
                 if desired_179 > Decimal::ZERO {
                     let elected = desired_179.min(remaining_dollar_cap);
                     remaining_dollar_cap = (remaining_dollar_cap - elected).max(Decimal::ZERO);
-                    let allowed = match remaining_income_cap.as_mut() {
-                        Some(inc) => {
-                            let take = elected.min(*inc);
-                            *inc = (*inc - take).max(Decimal::ZERO);
-                            take
-                        }
-                        None => elected,
+                    let Some(inc) = remaining_income_cap.as_mut() else {
+                        return Err(ErpError::Validation(format!(
+                            "Section 179 deduction on asset '{}' requires an explicit business_income_limit (IRC § 179(b)(3)) so the deduction never exceeds taxable business income; pass 0.00 if no taxable business income is available",
+                            asset.asset_id
+                        )));
                     };
+                    let allowed = elected.min(*inc);
+                    *inc = (*inc - allowed).max(Decimal::ZERO);
                     let cf = round_ccy((elected - allowed).max(Decimal::ZERO), ccy);
                     total_sec179_carryforward += cf;
                     (Some(allowed), elected, cf)
@@ -1100,14 +1116,14 @@ pub fn preview_depreciation(
                 if prior_cf > Decimal::ZERO {
                     let cap_by_basis = (as_of_cost - prior_accum).max(Decimal::ZERO);
                     let eligible_cf = prior_cf.min(remaining_dollar_cap).min(cap_by_basis);
-                    let allowed_cf = match remaining_income_cap.as_mut() {
-                        Some(inc) => {
-                            let take = eligible_cf.min(*inc);
-                            *inc = (*inc - take).max(Decimal::ZERO);
-                            take
-                        }
-                        None => eligible_cf,
+                    let Some(inc) = remaining_income_cap.as_mut() else {
+                        return Err(ErpError::Validation(format!(
+                            "Section 179 carryforward deduction on asset '{}' requires an explicit business_income_limit (IRC § 179(b)(3)); pass 0.00 if no taxable business income is available",
+                            asset.asset_id
+                        )));
                     };
+                    let allowed_cf = eligible_cf.min(*inc);
+                    *inc = (*inc - allowed_cf).max(Decimal::ZERO);
                     remaining_dollar_cap = (remaining_dollar_cap - allowed_cf).max(Decimal::ZERO);
                     let rem_cf = round_ccy((prior_cf - allowed_cf).max(Decimal::ZERO), ccy);
                     total_sec179_carryforward += rem_cf;
@@ -1118,6 +1134,24 @@ pub fn preview_depreciation(
             } else {
                 (None, Decimal::ZERO, Decimal::ZERO)
             };
+
+        let obbba_cutoff = NaiveDate::from_ymd_opt(2025, 1, 19).expect("valid OBBBA cutoff date");
+        let asset_effective_regime = asset.tax_regime.unwrap_or(run_regime);
+        if req.tax_year == asset.in_service_date.year()
+            && !same_year_personal_disposal
+            && asset.bonus_depreciation_elected
+            && asset.method.is_bonus_eligible()
+            && !asset.is_real_property
+            && asset.bonus_depreciation_rate_override.is_none()
+            && asset_effective_regime == DepreciationTaxRegime::Obbba2025
+            && asset.in_service_date > obbba_cutoff
+            && asset.acquisition_date.is_none()
+        {
+            return Err(ErpError::Validation(format!(
+                "Asset '{}' elects OBBBA 100% bonus depreciation after 2025-01-19 without an explicit acquisition_date; supply acquisition_date or switch to tcja_phase_down",
+                asset.asset_id
+            )));
+        }
 
         let (sec179, bonus, regular, rec_yr, conv) =
             compute_asset_year_depreciation_with_carryforward(

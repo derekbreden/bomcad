@@ -69,18 +69,29 @@ export interface WorkspaceSalesCustomer {
   name?: string;
 }
 
-/** A company item the line names, by its name or SKU, sold in the same unit. */
+/** A company item the line names, by its name, ID, or SKU, sold in the same unit. */
 export interface CatalogItem {
   id: string;
   sku?: string;
   name: string;
+  kind?: string;
   base_unit?: string;
 }
 
 export function catalogMatch(line: GuestSalesLine, items: readonly CatalogItem[]) {
   const named = line.description.trim().toLowerCase();
-  return items.find(item => [item.name, item.sku].some(label => label?.trim().toLowerCase() === named)
-    && stockUnit(item.base_unit ?? "ea") === stockUnit(line.unit));
+  const firstToken = named.split(/[^a-z0-9_-]+/).find(Boolean) ?? "";
+  return items.find(item => {
+    if (stockUnit(item.base_unit ?? "ea") !== stockUnit(line.unit)) return false;
+    const labels = [item.name, item.sku, item.id]
+      .map(label => label?.trim().toLowerCase())
+      .filter((label): label is string => Boolean(label));
+    if (labels.some(label => label === named)) return true;
+    const codeLabels = [item.sku, item.id]
+      .map(label => label?.trim().toLowerCase())
+      .filter((label): label is string => Boolean(label));
+    return Boolean(firstToken && codeLabels.some(code => code === firstToken));
+  });
 }
 
 function amount(value: string, digits: number) {
@@ -148,15 +159,28 @@ export function quoteInvoiceRequest(record: GuestSalesRecord, company: string) {
 }
 
 /** An invoice no quote in the workspace bills: posted to open balances on its own. */
-export function invoiceRequest(record: GuestSalesRecord, company: string, customer: WorkspaceSalesCustomer) {
+export function invoiceRequest(
+  record: GuestSalesRecord,
+  company: string,
+  customer: WorkspaceSalesCustomer,
+  items: readonly CatalogItem[] = [],
+) {
   const fields = record.draft;
   return {
     company, invoice_id: record.id, date: fields.date, due_date: fields.dueDate || undefined,
     customer_id: customer.id, customer_name: customer.name ?? fields.customer.trim(),
     tax_amount: tax(fields), estimate_id: record.from,
-    lines: fields.lines.map(line => ({
-      description: line.description.trim(), quantity: amount(line.quantity, 6), unit_price: amount(line.unitPrice, 2), is_service: true,
-    })),
+    lines: fields.lines.map(line => {
+      const matched = catalogMatch(line, items);
+      const isStocked = Boolean(matched && matched.kind !== "service");
+      return {
+        ...(matched && { part_id: matched.id }),
+        description: line.description.trim(),
+        quantity: amount(line.quantity, 6),
+        unit_price: amount(line.unitPrice, 2),
+        is_service: !isStocked,
+      };
+    }),
     customer_document: customerDocument(record),
   };
 }
@@ -189,7 +213,11 @@ export async function saveWorkspaceSale(client: QueryClient, tenant: string, com
   } else if (quote) {
     await bomcadApi.invoiceSalesQuote(tenant, quote, quoteInvoiceRequest(record, company));
   } else {
-    await bomcadApi.booksOp(tenant, "books.invoices.create", invoiceRequest(record, company, await realCustomer(tenant, company, record.draft, customer)));
+    await bomcadApi.booksOp(
+      tenant,
+      "books.invoices.create",
+      invoiceRequest(record, company, await realCustomer(tenant, company, record.draft, customer), items),
+    );
   }
   const keys = record.kind === "invoice"
     ? ["books-invoices", "statements", "overview", "sales-quotes", "master-contacts"]

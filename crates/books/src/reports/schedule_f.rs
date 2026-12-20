@@ -396,6 +396,7 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
             || lower.contains("custom harvest")
             || lower.contains("custom combin")
             || lower.contains("spraying")
+            || lower.contains("sprayer")
             || lower.contains("spray service")
             || lower.contains("machine work")
         {
@@ -482,14 +483,14 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
     if lower.contains("fertilizer") || lower.contains("lime") {
         return Some("Schedule F Line 17");
     }
+    if lower.contains("repair") || lower.contains("maintenance") {
+        return Some("Schedule F Line 25");
+    }
     if lower.contains("seed") || lower.contains("plant") {
         return Some("Schedule F Line 26");
     }
     if lower.contains("feed") {
         return Some("Schedule F Line 16");
-    }
-    if lower.contains("repair") || lower.contains("maintenance") {
-        return Some("Schedule F Line 25");
     }
     if lower.contains("fuel") || lower.contains("diesel") || lower.contains("gasoline") || lower.contains("gas ") {
         return Some("Schedule F Line 19");

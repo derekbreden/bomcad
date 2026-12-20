@@ -20,6 +20,11 @@ struct UnlinkedOrigin {
     je_id: String,
     posting_date: NaiveDate,
     is_ar: bool,
+    /// `true` when this journal *increases* AR (`Dr 1200`) or AP (`Cr 2100`), such as an
+    /// unlinked invoice/bill or a separate AP FX loss adjustment (`Dr 6110 / Cr 2100`);
+    /// `false` when it *reduces* AR (`Cr 1200`) or AP (`Dr 2100`), such as an AP FX gain
+    /// adjustment (`Dr 2100 / Cr 4910`).
+    increases_balance: bool,
     total: Decimal,
     remaining: Decimal,
     tokens: BTreeSet<String>,
@@ -31,6 +36,12 @@ pub(super) type TracedGlSlice = (bool, String, Decimal, Decimal, Decimal);
 pub(super) struct UnlinkedGlTracer {
     origins: Vec<UnlinkedOrigin>,
     settled_by_je: BTreeMap<String, Vec<(bool, String, Decimal, Decimal)>>,
+    /// Cash excess/shortfall on subledger settlements that occurred before a later-dated
+    /// standalone adjustment journal (e.g. a Feb 16 FX loss/gain journal closing a Feb 15 payment).
+    pending_ap_excess: Decimal,
+    pending_ap_shortfall: Decimal,
+    pending_ar_excess: Decimal,
+    pending_ar_shortfall: Decimal,
 }
 
 fn extract_match_tokens(entry: &JournalEntry) -> BTreeSet<String> {
@@ -101,35 +112,49 @@ impl UnlinkedGlTracer {
             if !has_pnl {
                 continue;
             }
-            let dr_ar: Decimal = entry
+            let ar_net: Decimal = entry
                 .lines
                 .iter()
                 .filter(|l| is_cash_basis_excluded_asset(catalog, &l.account))
                 .map(|l| l.functional_debit - l.functional_credit)
                 .sum();
-            let cr_ap: Decimal = entry
+            let ap_net: Decimal = entry
                 .lines
                 .iter()
                 .filter(|l| is_cash_basis_excluded_payable(catalog, &l.account))
                 .map(|l| l.functional_credit - l.functional_debit)
                 .sum();
-            if dr_ar > Decimal::ZERO {
+            let touches_settlement = entry.lines.iter().any(|l| {
+                matches!(
+                    l.account.as_str(),
+                    accounts::CASH
+                        | accounts::UNDEPOSITED_FUNDS
+                        | accounts::PROCESSOR_CLEARING
+                        | accounts::CREDIT_CARD
+                        | accounts::OPERATING_LOC
+                ) || catalog.get(&l.account).is_some_and(|a| a.role.is_settlement_like())
+            });
+            if !ar_net.is_zero() && !touches_settlement {
+                let abs = ar_net.abs().round_dp(2);
                 origins.push(UnlinkedOrigin {
                     je_id: entry.id.clone(),
                     posting_date: entry.posting_date,
                     is_ar: true,
-                    total: dr_ar.round_dp(2),
-                    remaining: dr_ar.round_dp(2),
+                    increases_balance: ar_net > Decimal::ZERO,
+                    total: abs,
+                    remaining: abs,
                     tokens: extract_match_tokens(entry),
                 });
             }
-            if cr_ap > Decimal::ZERO {
+            if !ap_net.is_zero() && !touches_settlement {
+                let abs = ap_net.abs().round_dp(2);
                 origins.push(UnlinkedOrigin {
                     je_id: entry.id.clone(),
                     posting_date: entry.posting_date,
                     is_ar: false,
-                    total: cr_ap.round_dp(2),
-                    remaining: cr_ap.round_dp(2),
+                    increases_balance: ap_net > Decimal::ZERO,
+                    total: abs,
+                    remaining: abs,
                     tokens: extract_match_tokens(entry),
                 });
             }
@@ -137,11 +162,67 @@ impl UnlinkedGlTracer {
         Self {
             origins,
             settled_by_je: BTreeMap::new(),
+            pending_ap_excess: Decimal::ZERO,
+            pending_ap_shortfall: Decimal::ZERO,
+            pending_ar_excess: Decimal::ZERO,
+            pending_ar_shortfall: Decimal::ZERO,
         }
     }
 
     pub(super) fn has_origins(&self) -> bool {
         !self.origins.is_empty()
+    }
+
+    fn match_origins(
+        &mut self,
+        entry: &JournalEntry,
+        is_ar: bool,
+        increases_balance: bool,
+        target_amt: Decimal,
+    ) -> (Vec<(bool, String, Decimal, Decimal)>, Decimal) {
+        let target_amt = target_amt.round_dp(2);
+        if target_amt <= Decimal::ZERO || self.origins.is_empty() {
+            return (Vec::new(), target_amt.max(Decimal::ZERO));
+        }
+        let settle_tokens = extract_match_tokens(entry);
+        let mut ranked: Vec<(usize, usize, bool, NaiveDate, String)> = self
+            .origins
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                o.is_ar == is_ar
+                    && o.increases_balance == increases_balance
+                    && o.remaining > Decimal::ZERO
+                    && o.posting_date <= entry.posting_date
+            })
+            .map(|(idx, o)| {
+                let overlap = o.tokens.intersection(&settle_tokens).count();
+                let exact_amt = o.remaining == target_amt;
+                (idx, overlap, exact_amt, o.posting_date, o.je_id.clone())
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.4.cmp(&b.4))
+        });
+        let mut matched = Vec::new();
+        let mut rem = target_amt;
+        for (idx, _, _, _, _) in ranked {
+            if rem <= Decimal::ZERO {
+                break;
+            }
+            let origin = &mut self.origins[idx];
+            let take = rem.min(origin.remaining).round_dp(2);
+            if take <= Decimal::ZERO {
+                continue;
+            }
+            origin.remaining = (origin.remaining - take).round_dp(2);
+            rem = (rem - take).round_dp(2);
+            matched.push((is_ar, origin.je_id.clone(), origin.total, take));
+        }
+        (matched, rem)
     }
 
     /// Traces a cash journal that clears AR (`Cr 1200`) or AP (`Dr 2100`) without a subledger
@@ -177,48 +258,10 @@ impl UnlinkedGlTracer {
             .sum::<Decimal>()
             .round_dp(2);
 
-        let settle_tokens = extract_match_tokens(entry);
         let mut matched: Vec<(bool, String, Decimal, Decimal)> = Vec::new();
-
         for (is_ar, target_amt) in [(true, cr_ar), (false, dr_ap)] {
-            if target_amt <= Decimal::ZERO {
-                continue;
-            }
-            let mut ranked: Vec<(usize, usize, bool, NaiveDate, String)> = self
-                .origins
-                .iter()
-                .enumerate()
-                .filter(|(_, o)| {
-                    o.is_ar == is_ar
-                        && o.remaining > Decimal::ZERO
-                        && o.posting_date <= entry.posting_date
-                })
-                .map(|(idx, o)| {
-                    let overlap = o.tokens.intersection(&settle_tokens).count();
-                    let exact_amt = o.remaining == target_amt;
-                    (idx, overlap, exact_amt, o.posting_date, o.je_id.clone())
-                })
-                .collect();
-            ranked.sort_by(|a, b| {
-                b.1.cmp(&a.1)
-                    .then_with(|| b.2.cmp(&a.2))
-                    .then_with(|| a.3.cmp(&b.3))
-                    .then_with(|| a.4.cmp(&b.4))
-            });
-            let mut rem = target_amt;
-            for (idx, _, _, _, _) in ranked {
-                if rem <= Decimal::ZERO {
-                    break;
-                }
-                let origin = &mut self.origins[idx];
-                let take = rem.min(origin.remaining).round_dp(2);
-                if take <= Decimal::ZERO {
-                    continue;
-                }
-                origin.remaining = (origin.remaining - take).round_dp(2);
-                rem = (rem - take).round_dp(2);
-                matched.push((is_ar, origin.je_id.clone(), origin.total, take));
-            }
+            let (m, _) = self.match_origins(entry, is_ar, true, target_amt);
+            matched.extend(m);
         }
 
         if !matched.is_empty() {
@@ -228,6 +271,107 @@ impl UnlinkedGlTracer {
             .into_iter()
             .map(|(is_ar, o_id, o_tot, amt)| (is_ar, o_id, o_tot, amt, Decimal::ONE))
             .collect()
+    }
+
+    /// Traces any residual AR/AP movement on a subledger receipt/payment journal beyond the
+    /// originating invoice/bill's booked amount — e.g., a separate realized FX loss journal
+    /// (`Dr 6110 / Cr 2100 $4`) cleared alongside a `$119` AP cash payment of a `$115` bill,
+    /// or a separate realized FX gain journal (`Dr 2100 / Cr 4910 $4`) paired with a `$111`
+    /// cash payment settling a `$115` bill.
+    pub(super) fn trace_subledger_residual(
+        &mut self,
+        entry: &JournalEntry,
+        is_ar: bool,
+        subledger_settled: Decimal,
+        sign: Decimal,
+        catalog: &BTreeMap<AccountCode, BooksAccount>,
+    ) -> Vec<TracedGlSlice> {
+        if sign < Decimal::ZERO {
+            if let Some(orig_id) = entry.reverses_entry_id.as_deref()
+                && let Some(prev) = self.settled_by_je.get(orig_id)
+            {
+                return prev
+                    .iter()
+                    .map(|(ar, o_id, o_tot, amt)| (*ar, o_id.clone(), *o_tot, *amt, -Decimal::ONE))
+                    .collect();
+            }
+            return Vec::new();
+        }
+        let gl_settled: Decimal = if is_ar {
+            entry
+                .lines
+                .iter()
+                .filter(|l| is_cash_basis_excluded_asset(catalog, &l.account))
+                .map(|l| l.functional_credit - l.functional_debit)
+                .sum::<Decimal>()
+                .round_dp(2)
+        } else {
+            entry
+                .lines
+                .iter()
+                .filter(|l| is_cash_basis_excluded_payable(catalog, &l.account))
+                .map(|l| l.functional_debit - l.functional_credit)
+                .sum::<Decimal>()
+                .round_dp(2)
+        };
+        let delta = (gl_settled - subledger_settled.round_dp(2)).round_dp(2);
+        if delta.is_zero() {
+            return Vec::new();
+        }
+        let (increases_balance, target) = if delta > Decimal::ZERO {
+            (true, delta)
+        } else {
+            (false, -delta)
+        };
+        let (matched, leftover) = self.match_origins(entry, is_ar, increases_balance, target);
+        if leftover > Decimal::ZERO {
+            match (is_ar, increases_balance) {
+                (false, true) => self.pending_ap_excess += leftover,
+                (false, false) => self.pending_ap_shortfall += leftover,
+                (true, true) => self.pending_ar_excess += leftover,
+                (true, false) => self.pending_ar_shortfall += leftover,
+            }
+        }
+        if !matched.is_empty() {
+            self.settled_by_je.insert(entry.id.clone(), matched.clone());
+        }
+        matched
+            .into_iter()
+            .map(|(ar, o_id, o_tot, amt)| (ar, o_id, o_tot, amt, Decimal::ONE))
+            .collect()
+    }
+
+    /// Settles a standalone AR/AP adjustment journal (e.g. a realized FX loss/gain journal)
+    /// posted *after* the cash settlement that already paid/received the difference.
+    pub(super) fn settle_deferred_origin_if_prepaid(
+        &mut self,
+        entry: &JournalEntry,
+    ) -> Vec<TracedGlSlice> {
+        let mut out = Vec::new();
+        for origin in &mut self.origins {
+            if origin.je_id != entry.id || origin.remaining <= Decimal::ZERO {
+                continue;
+            }
+            let pool = match (origin.is_ar, origin.increases_balance) {
+                (false, true) => &mut self.pending_ap_excess,
+                (false, false) => &mut self.pending_ap_shortfall,
+                (true, true) => &mut self.pending_ar_excess,
+                (true, false) => &mut self.pending_ar_shortfall,
+            };
+            let take = origin.remaining.min(*pool).round_dp(2);
+            if take > Decimal::ZERO {
+                origin.remaining = (origin.remaining - take).round_dp(2);
+                *pool = (*pool - take).round_dp(2);
+                out.push((
+                    origin.is_ar,
+                    origin.je_id.clone(),
+                    origin.total,
+                    take,
+                    Decimal::ONE,
+                ));
+            }
+        }
+        out
     }
 }
 
@@ -717,4 +861,49 @@ impl AccruedPayrollTaxTracer {
 
         (BTreeMap::new(), Vec::new(), Vec::new())
     }
+}
+
+pub(super) fn allocate_cumulative_lines(
+    bases: &[Decimal],
+    cum_settled: Decimal,
+    orig_grand: Decimal,
+    ccy: bomcad_erp_core::Currency,
+) -> Vec<Decimal> {
+    if bases.is_empty() || cum_settled.is_zero() || orig_grand <= Decimal::ZERO {
+        return vec![Decimal::ZERO; bases.len()];
+    }
+    if cum_settled == orig_grand {
+        return bases.to_vec();
+    }
+    let total_base: Decimal = bases.iter().copied().sum();
+    let target_total = crate::round_ccy(total_base * cum_settled / orig_grand, ccy);
+    let mut rounded = Vec::with_capacity(bases.len());
+    let mut errs = Vec::with_capacity(bases.len());
+    for &b in bases {
+        let exact = b * cum_settled / orig_grand;
+        let r = crate::round_ccy(exact, ccy);
+        rounded.push(r);
+        errs.push(exact - r);
+    }
+    let step = Decimal::new(1, ccy.minor_units());
+    let mut rem = target_total - rounded.iter().copied().sum::<Decimal>();
+    while !rem.is_zero() {
+        let delta = if rem > Decimal::ZERO { step } else { -step };
+        let best = if rem > Decimal::ZERO {
+            errs.iter()
+                .enumerate()
+                .max_by(|(ai, a), (bi, b)| a.cmp(b).then_with(|| bi.cmp(ai)))
+                .map(|(i, _)| i)
+        } else {
+            errs.iter()
+                .enumerate()
+                .min_by(|(ai, a), (bi, b)| a.cmp(b).then_with(|| ai.cmp(bi)))
+                .map(|(i, _)| i)
+        };
+        let Some(idx) = best else { break };
+        rounded[idx] += delta;
+        errs[idx] -= delta;
+        rem -= delta;
+    }
+    rounded
 }

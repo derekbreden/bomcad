@@ -519,12 +519,24 @@ export function RegisterFixedAssetModal({
 
         <div className="form-grid">
           <div className="field">
-            <label htmlFor="fa-acq-date">Acquisition Date (Optional)</label>
+            <label htmlFor="fa-acq-date">
+              {bonusElected && taxRegime === "obbba_2025" && inServiceDate > "2025-01-19"
+                ? "Acquisition Date (Required for OBBBA bonus)"
+                : "Acquisition Date (Optional)"}
+            </label>
             <input
               id="fa-acq-date"
               type="date"
               className="input mono"
               value={acquisitionDate}
+              required={
+                bonusElected &&
+                taxRegime === "obbba_2025" &&
+                inServiceDate > "2025-01-19" &&
+                method !== "straight_line" &&
+                method !== "macrs27_5_mm" &&
+                method !== "macrs39_mm"
+              }
               onChange={(e) => setAcquisitionDate(e.target.value)}
               data-testid="asset-acquisition-date-input"
             />
@@ -855,7 +867,7 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
                 step="0.01"
                 min="0"
                 className="input mono num"
-                placeholder="Optional"
+                placeholder="Required if Section 179 elected"
                 value={businessIncomeLimit}
                 disabled={submitting}
                 onChange={(e) => setBusinessIncomeLimit(e.target.value)}

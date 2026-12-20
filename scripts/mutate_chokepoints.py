@@ -87,8 +87,8 @@ MUTANTS: list[Mutant] = [
     Mutant(
         name="tenant_db_skip_period_lock",
         rel_path="crates/platform-db/src/sqlite_pool.rs",
-        target="                if !exists {\n                    bomcad_erp_core::check_open_period_for_sqlite(tx, &ev.company, period)?;\n                }",
-        replacement="                if !exists {\n                    let _ = (tx, &ev.company, period);\n                }",
+        target="                    bomcad_erp_core::check_open_period_for_sqlite(tx, &ev.company, period)?;\n                }",
+        replacement="                    let _ = (tx, &ev.company, period);\n                }",
         test_cmd=("cargo", "test", "--locked", "-p", "bomcad-erp-core", "--test", "kernel_differential"),
     ),
     Mutant(

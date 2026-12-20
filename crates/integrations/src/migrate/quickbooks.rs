@@ -1712,16 +1712,24 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                 match active_tx.as_mut() {
                     Some(tx) => {
                         let spl_date = m.get("DATE").map(String::as_str).unwrap_or("").trim();
-                        if !spl_date.is_empty()
-                            && !tx.date_str.trim().is_empty()
-                            && let (Ok(hdr_d), Ok(row_d)) =
-                                (parse_qb_date(&tx.date_str), parse_qb_date(spl_date))
-                            && row_d != hdr_d
-                        {
-                            staged.errors.push(format!(
-                                "IIF line {line_no} ({}): SPL date '{row_d}' conflicts with TRNS header date '{hdr_d}'",
-                                tx.trns_id
-                            ));
+                        if !spl_date.is_empty() {
+                            match parse_qb_date(spl_date) {
+                                Err(msg) => staged.errors.push(format!(
+                                    "IIF line {line_no} ({}): invalid SPL DATE '{spl_date}': {msg}",
+                                    tx.trns_id
+                                )),
+                                Ok(row_d) => {
+                                    if !tx.date_str.trim().is_empty()
+                                        && let Ok(hdr_d) = parse_qb_date(&tx.date_str)
+                                        && row_d != hdr_d
+                                    {
+                                        staged.errors.push(format!(
+                                            "IIF line {line_no} ({}): SPL date '{row_d}' conflicts with TRNS header date '{hdr_d}'",
+                                            tx.trns_id
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         tx.rows.push(IifTxRow {
                             line_no,
@@ -1801,6 +1809,13 @@ fn finalize_iif_tx(
         if row.accnt.trim().is_empty() {
             staged.errors.push(format!(
                 "IIF line {} ({}): missing ACCNT on transaction line",
+                row.line_no, tx.trns_id
+            ));
+            continue;
+        }
+        if row.amount_str.trim().is_empty() {
+            staged.errors.push(format!(
+                "IIF line {} ({}): missing AMOUNT on transaction line (blank amount is rejected instead of treated as zero; supply explicit 0.00 for an intentional zero/void line)",
                 row.line_no, tx.trns_id
             ));
             continue;

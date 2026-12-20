@@ -10,7 +10,7 @@ import {
 import { DrawerModal } from "../../../components/DrawerModal";
 import { bomcadApi, formatApiError } from "../../../api/client";
 import type { CounterSale } from "../../../types/counter";
-import type { PostalAddress } from "../../../types/domain";
+import type { ItemRecord, PostalAddress } from "../../../types/domain";
 import { currencyMinorUnits, formatMoney, formatShortDate, parseDecimal, paymentTermsLabel, todayIsoDate } from "../../../lib/format";
 import {
   LOCAL_JURISDICTION_PRESETS,
@@ -207,8 +207,10 @@ export function CreateInvoiceModal({
 }: CreateInvoiceModalProps) {
   const {
     activeTenant,
+    activeCompany,
     activeTenantProfile,
     isLiveServerConnected,
+    liveAuthenticated,
     pushToast,
     reportApiError,
   } = useAppState();
@@ -221,6 +223,58 @@ export function CreateInvoiceModal({
   const decimals = currencyMinorUnits(currency);
   const shipCountry = order?.shipTo?.country_iso2 || "US";
   const showStateTax = !isAgFarm && shipCountry === "US";
+
+  const catalogQuery = useQuery({
+    queryKey: ["master", activeTenant, "items", activeCompany],
+    queryFn: () =>
+      bomcadApi.listMaster<ItemRecord>(activeTenant, "items", {
+        company: activeCompany || undefined,
+        include_archived: false,
+        limit: 1000,
+      }),
+    enabled: liveAuthenticated && open && !order,
+    retry: false,
+  });
+  const catalogItems = useMemo(() => {
+    const raw = catalogQuery.data?.items ?? [];
+    return raw.map((row) => {
+      const data = row.data ?? (row as unknown as ItemRecord);
+      const kind = String(data.kind ?? "").toLowerCase();
+      const stocked = kind === "purchased" || kind === "manufactured" || kind === "raw_bar_stock";
+      const sellPrice = String(data.default_sell_price ?? "");
+      return {
+        id: row.id || data.id,
+        sku: String(data.sku ?? ""),
+        name: String(data.name ?? row.id),
+        stocked,
+        sellPrice: parseDecimal(sellPrice) > 0 ? parseDecimal(sellPrice).toFixed(decimals) : "",
+      };
+    });
+  }, [catalogQuery.data, decimals]);
+  const hasStockedCatalog = useMemo(() => catalogItems.some((item) => item.stocked), [catalogItems]);
+  const showCatalogPicker = !order && (!isAgFarm || catalogItems.length > 0);
+  const catalogOptions = useMemo(
+    () => [
+      {
+        value: "__service__",
+        label: "Labor / non-stock service",
+        detail: "No inventory check or issue",
+        aside: "Service",
+      },
+      ...catalogItems.map((item) => ({
+        value: item.id,
+        label: item.name,
+        detail: [
+          item.sku || item.id,
+          item.stocked ? "Stocked · checks & issues inventory" : "Catalog service",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        aside: item.sellPrice ? money(item.sellPrice) : undefined,
+      })),
+    ],
+    [catalogItems, currency],
+  );
 
   const accounts = usePostingAccounts(open);
   const liveRevenueAccounts = useMemo(() => accounts.filter(a =>
@@ -268,7 +322,7 @@ export function CreateInvoiceModal({
       description: "",
       quantity: "1",
       unit_price: "0.00",
-      is_service: booksDefaults.invoiceLineIsService,
+      is_service: true,
       revenue_account: "",
       deduction_expense_account: "",
     },
@@ -425,6 +479,20 @@ export function CreateInvoiceModal({
         return lineObj;
       });
 
+    const unlinkedNonService = hasStockedCatalog
+      ? cleanedLines.find(
+          (l) => !l.is_service && !String(l.part_id ?? "").trim() && parseDecimal(String(l.unit_price ?? "0")) >= 0,
+        )
+      : undefined;
+    if (unlinkedNonService) {
+      pushToast({
+        tone: "warn",
+        title: "Choose a catalog item or mark as service",
+        detail: `Select a catalog item for "${String(unlinkedNonService.description)}" so stock is checked, or pick Labor / non-stock service.`,
+      });
+      return;
+    }
+
     if (cleanedLines.length === 0) {
       pushToast({
         tone: "warn",
@@ -476,6 +544,7 @@ export function CreateInvoiceModal({
           queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["books-deposits", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["books-stock", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["stock", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
@@ -672,7 +741,7 @@ export function CreateInvoiceModal({
                     description: "",
                     quantity: "1",
                     unit_price: "0.00",
-                    is_service: booksDefaults.invoiceLineIsService,
+                    is_service: true,
                     revenue_account: "",
                     deduction_expense_account: "",
                   },
@@ -694,6 +763,46 @@ export function CreateInvoiceModal({
                   alignItems: "end",
                 }}
               >
+                {showCatalogPicker && (
+                  <div className="field" style={{ gridColumn: "1 / -1" }}>
+                    <label htmlFor={`inv-line-item-${idx}`}>Catalog item or labor / non-stock</label>
+                    <SearchSelect
+                      id={`inv-line-item-${idx}`}
+                      value={line.part_id || (line.is_service ? "__service__" : "")}
+                      options={catalogOptions}
+                      placeholder="Select a stocked part by SKU/name, or Labor / non-stock service…"
+                      emptyText="No matching catalog items"
+                      testId={`inv-line-item-${idx}`}
+                      onChange={(chosen) => {
+                        if (chosen === "__service__" || !chosen) {
+                          setLines((prev) =>
+                            prev.map((r) =>
+                              r.id === line.id ? { ...r, part_id: "", is_service: true } : r,
+                            ),
+                          );
+                          return;
+                        }
+                        const picked = catalogItems.find((it) => it.id === chosen);
+                        if (!picked) return;
+                        setLines((prev) =>
+                          prev.map((r) => {
+                            if (r.id !== line.id) return r;
+                            const prevItem = catalogItems.find((it) => it.id === r.part_id);
+                            const replaceDesc = !r.description.trim() || (prevItem && r.description.trim() === prevItem.name);
+                            const replacePrice = parseDecimal(r.unit_price) === 0 || (prevItem && r.unit_price === prevItem.sellPrice);
+                            return {
+                              ...r,
+                              part_id: picked.id,
+                              is_service: !picked.stocked,
+                              description: replaceDesc ? picked.name : r.description,
+                              unit_price: replacePrice && picked.sellPrice ? picked.sellPrice : r.unit_price,
+                            };
+                          }),
+                        );
+                      }}
+                    />
+                  </div>
+                )}
                 <div className="field">
                   <label htmlFor={`inv-line-desc-${idx}`}>Description</label>
                   <input
