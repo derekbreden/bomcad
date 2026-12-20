@@ -16,6 +16,8 @@
 //!   [`CompanyBranding`], [`StockBucketKind`], [`JournalPoster`], [`StockMovementService`],
 //!   [`DocumentRenderer`], [`ProposalRecord`], [`DeepLink`]).
 
+#![cfg_attr(not(test), deny(clippy::float_arithmetic, clippy::unwrap_used))]
+
 pub mod accounting;
 pub mod allocation;
 pub mod calendar;
@@ -26,6 +28,7 @@ pub mod money;
 pub mod org;
 pub mod rbac;
 pub mod store;
+pub mod store_invariants;
 pub mod uom;
 
 pub use accounting::*;
@@ -37,4 +40,5 @@ pub use money::*;
 pub use org::*;
 pub use rbac::*;
 pub use store::*;
+pub use store_invariants::*;
 pub use uom::*;

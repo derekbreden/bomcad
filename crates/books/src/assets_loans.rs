@@ -1790,7 +1790,8 @@ pub fn compute_asset_year_depreciation(
             .as_ref()
             .filter(|d| d.disposal_date.year() == dy)
             .map(|d| d.disposal_date)
-            .unwrap_or_else(|| NaiveDate::from_ymd_opt(dy, 6, 30).unwrap())
+            .or_else(|| NaiveDate::from_ymd_opt(dy, 6, 30))
+            .unwrap_or(NaiveDate::MIN)
     });
     let (s179, bonus, reg, rec_yr, _) = compute_asset_year_depreciation_detailed(
         asset,
@@ -4188,23 +4189,26 @@ fn scheduled_rows(loan: &LoanRecord, limit: u32) -> ErpResult<Vec<AmortizationRo
     let level_payment = if periodic_rate.is_zero() {
         round_ccy(principal / Decimal::from(n), Currency::USD)
     } else {
-        let p_f = principal
-            .to_string()
-            .parse::<f64>()
-            .map_err(|e| ErpError::Validation(format!("invalid principal decimal: {e}")))?;
-        let r_f = periodic_rate
-            .to_string()
-            .parse::<f64>()
-            .map_err(|e| ErpError::Validation(format!("invalid rate decimal: {e}")))?;
-        let denom = 1.0 - (1.0 + r_f).powi(-(n as i32));
-        let pmt_f = if denom.abs() < 1e-12 {
-            p_f / (n as f64)
+        use rust_decimal::MathematicalOps;
+
+        let factor = (Decimal::ONE + periodic_rate)
+            .checked_powu(u64::from(n))
+            .ok_or_else(|| {
+                ErpError::Validation("loan amortization factor overflowed decimal precision".into())
+            })?;
+        let denom = factor - Decimal::ONE;
+        let raw = if denom.is_zero() {
+            principal / Decimal::from(n)
         } else {
-            p_f * r_f / denom
+            let num = principal
+                .checked_mul(periodic_rate)
+                .and_then(|v| v.checked_mul(factor))
+                .ok_or_else(|| {
+                    ErpError::Validation("scheduled payment overflowed decimal precision".into())
+                })?;
+            num / denom
         };
-        Decimal::from_str_exact(&format!("{pmt_f:.2}"))
-            .or_else(|_| Decimal::try_from(pmt_f).map(|d| round_ccy(d, Currency::USD)))
-            .map_err(|e| ErpError::Validation(format!("failed to compute scheduled payment: {e}")))?
+        round_ccy(raw, Currency::USD)
     };
 
     let mut rows = Vec::new();

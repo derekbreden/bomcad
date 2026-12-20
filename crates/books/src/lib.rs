@@ -4,6 +4,8 @@
 //! Every financial entry posts through [`bomcad_finance::FinanceEngine`] and every stock movement
 //! through [`bomcad_ledger::LedgerService`] into the workspace's store ([`BooksWorkspace`]).
 
+#![cfg_attr(not(test), deny(clippy::float_arithmetic, clippy::unwrap_used))]
+
 pub mod accounts;
 pub mod ag_domain;
 pub mod assets_loans;

@@ -69,23 +69,7 @@ fn check_single_period_writable(
 
     let mut status = PeriodStatus::Open;
     for ev in events {
-        if status == PeriodStatus::Closed {
-            break;
-        }
-        match ev.event_type.as_str() {
-            "period.opened" => status = PeriodStatus::Open,
-            "period.soft_closed" => status = PeriodStatus::SoftClosed,
-            "period.closed" => status = PeriodStatus::Closed,
-            _ => {
-                if let Some(s) = ev
-                    .payload
-                    .get("status")
-                    .and_then(|v| serde_json::from_value::<PeriodStatus>(v.clone()).ok())
-                {
-                    status = s;
-                }
-            }
-        }
+        status = bomcad_erp_core::apply_period_event(status, &ev.event_type, &ev.payload);
     }
 
     match status {
@@ -1073,19 +1057,18 @@ impl LedgerService {
             ));
         }
 
-        let is_intercompany_sto_receive = movement.movement_type == MovementType::StoReceive
-            && movement
+        if movement.movement_type == MovementType::StoReceive
+            && let Some(sender_co) = movement
                 .partner_company
                 .as_ref()
-                .is_some_and(|p| p != &movement.company);
-        if is_intercompany_sto_receive {
+                .filter(|p| *p != &movement.company)
+        {
             Authorizer::check(
                 actor,
                 Permission::PostStock,
                 &movement.company,
                 Some(&movement.plant),
             )?;
-            let sender_co = movement.partner_company.as_ref().unwrap();
             let src_plant = movement.source_plant.as_ref().unwrap_or(&movement.plant);
             Authorizer::check(actor, Permission::PostStock, sender_co, Some(src_plant))?;
             ensure_period_writable_for_stock(store, actor, &movement.company, movement.posting_date)?;

@@ -580,17 +580,21 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
         (!l.is_service && !part.is_empty()).then(|| part.to_string())
     };
     let has_parts = inv.lines.iter().any(|l| part_of(l).is_some());
-    let qty_width = if inv.returned_unit.is_some() || inv.customer_document.is_some() { 88.0 } else { 50.0 };
+    let (desc_width, qty_width) = match (
+        has_parts,
+        inv.returned_unit.is_some() || inv.customer_document.is_some(),
+    ) {
+        (true, true) => (186.0, 88.0),
+        (true, false) => (224.0, 50.0),
+        (false, true) => (282.0, 88.0),
+        (false, false) => (320.0, 50.0),
+    };
     let mut columns = Vec::new();
     if has_parts {
         columns.push(TableColumn::new("Item", 96.0, Align::Left));
     }
     columns.extend([
-        TableColumn::new(
-            "Description",
-            (if has_parts { 274.0 } else { 370.0 }) - qty_width,
-            Align::Left,
-        ),
+        TableColumn::new("Description", desc_width, Align::Left),
         TableColumn::new("Qty", qty_width, Align::Right),
         TableColumn::new(if credit && inv.returned_unit.is_none() { "Unit credit" } else { "Unit price" }, 80.0, Align::Right),
         TableColumn::new("Amount", 90.0, Align::Right),

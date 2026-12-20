@@ -6,6 +6,7 @@
 //! then pass through these choke points before persisting state.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(all(not(test), not(verus_only)), deny(clippy::float_arithmetic, clippy::unwrap_used))]
 #![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 
 pub mod allocation;

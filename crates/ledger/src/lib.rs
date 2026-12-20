@@ -15,6 +15,8 @@
 //!   reconciliation across `1300`+`1310`+`1320`+`1330`+`1340`+`1390`, plus full forward/backward
 //!   lot and serial genealogy ([`StockLedger::trace_lot`], [`StockLedger::trace_serial`]).
 
+#![cfg_attr(not(test), deny(clippy::float_arithmetic, clippy::unwrap_used))]
+
 pub mod inventory_service;
 pub mod projection;
 pub mod remnants;

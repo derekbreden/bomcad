@@ -4803,7 +4803,7 @@ pub fn parse_plaid_sandbox_feed(raw: &str) -> ErpResult<Vec<RawStatementLine>> {
         for item in arr {
             if let Some(tid) = item.get("transaction_id").and_then(|v| v.as_str()) {
                 out.push(RawStatementLine {
-                    date: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+                    date: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap_or(NaiveDate::MIN),
                     external_id: Some(tid.to_string()),
                     description: "Removed pending authorization".to_string(),
                     amount: Decimal::ZERO,

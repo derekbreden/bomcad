@@ -15,6 +15,8 @@
 //! - [`consolidation`]: Multi-entity IAS 21 / ASC 830 group consolidation with CTA (`3200`) and
 //!   automated intercompany AR/AP & Revenue/COGS eliminations + unmatched residual flagging.
 
+#![cfg_attr(not(test), deny(clippy::float_arithmetic, clippy::unwrap_used))]
+
 pub mod consolidation;
 pub mod costing;
 pub mod fx;

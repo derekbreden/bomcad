@@ -1527,8 +1527,7 @@ impl FinanceEngine {
                 "journal entry '{entry_id}' not found"
             )));
         }
-        if existing.len() == 1 {
-            let orig_ev = existing.into_iter().next().unwrap();
+        if let [orig_ev] = existing.as_slice() {
             return self.reverse_journal_for_company(store, actor, &orig_ev.company, entry_id, date);
         }
 
@@ -1545,12 +1544,11 @@ impl FinanceEngine {
                 }
             }
         }
-        match authorized.len() {
-            0 => Err(first_auth_err.unwrap_or_else(|| {
+        match authorized.as_slice() {
+            [] => Err(first_auth_err.unwrap_or_else(|| {
                 ErpError::NotFound(format!("journal entry '{entry_id}' not found"))
             })),
-            1 => {
-                let orig_ev = authorized.into_iter().next().unwrap();
+            [orig_ev] => {
                 self.reverse_journal_for_company(store, actor, &orig_ev.company, entry_id, date)
             }
             _ => {

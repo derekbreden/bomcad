@@ -12,6 +12,10 @@ use sha2::{Digest, Sha256};
 use crate::error::{ErpError, ErpResult};
 use crate::event::{Checkpoint, EventEnvelope, EventId, UpcasterRegistry};
 use crate::org::{CompanyCode, PlantId};
+use crate::store_invariants::{
+    check_open_period_for_batch_in_memory, check_open_period_for_sqlite, journal_event_period,
+    validate_store_events,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EventFilter {
@@ -178,7 +182,8 @@ impl InMemoryEventStore {
 
     /// Forks a read-only snapshot of any `EventStore` into an isolated mutable what-if branch.
     pub fn fork_from(source: &dyn EventStore) -> ErpResult<Self> {
-        let snap = source.export_snapshot()?;
+        let mut snap = source.export_snapshot()?;
+        snap.sort_by_key(|ev| ev.seq.unwrap_or(u64::MAX));
         let store = Self::new();
         store.append(&snap)?;
         Ok(store)
@@ -208,30 +213,6 @@ fn check_sqlite_versions(conn: &Connection, expected: &[(&str, &str, u64)]) -> E
     Ok(())
 }
 
-/// Validates that every journal event in `events` deserializes as a [`JournalEntry`]
-/// and passes balance verification through [`bomcad_erp_kernel::journal::verify_balanced`].
-pub fn validate_journal_events(events: &[EventEnvelope]) -> ErpResult<()> {
-    for ev in events {
-        if matches!(ev.event_type.as_str(), "journal.posted" | "journal.reversed") {
-            let entry: crate::JournalEntry = serde_json::from_value(ev.payload.clone())
-                .map_err(|err| {
-                    ErpError::Validation(format!(
-                        "invalid journal payload on {} ({}): {err}",
-                        ev.event_type, ev.aggregate_id
-                    ))
-                })?;
-            let (tx, func) = entry.verify_balanced_posting()?;
-            if tx.line_count() == 0 || tx.currency_count() == 0 || func.currency_count() == 0 {
-                return Err(ErpError::Validation(format!(
-                    "journal entry '{}' has no balanced lines",
-                    entry.id
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 impl EventStore for InMemoryEventStore {
     fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
         self.append_expected_all(&[], events)
@@ -252,7 +233,7 @@ impl EventStore for InMemoryEventStore {
         expected: &[(&str, &str, u64)],
         events: &[EventEnvelope],
     ) -> ErpResult<Vec<EventEnvelope>> {
-        validate_journal_events(events)?;
+        validate_store_events(events)?;
         let mut g = self
             .inner
             .write()
@@ -263,6 +244,7 @@ impl EventStore for InMemoryEventStore {
                 .count() as u64;
             check_version(kind, id, version, actual)?;
         }
+        check_open_period_for_batch_in_memory(&g.events, events, &g.seen)?;
         Ok(g.append(events))
     }
 
@@ -1078,7 +1060,8 @@ impl JsonlSqliteStore {
         expected: &[(&str, &str, u64)],
         events: &[EventEnvelope],
     ) -> ErpResult<Vec<EventEnvelope>> {
-        validate_journal_events(events)?;
+        validate_store_events(events)?;
+        let has_journal_events = events.iter().any(|ev| journal_event_period(ev).is_some());
         let mut conn = self
             .conn
             .lock()
@@ -1087,12 +1070,14 @@ impl JsonlSqliteStore {
         self.verify_store_dirs()?;
         let recovered = self.recover_pending_close()?;
 
-        if recovered || !expected.is_empty() {
+        if recovered || !expected.is_empty() || has_journal_events {
             self.sync_events_in_tx(&tx)?;
             if recovered {
                 self.sync_checkpoints_in_tx(&tx)?;
             }
-            check_sqlite_versions(&tx, expected)?;
+            if !expected.is_empty() {
+                check_sqlite_versions(&tx, expected)?;
+            }
         } else {
             self.sync_target_segments_in_tx(&tx, events)?;
         }
@@ -1106,6 +1091,16 @@ impl JsonlSqliteStore {
         let mut segment_buffers: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
 
         for ev in events {
+            if let Some(period) = journal_event_period(ev) {
+                let exists = tx
+                    .prepare_cached("SELECT 1 FROM events WHERE id = ?1 LIMIT 1")?
+                    .query_row(params![ev.id.to_string()], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    check_open_period_for_sqlite(&tx, &ev.company, period)?;
+                }
+            }
             let Some(seq) = insert_event_row(&tx, ev)? else {
                 continue;
             };

@@ -837,10 +837,18 @@ fn job_profitability_report_inner(
     crew_hourly_rate_override: Option<Decimal>,
     mileage_rate_override: Option<Decimal>,
 ) -> ErpResult<JobProfitabilityReport> {
-    let crew_hourly_rate = crew_hourly_rate_override
-        .unwrap_or_else(|| DEFAULT_CREW_HOURLY_RATE.parse::<Decimal>().unwrap());
-    let mileage_rate = mileage_rate_override
-        .unwrap_or_else(|| DEFAULT_SERVICE_MILEAGE_RATE.parse::<Decimal>().unwrap());
+    let crew_hourly_rate = match crew_hourly_rate_override {
+        Some(v) => v,
+        None => DEFAULT_CREW_HOURLY_RATE.parse::<Decimal>().map_err(|err| {
+            ErpError::Validation(format!("invalid default crew hourly rate: {err}"))
+        })?,
+    };
+    let mileage_rate = match mileage_rate_override {
+        Some(v) => v,
+        None => DEFAULT_SERVICE_MILEAGE_RATE.parse::<Decimal>().map_err(|err| {
+            ErpError::Validation(format!("invalid default mileage rate: {err}"))
+        })?,
+    };
     if from > to {
         return Err(ErpError::Validation(format!(
             "job_profitability_report 'from' date ({from}) cannot exceed 'to' date ({to})"
@@ -957,7 +965,9 @@ fn job_profitability_report_inner(
             continue;
         }
         let key = ensure_prop_row(&mut rows_map, Some(&v.customer_id), &v.property_id);
-        let acc = rows_map.get_mut(&key).unwrap();
+        let Some(acc) = rows_map.get_mut(&key) else {
+            continue;
+        };
         match v.status {
             VisitStatus::Scheduled => continue,
             VisitStatus::Completed => acc.completed_visits += 1,
@@ -991,7 +1001,9 @@ fn job_profitability_report_inner(
                 }
                 counted_rev_journals.insert(item.journal_entry_id.clone());
                 let key = ensure_prop_row(&mut rows_map, Some(&item.customer_id), &item.property_id);
-                rows_map.get_mut(&key).unwrap().revenue += item.subtotal;
+                if let Some(acc) = rows_map.get_mut(&key) {
+                    acc.revenue += item.subtotal;
+                }
             }
         }
     }
@@ -1062,8 +1074,9 @@ fn job_profitability_report_inner(
                 None
             };
 
-            if let Some(key) = target_key {
-                let acc = rows_map.get_mut(&key).unwrap();
+            if let Some(key) = target_key
+                && let Some(acc) = rows_map.get_mut(&key)
+            {
                 match acct_type {
                     AccountType::Expense => {
                         acc.direct_expenses += line.functional_debit - line.functional_credit;
@@ -1396,12 +1409,18 @@ fn advance_cadence_date(current: NaiveDate, cadence: RouteCadence, anchor_day: u
 }
 
 fn days_in_month(year: i32, month: u32) -> u32 {
-    let next = if month == 12 {
-        NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap()
-    } else {
-        NaiveDate::from_ymd_opt(year, month + 1, 1).unwrap()
-    };
-    next.pred_opt().unwrap().day()
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
 }
 
 #[cfg(test)]

@@ -495,18 +495,25 @@ impl TenantDb {
         tx: &rusqlite::Transaction<'_>,
         events: &[EventEnvelope],
     ) -> ErpResult<Vec<EventEnvelope>> {
-        bomcad_erp_core::validate_journal_events(events)?;
+        bomcad_erp_core::validate_store_events(events)?;
         let mut appended = Vec::with_capacity(events.len());
         for ev in events {
-            let Some(seq) = insert_event_row(tx, ev)? else {
-                continue;
-            };
             if matches!(ev.event_type.as_str(), "journal.posted" | "journal.reversed")
                 && let Some(period) = ev.payload.get("period")
                 && let Ok(period) = serde_json::from_value::<FiscalPeriod>(period.clone())
             {
-                check_open_period(tx, &ev.company, period)?;
+                let exists = tx
+                    .prepare_cached("SELECT 1 FROM events WHERE event_id = ?1 LIMIT 1")?
+                    .query_row(params![ev.id.to_string()], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    bomcad_erp_core::check_open_period_for_sqlite(tx, &ev.company, period)?;
+                }
             }
+            let Some(seq) = insert_event_row(tx, ev)? else {
+                continue;
+            };
             project_event_in_tx(tx, ev, seq)?;
             let mut ret = ev.clone();
             ret.seq = Some(seq);
@@ -1323,32 +1330,6 @@ fn configure_reader_pragmas(conn: &Connection) -> ErpResult<()> {
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -8000;",
     )?;
-    Ok(())
-}
-
-/// A journal prepared by another connection can arrive after month close.
-/// A deliberate reopening supersedes the lock. Historical imports replay separately.
-fn check_open_period(tx: &Connection, company: &CompanyCode, period: FiscalPeriod) -> ErpResult<()> {
-    let mut stmt = tx.prepare_cached(
-        "SELECT aggregate_id FROM events
-         WHERE company = ?1 AND aggregate_type = 'period' AND aggregate_id BETWEEN ?2 AND ?3
-           AND event_type IN ('period.closed', 'period.reopened')
-         GROUP BY aggregate_id
-         HAVING MAX(CASE WHEN event_type = 'period.closed' THEN seq ELSE 0 END)
-              > MAX(CASE WHEN event_type = 'period.reopened' THEN seq ELSE 0 END)
-         LIMIT 1",
-    )?;
-    let last = if period.period == 12 {
-        FiscalPeriod { period: 16, ..period }
-    } else {
-        period
-    };
-    let closed = stmt
-        .query_row(params![company.as_str(), period.key(), last.key()], |r| r.get::<_, String>(0))
-        .optional()?;
-    if let Some(period) = closed {
-        return Err(ErpError::ClosedPeriod { company: company.to_string(), period });
-    }
     Ok(())
 }
 

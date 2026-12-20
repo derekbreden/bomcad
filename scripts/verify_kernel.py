@@ -8,8 +8,9 @@ Checks four properties:
 3. Anti-theater wiring audit:
    - No file outside crates/erp-kernel uses `verus_only`, `verus_spec`, or `verus_verify`.
    - Every `pub fn` in crates/erp-kernel/src is called from production (non-test) code.
-   - All three EventStore backends invoke `validate_journal_events`.
-4. With `--with-rust`, runs all `agrees_with_lean` harnesses and randomized differential suites.
+   - All three EventStore backends invoke `validate_store_events` and open-period enforcement.
+4. With `--with-rust`, runs all `agrees_with_lean` harnesses, randomized differential suites,
+   and Clippy float/unwrap denials across the financial crates.
 """
 from __future__ import annotations
 
@@ -142,13 +143,19 @@ def check_wiring() -> None:
         if not re.search(rf"\b{re.escape(fn_name)}\s*\(", prod_corpus):
             errors.append(f"uncalled kernel pub fn in production: erp_kernel::{mod_name}::{fn_name}")
 
-    # 4. All three EventStore backends must enforce validate_journal_events.
+    # 4. All three EventStore backends must enforce validate_store_events and closed-period locks.
     store_rs = strip_rust_test_blocks((ROOT / "crates" / "erp-core" / "src" / "store.rs").read_text(encoding="utf-8"))
-    if store_rs.count("validate_journal_events(events)?") < 2:
-        errors.append("erp-core/src/store.rs must enforce validate_journal_events in both InMemoryEventStore and JsonlSqliteStore")
+    if store_rs.count("validate_store_events(events)?") < 2:
+        errors.append("erp-core/src/store.rs must enforce validate_store_events in both InMemoryEventStore and JsonlSqliteStore")
+    if "check_open_period_for_batch_in_memory(" not in store_rs:
+        errors.append("erp-core/src/store.rs must enforce check_open_period_for_batch_in_memory in InMemoryEventStore")
+    if "check_open_period_for_sqlite(&tx, &ev.company, period)?" not in store_rs:
+        errors.append("erp-core/src/store.rs must enforce check_open_period_for_sqlite in JsonlSqliteStore")
     sqlite_rs = strip_rust_test_blocks((ROOT / "crates" / "platform-db" / "src" / "sqlite_pool.rs").read_text(encoding="utf-8"))
-    if "validate_journal_events(events)?" not in sqlite_rs:
-        errors.append("platform-db/src/sqlite_pool.rs must enforce validate_journal_events in TenantDb")
+    if "validate_store_events(events)?" not in sqlite_rs:
+        errors.append("platform-db/src/sqlite_pool.rs must enforce validate_store_events in TenantDb")
+    if "check_open_period_for_sqlite(tx, &ev.company, period)?" not in sqlite_rs:
+        errors.append("platform-db/src/sqlite_pool.rs must enforce check_open_period_for_sqlite in TenantDb")
 
     if errors:
         for err in errors:
@@ -190,9 +197,28 @@ def check_rust_harnesses() -> None:
         ("bomcad-ops", "op_flow_differential"),
         ("bomcad-mrp", "aps_overlap_tests"),
         ("bomcad-books", "books_differential"),
+        ("bomcad-books", "banking_and_period_differential"),
     ]:
         run(["cargo", "test", "--locked", "-p", crate, "--test", test_bin])
-    print("rust: 12 agrees_with_lean harnesses and 5 differential suites passed")
+    run(
+        [
+            "cargo",
+            "clippy",
+            "--locked",
+            "--lib",
+            "-p",
+            "bomcad-erp-kernel",
+            "-p",
+            "bomcad-erp-core",
+            "-p",
+            "bomcad-ledger",
+            "-p",
+            "bomcad-finance",
+            "-p",
+            "bomcad-books",
+        ]
+    )
+    print("rust: 12 agrees_with_lean harnesses, 6 differential suites, and financial clippy passed")
 
 
 def main() -> None:

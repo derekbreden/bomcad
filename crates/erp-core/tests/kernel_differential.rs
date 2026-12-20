@@ -72,9 +72,23 @@ fn all_event_stores_reject_unbalanced_and_malformed_journals() {
         serde_json::json!({}),
     );
 
+    let mut bad_fx = balanced_entry("JE-BAD-FX", &[(Currency::EUR, 10000, 2)]);
+    bad_fx.lines[0].functional_currency = Currency::USD;
+    bad_fx.lines[1].functional_currency = Currency::USD;
+    bad_fx.lines[0].functional_debit = Decimal::new(11000, 2);
+    bad_fx.lines[1].functional_credit = Decimal::new(10999, 2);
+    let bad_fx_ev = journal_event(&bad_fx, "journal.posted");
+
+    let mut neg_line = balanced_entry("JE-NEG", &[(Currency::USD, 1000, 2)]);
+    neg_line.lines[0].debit = -Decimal::new(1000, 2);
+    neg_line.lines[1].credit = -Decimal::new(1000, 2);
+    let neg_ev = journal_event(&neg_line, "journal.posted");
+
     for store in [&mem as &dyn EventStore, &file as &dyn EventStore, &db as &dyn EventStore] {
         let before = store.latest_seq().unwrap();
         assert!(store.append(&[bad_ev.clone()]).is_err());
+        assert!(store.append(&[bad_fx_ev.clone()]).is_err());
+        assert!(store.append(&[neg_ev.clone()]).is_err());
         assert!(store.append(&[malformed.clone()]).is_err());
         assert_eq!(store.latest_seq().unwrap(), before);
     }
@@ -86,6 +100,147 @@ fn all_event_stores_reject_unbalanced_and_malformed_journals() {
         store.append(&[ok_ev.clone(), rev_ev.clone()]).unwrap();
         assert_eq!(store.latest_seq().unwrap(), 2);
     }
+}
+
+#[test]
+fn all_event_stores_enforce_period_close_and_stock_invariants_identically() {
+    let tmp_file = tempfile::tempdir().unwrap();
+    let tmp_db = tempfile::tempdir().unwrap();
+    let mem = InMemoryEventStore::new();
+    let file = JsonlSqliteStore::open(tmp_file.path()).unwrap();
+    let db = TenantDb::open(tmp_db.path().join("tenant.sqlite")).unwrap();
+
+    let period_ev = |agg_type: &str, period_key: &str, event_type: &str| {
+        EventEnvelope::new(
+            "US01",
+            None,
+            "controller",
+            "local",
+            agg_type,
+            period_key,
+            event_type,
+            serde_json::json!({ "period": period_key }),
+        )
+    };
+
+    let mut dec_entry = balanced_entry("JE-DEC-1", &[(Currency::USD, 5000, 2)]);
+    dec_entry.posting_date = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+    dec_entry.document_date = dec_entry.posting_date;
+    dec_entry.period = FiscalPeriod::new(2026, 12).unwrap();
+
+    let mut may_entry = balanced_entry("JE-MAY-LATE", &[(Currency::USD, 2500, 2)]);
+    may_entry.period = FiscalPeriod::new(2026, 5).unwrap();
+
+    // Bad stock events: zero forward qty, negative total_value, zero-qty cycle count, bad layer_delta.
+    let bad_stock_events = vec![
+        EventEnvelope::new(
+            "US01",
+            None,
+            "warehouse",
+            "local",
+            "stock",
+            "PART-1",
+            "stock.received",
+            serde_json::json!({ "base_qty": "0", "total_value": "100.00" }),
+        ),
+        EventEnvelope::new(
+            "US01",
+            None,
+            "warehouse",
+            "local",
+            "stock",
+            "PART-1",
+            "stock.issued",
+            serde_json::json!({ "base_qty": "5", "total_value": "-10.00" }),
+        ),
+        EventEnvelope::new(
+            "US01",
+            None,
+            "warehouse",
+            "local",
+            "stock",
+            "PART-1",
+            "stock.cycle_counted",
+            serde_json::json!({ "base_qty": "0", "total_value": "50.00" }),
+        ),
+        EventEnvelope::new(
+            "US01",
+            None,
+            "warehouse",
+            "local",
+            "stock",
+            "PART-1",
+            "stock.received",
+            serde_json::json!({ "layer_deltas": [{ "qty_delta": "0", "value_delta": "25.00" }] }),
+        ),
+        EventEnvelope::new(
+            "US01",
+            None,
+            "controller",
+            "local",
+            "period",
+            "not-a-period",
+            "period.closed",
+            serde_json::json!({}),
+        ),
+    ];
+
+    for store in [&mem as &dyn EventStore, &file as &dyn EventStore, &db as &dyn EventStore] {
+        // 1. Corrupt stock and period payloads are rejected with zero writes.
+        let before = store.latest_seq().unwrap();
+        for bad in &bad_stock_events {
+            assert!(store.append(&[bad.clone()]).is_err(), "expected rejection for {}", bad.event_type);
+        }
+        assert_eq!(store.latest_seq().unwrap(), before);
+
+        // 2. Closing May blocks late journals; stray period.opened does NOT undo sticky close.
+        store.append(&[period_ev("period", "2026-05", "period.closed")]).unwrap();
+        let after_close = store.latest_seq().unwrap();
+        assert!(store.append(&[journal_event(&may_entry, "journal.posted")]).is_err());
+        assert_eq!(store.latest_seq().unwrap(), after_close);
+
+        store.append(&[period_ev("period", "2026-05", "period.opened")]).unwrap();
+        let after_open = store.latest_seq().unwrap();
+        assert!(store.append(&[journal_event(&may_entry, "journal.posted")]).is_err());
+        assert_eq!(store.latest_seq().unwrap(), after_open);
+
+        // 3. Explicit audited period.reopened unlocks posting into May.
+        store.append(&[period_ev("period", "2026-05", "period.reopened")]).unwrap();
+        let may_ok = journal_event(&may_entry, "journal.posted");
+        store.append(&[may_ok.clone()]).unwrap();
+        // Idempotent duplicate of already-stored journal stays a no-op even after re-closing.
+        store.append(&[period_ev("period", "2026-05", "period.closed")]).unwrap();
+        let dup = store.append(&[may_ok]).unwrap();
+        assert!(dup.is_empty());
+
+        // 4. Closing year-end Period 13 blocks December (Period 12) postings too.
+        store.append(&[period_ev("period", "2026-13", "period.closed")]).unwrap();
+        let after_p13 = store.latest_seq().unwrap();
+        assert!(store.append(&[journal_event(&dec_entry, "journal.posted")]).is_err());
+        assert_eq!(store.latest_seq().unwrap(), after_p13);
+
+        // 5. Same-batch period.closed followed by a journal in that period is rejected atomically.
+        let mut jun_entry = balanced_entry("JE-JUN-SAME-BATCH", &[(Currency::USD, 1200, 2)]);
+        jun_entry.period = FiscalPeriod::new(2026, 6).unwrap();
+        let seq_before_batch = store.latest_seq().unwrap();
+        assert!(
+            store
+                .append(&[
+                    period_ev("fiscal_period", "2026-06", "period.closed"),
+                    journal_event(&jun_entry, "journal.posted"),
+                ])
+                .is_err()
+        );
+        assert_eq!(store.latest_seq().unwrap(), seq_before_batch);
+    }
+
+    // Forking a store with close -> reopen -> journal -> re-close preserves causal seq order.
+    let forked = InMemoryEventStore::fork_from(&db).unwrap();
+    assert_eq!(forked.export_snapshot().unwrap().len(), db.export_snapshot().unwrap().len());
+    assert_eq!(forked.latest_seq().unwrap(), 6);
+    let mut blocked_again = balanced_entry("JE-MAY-POST-FORK", &[(Currency::USD, 100, 2)]);
+    blocked_again.period = FiscalPeriod::new(2026, 5).unwrap();
+    assert!(forked.append(&[journal_event(&blocked_again, "journal.posted")]).is_err());
 }
 
 proptest! {
@@ -119,6 +274,18 @@ proptest! {
         prop_assert!(skewed.validate_balanced().is_err());
         let before = store.latest_seq().unwrap();
         prop_assert!(store.append(&[journal_event(&skewed, "journal.posted")]).is_err());
+        prop_assert_eq!(store.latest_seq().unwrap(), before);
+
+        // Skew functional side alone while transaction side stays balanced.
+        let mut func_skewed = je.clone();
+        let f_line = &mut func_skewed.lines[idx];
+        if f_line.functional_debit > Decimal::ZERO {
+            f_line.functional_debit += Decimal::new(1, 4);
+        } else {
+            f_line.functional_credit += Decimal::new(1, 4);
+        }
+        prop_assert!(func_skewed.validate_balanced().is_err());
+        prop_assert!(store.append(&[journal_event(&func_skewed, "journal.posted")]).is_err());
         prop_assert_eq!(store.latest_seq().unwrap(), before);
     }
 

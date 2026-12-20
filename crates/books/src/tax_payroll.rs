@@ -347,7 +347,8 @@ pub fn calculate_bounded_us_tax_v2(
                 state: code.clone(),
                 nexus_type: bomcad_compliance::NexusType::Physical,
                 registration_id: format!("REG-{code}"),
-                effective_from: NaiveDate::from_ymd_opt(2020, 1, 1).unwrap(),
+                effective_from: NaiveDate::from_ymd_opt(2020, 1, 1)
+                    .ok_or_else(|| ErpError::Validation("invalid nexus effective_from date".into()))?,
                 effective_until: None,
             })?;
         }
@@ -428,8 +429,10 @@ pub fn calculate_bounded_us_tax_v2(
                     _ => ExemptionKind::Resale,
                 },
                 states: state_list,
-                valid_from: NaiveDate::from_ymd_opt(2020, 1, 1).unwrap(),
-                valid_until: NaiveDate::from_ymd_opt(2035, 12, 31).unwrap(),
+                valid_from: NaiveDate::from_ymd_opt(2020, 1, 1)
+                    .ok_or_else(|| ErpError::Validation("invalid exemption valid_from date".into()))?,
+                valid_until: NaiveDate::from_ymd_opt(2035, 12, 31)
+                    .ok_or_else(|| ErpError::Validation("invalid exemption valid_until date".into()))?,
                 description: "Registered buyer exemption certificate".to_string(),
             })?;
         }

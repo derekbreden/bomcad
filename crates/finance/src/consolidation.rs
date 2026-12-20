@@ -814,7 +814,9 @@ fn pop_fifo_layers(
             continue;
         }
         if take_exit >= front.remaining {
-            let full = queue.pop_front().unwrap();
+            let Some(full) = queue.pop_front() else {
+                break;
+            };
             take_exit -= full.remaining;
             popped.push(full);
         } else {

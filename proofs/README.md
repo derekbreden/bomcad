@@ -20,25 +20,31 @@ Bomcad splits business-rule assurance into two layers:
    - No other crate carries `verus_only` annotations.
 
 2. **Outer-shell assurances (plain Rust engines, SQLite, and Lean 4 oracles).**
-   - **Store-level balance choke point:** `InMemoryEventStore`, `JsonlSqliteStore`, and
-     `TenantDb` all run `validate_journal_events` before persisting any `journal.posted`
-     or `journal.reversed` event, routing every journal through
-     `bomcad_erp_kernel::journal::verify_balanced`.
+   - **Store-level boundary invariants:** `InMemoryEventStore`, `JsonlSqliteStore`, and
+     `TenantDb` all run `validate_store_events` (journal balance via
+     `bomcad_erp_kernel::journal::verify_balanced`, stock movement quantity/valuation
+     sanity, and fiscal period key validation) and enforce closed fiscal periods via
+     `bomcad_erp_kernel::period::PeriodState` before persisting events.
+   - **Compile-time financial guardrails:** `erp-kernel`, `erp-core`, `ledger`, `finance`,
+     and `books` deny `clippy::float_arithmetic` and `clippy::unwrap_used` in production
+     code with zero `#[allow]` escape hatches.
    - **Independent Lean 4 models (`proofs/*.lean`):** 6 models prove 87 theorems across
      arbitrary finite histories and emit executable JSON traces compared against Bomcad's
      public APIs in 12 `agrees_with_lean` harnesses.
-   - **Randomized differential fuzzing (`proptest`):** 5 test suites hammer the real
+   - **Randomized differential fuzzing (`proptest`):** 6 test suites hammer the real
      `Decimal` + SQLite shell against the kernel and reference oracles across random
-     action histories, checking zero-write on rejection, GL reconciliation, and database
-     reopen with full projection rebuild.
-   - **Crash and concurrency tests:** SQLite trigger interruption and multi-connection
-     race tests verify atomic commits on check voids, credit applications, deposits,
-     bank unmatching, and period closes.
+     action histories, including bank reconciliation, period close/reopen/reversals,
+     mid-transaction SQLite trigger faults, competing-writer close races, zero-write on
+     rejection, GL reconciliation, and database reopen with full projection rebuild.
    - **Anti-theater CI enforcement ([scripts/verify_kernel.py](../scripts/verify_kernel.py),
      [.github/workflows/verify-kernel.yml](../.github/workflows/verify-kernel.yml)):**
      verifies Verus `--no-cheating`, Lean `-DwarningAsError=true` with zero `sorry`/`axiom`,
      zero `verus_only` outside `crates/erp-kernel`, production callers for every public
-     kernel function, and store-level journal guards on all three event stores.
+     kernel function, store-level invariants and closed-period locks on all three event
+     stores, and financial-crate Clippy denials.
+   - **On-demand mutation check ([scripts/mutate_chokepoints.py](../scripts/mutate_chokepoints.py)):**
+     flips or removes 18 outer-shell guards across `erp-core`, `platform-db`, `ledger`,
+     `books`, and `ops` to confirm every guard causes a real test failure when broken.
 
 ## Guarantees and boundaries
 
@@ -54,8 +60,8 @@ the `Decimal`, currency, storage, and concurrency boundaries outside integer ari
 | Can this check be voided? | [Checks](Checks.lean) preserves bank and bill balances and rejects backdated overlap. | [checks.rs](../crates/erp-kernel/src/checks.rs): void decision state machine and atomic event batch order (`VoidPostingBatch`). | [35 check steps](../crates/books/src/checks/tests/void.rs) compare Books against Lean with reopen and rebuild, alongside competing-writer and interrupted-posting SQLite tests. |
 | How much of a vendor bill or credit remains? | [Payables](Payables.lean) bounds spending and preserves net debt across finite histories. | [settlement.rs](../crates/erp-kernel/src/settlement.rs): credit settlement bounds and net debt conservation (`CreditApplication`). | [74 steps](../crates/books/src/purchasing/payables.rs) compare Books/Finance against Lean; [books_differential.rs](../crates/books/tests/books_differential.rs) fuzzes random bill/payment/credit SQLite histories with reopen and projection rebuild. |
 | Can a customer reuse a deposit? | [Accounting](Accounting.lean) exhausts a spent advance and preserves net balances. | [settlement.rs](../crates/erp-kernel/src/settlement.rs): deposit availability, allocation, replay, and overspend rejection (`DepositAllocation`, `DepositReplay`). | Wired fail-closed in [builds_sales.rs](../crates/books/src/builds_sales.rs); [books_differential.rs](../crates/books/tests/books_differential.rs) fuzzes random recognitions and verifies tampered overspends fail closed. |
-| Which receipts are still waiting for the bank? | [Accounting](Accounting.lean) proves one-to-one and split/batch matching conserve totals without reusing a line or receipt. | Journal balance enforced on every batch deposit posting. | `batch_matching_agrees_with_lean` and bank tests in [accounting.rs](../crates/books/src/accounting.rs) verify multi-receipt batch matching, duplicate/unbalanced rejection, and crash-safe unmatching. |
-| Can a late entry change a closed month? | [Accounting](Accounting.lean) preserves earlier statements past a close cutoff. | [period.rs](../crates/erp-kernel/src/period.rs): period close finality and write permission (`PeriodState`). | SQLite (`TenantDb`), in-memory, and `JsonlSqliteStore` commit close boundary and checkpoint atomically with crash-recovery tests. |
+| Which receipts are still waiting for the bank? | [Accounting](Accounting.lean) proves one-to-one and split/batch matching conserve totals without reusing a line or receipt. | Journal balance enforced on every batch deposit posting. | `batch_matching_agrees_with_lean` in [accounting.rs](../crates/books/src/accounting.rs) and randomized SQLite bank-reconciliation state-machine + fault fuzzer in [banking_and_period_differential.rs](../crates/books/tests/banking_and_period_differential.rs). |
+| Can a late entry change a closed month? | [Accounting](Accounting.lean) preserves earlier statements past a close cutoff. | [period.rs](../crates/erp-kernel/src/period.rs): period close finality and write permission (`PeriodState`). | Enforced at append time in `InMemoryEventStore`, `JsonlSqliteStore`, and `TenantDb`, fuzzed across reversals, SQLite faults, and competing writers in [banking_and_period_differential.rs](../crates/books/tests/banking_and_period_differential.rs). |
 | Can the next shop step start or pull units? | [ShopFloor](ShopFloor.lean) proves yield bounds, arbitrary-chain unit conservation, hold/send-ahead flush, remake monotonicity, and APS overlap bounds. | [op_flow.rs](../crates/erp-kernel/src/op_flow.rs): confirm, transfer, remake supply expansion, last transfer batch, and head/tail minute split (`ConfirmedOpSlot`, `TransferredOpSlot`, `ExpandedLotSupply`, `OverlapSplit`). | Wired into [ops](../crates/ops/src/transfer_ops.rs) and [mrp](../crates/mrp/src/aps_overlap.rs); 43-step `shop_floor_agrees_with_lean`, 6-case `aps_overlap_agrees_with_lean`, and randomized fuzzers in [op_flow_differential.rs](../crates/ops/tests/op_flow_differential.rs) and [aps_overlap_tests.rs](../crates/mrp/tests/aps_overlap_tests.rs). |
 | Which intercompany balances cancel? | [Group](Group.lean) reconciles FX gains and restricts elimination to reciprocal partners. | [consolidation.rs](../crates/erp-kernel/src/consolidation.rs): signed reciprocal offset bounded by smaller magnitude (`EliminationOffset`). | 50 three-company examples and 4 FX positions in [finance/tests/group/mod.rs](../crates/finance/tests/group/mod.rs). |
 | How much can we bill, collect, or absorb in WIP? | [Operations](Operations.lean) bounds order fulfillment, billing limits, payment collection, and work order cost variance. | Journal balance enforced on every posting. | Purchasing, sales, and production `agrees_with_lean` harnesses in `bomcad-procure`, `bomcad-sales`, and `bomcad-ops`. |
@@ -80,8 +86,11 @@ with Rust `1.100.1` and [Lean](https://github.com/leanprover/lean4/releases) `4.
 # Fast check (~7s): Verus --no-cheating + Lean 4 + anti-theater wiring audit
 python3 scripts/verify_kernel.py
 
-# Full check: also runs all 12 agrees_with_lean harnesses and 5 differential fuzzers
+# Full check: also runs all 12 agrees_with_lean harnesses, 6 differential fuzzers, and financial Clippy
 python3 scripts/verify_kernel.py --with-rust
+
+# On-demand mutation check: mutates 18 outer-shell guards and verifies each fails a test
+python3 scripts/mutate_chokepoints.py
 ```
 
 Ordinary Cargo builds omit Verus annotations and require neither Verus nor Lean.
