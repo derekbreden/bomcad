@@ -1359,3 +1359,167 @@ Total,5640.00,5640.00
     assert_eq!(sched_f.total_farm_expenses_line_33, dec("1850.00"));
     assert_eq!(sched_f.net_farm_profit_line_34, dec("-1210.00"));
 }
+
+#[test]
+fn eft_checks_preserve_distinct_payees_while_duplicate_check_numbers_and_comma_decimals_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Two distinct EFT payments on the same bank account must hydrate 2 distinct checks,
+    //    preserve BOTH payees in GL detail CSV and IIF export, and pass verify_workspace.
+    let eft_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tFarm Checking\tBANK\t1100
+ACCNT\tOwner Equity\tEQUITY\t3000
+ACCNT\tEquipment Rent\tEXP\t6240
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t1\tDEPOSIT\t01/02/2026\tFarm Checking\tOwner\t10000.00\tOPEN-1\tOpening cash
+SPL\t10\tDEPOSIT\t01/02/2026\tOwner Equity\tOwner\t-10000.00\tOPEN-1\tOpening cash
+ENDTRNS
+TRNS\t2\tCHECK\t01/15/2026\tFarm Checking\tValley Seed Co\t-600.00\tEFT\tJan lease
+SPL\t20\tCHECK\t01/15/2026\tEquipment Rent\tValley Seed Co\t600.00\tEFT\tJan lease
+ENDTRNS
+TRNS\t3\tCHECK\t02/15/2026\tFarm Checking\tWest Fields LLC\t-1200.00\tEFT\tFeb land rent
+SPL\t30\tCHECK\t02/15/2026\tEquipment Rent\tWest Fields LLC\t1200.00\tEFT\tFeb land rent
+ENDTRNS
+";
+    let eft_tb = "\
+Account,Debit,Credit
+1100 Farm Checking,8200.00,
+3000 Owner Equity,,10000.00
+6240 Equipment Rent,1800.00,
+Total,10000.00,10000.00
+";
+    let eft_dir = dir.path().join("eft_bundle");
+    std::fs::create_dir_all(&eft_dir).unwrap();
+    std::fs::write(eft_dir.join("books.iif"), eft_iif).unwrap();
+    std::fs::write(eft_dir.join("tb.csv"), eft_tb).unwrap();
+
+    let db_eft = Arc::new(TenantDb::open(dir.path().join("eft.sqlite")).unwrap());
+    let co_eft = CompanyCode::new("FEFT");
+    let rep_eft = QuickBooksImporter::import_path(
+        &eft_dir,
+        &db_eft,
+        &QuickBooksImportOptions {
+            company: co_eft.clone(),
+            commit: true,
+            as_of_date: d(2026, 2, 28),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_eft.committed, "EFT bundle must commit: {rep_eft:#?}");
+    assert!(rep_eft.source_trial_balance_verified);
+    assert_eq!(rep_eft.checks_hydrated, 2);
+
+    let ws_eft = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_eft),
+        co_eft,
+        dir.path().join("att_eft"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+    let checks = bomcad_books::list_checks(&ws_eft).unwrap();
+    assert_eq!(checks.len(), 2, "expected 2 distinct check events: {checks:#?}");
+    assert!(checks.iter().any(|c| c.payee_name == "Valley Seed Co"));
+    assert!(checks.iter().any(|c| c.payee_name == "West Fields LLC"));
+    assert!(verify_workspace(&ws_eft).unwrap().passed);
+
+    let zip_eft = build_accountant_zip_bytes_extended(
+        &ws_eft,
+        d(2026, 1, 1),
+        d(2026, 2, 28),
+        "ag_farm",
+        true,
+    )
+    .unwrap();
+    let files_eft = unpack_zip(&zip_eft.zip_bytes);
+    let gl_detail = String::from_utf8(files_eft["05_general_ledger_detail.csv"].clone()).unwrap();
+    assert!(
+        gl_detail.contains("Valley Seed Co") && gl_detail.contains("West Fields LLC"),
+        "both EFT payees must appear in 05_general_ledger_detail.csv:\n{gl_detail}"
+    );
+    let exported_iif = export_quickbooks_iif(&ws_eft, None, None).unwrap();
+    assert!(
+        exported_iif.content.contains("Valley Seed Co")
+            && exported_iif.content.contains("West Fields LLC"),
+        "both EFT payees must survive IIF export:\n{}",
+        exported_iif.content
+    );
+
+    // 2. Duplicate numbered check #1042 on the same bank account must fail closed with 0 writes.
+    let dup_chk_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tFarm Checking\tBANK\t1100
+ACCNT\tEquipment Rent\tEXP\t6240
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t10\tCHECK\t01/15/2026\tFarm Checking\tWest Fields LLC\t-1850.00\t1042\tJan rent
+SPL\t11\tCHECK\t01/15/2026\tEquipment Rent\tWest Fields LLC\t1850.00\t1042\tJan rent
+ENDTRNS
+TRNS\t99\tCHECK\t01/15/2026\tFarm Checking\tWest Fields LLC\t-1850.00\t1042\tJan rent
+SPL\t98\tCHECK\t01/15/2026\tEquipment Rent\tWest Fields LLC\t1850.00\t1042\tJan rent
+ENDTRNS
+";
+    let dup_path = dir.path().join("dup_check.iif");
+    std::fs::write(&dup_path, dup_chk_iif).unwrap();
+    let db_dup = Arc::new(TenantDb::open(dir.path().join("dup_chk.sqlite")).unwrap());
+    let rep_dup = QuickBooksImporter::import_path(
+        &dup_path,
+        &db_dup,
+        &QuickBooksImportOptions {
+            company: CompanyCode::new("FDUP"),
+            commit: true,
+            as_of_date: d(2026, 1, 31),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!rep_dup.committed, "duplicate check #1042 must fail closed: {rep_dup:#?}");
+    assert_eq!(rep_dup.journals_persisted, 0);
+    assert!(
+        rep_dup
+            .errors
+            .iter()
+            .any(|e| e.contains("Duplicate check number '1042'")),
+        "{rep_dup:#?}"
+    );
+
+    // 3. Malformed European comma-decimal '1850,00' must fail closed instead of posting $185,000.
+    let comma_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tFarm Checking\tBANK\t1100
+ACCNT\tEquipment Rent\tEXP\t6240
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t10\tCHECK\t01/15/2026\tFarm Checking\tWest Fields LLC\t-1850,00\t1042\tJan rent
+SPL\t11\tCHECK\t01/15/2026\tEquipment Rent\tWest Fields LLC\t1850,00\t1042\tJan rent
+ENDTRNS
+";
+    let comma_path = dir.path().join("comma.iif");
+    std::fs::write(&comma_path, comma_iif).unwrap();
+    let db_comma = Arc::new(TenantDb::open(dir.path().join("comma.sqlite")).unwrap());
+    let rep_comma = QuickBooksImporter::import_path(
+        &comma_path,
+        &db_comma,
+        &QuickBooksImportOptions {
+            company: CompanyCode::new("FCOM"),
+            commit: true,
+            as_of_date: d(2026, 1, 31),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!rep_comma.committed, "comma-decimal '1850,00' must fail closed: {rep_comma:#?}");
+    assert_eq!(rep_comma.journals_persisted, 0);
+    assert!(
+        rep_comma
+            .errors
+            .iter()
+            .any(|e| e.contains("invalid AMOUNT") && e.contains("1850,00")),
+        "{rep_comma:#?}"
+    );
+}

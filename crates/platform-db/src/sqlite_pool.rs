@@ -554,6 +554,23 @@ impl TenantDb {
                     .optional()?
                     .is_some();
                 if !exists {
+                    let dup_je = tx
+                        .prepare_cached(
+                            "SELECT 1 FROM events \
+                             WHERE company = ?1 AND aggregate_type = 'journal' \
+                               AND aggregate_id = ?2 \
+                               AND event_type IN ('journal.posted', 'journal.reversed') \
+                             LIMIT 1",
+                        )?
+                        .query_row(params![ev.company.as_str(), &ev.aggregate_id], |_| Ok(()))
+                        .optional()?
+                        .is_some();
+                    if dup_je {
+                        return Err(ErpError::Validation(format!(
+                            "duplicate journal entry id '{}' for company '{}'",
+                            ev.aggregate_id, ev.company
+                        )));
+                    }
                     bomcad_erp_core::check_open_period_for_sqlite(tx, &ev.company, period)?;
                 }
             }

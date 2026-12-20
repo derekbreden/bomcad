@@ -1,18 +1,19 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 
 use bomcad_books::finance_service::{FinanceCaller, execute_books_op, open_books_workspace};
 use bomcad_books::{
     ActionSignOff, BooksWorkspace, CloseMonthRequest, CreateInvoiceV2Request, InvoiceLineV2,
     LoanKind, PaymentFrequency, PayrollLineV2Input, PayrollRegisterImportV2Request,
     PostDepreciationRunV2Request, RecordLoanPaymentRequest, RegisterFixedAssetV2Request,
-    RegisterLoanRequest, ReverseJournalRequest, build_accountant_zip_bytes,
-    build_accountant_zip_bytes_extended, close_month, create_customer_invoice,
-    import_payroll_register, list_fixed_assets, list_stock, payroll_tax_filing_summary,
-    post_depreciation_run, record_loan_payment, register_fixed_asset, register_loan,
-    reverse_journal, verify_workspace,
+    RegisterLoanRequest, ReverseJournalRequest, ReversePayrollRequest,
+    build_accountant_zip_bytes, build_accountant_zip_bytes_extended, close_month,
+    create_customer_invoice, import_payroll_register, list_fixed_assets, list_stock,
+    payroll_tax_filing_summary, post_depreciation_run, preview_depreciation, record_loan_payment,
+    register_fixed_asset, register_loan, reverse_journal, reverse_payroll_register,
+    verify_workspace,
 };
 use bomcad_erp_core::{Actor, CompanyCode, PartId, PlantId, Qty, Revision, Role, accounts};
 use bomcad_ledger::{
@@ -21,7 +22,7 @@ use bomcad_ledger::{
 };
 use bomcad_master::{
     BomLineRecord, BomRecord, BusinessProfile, CompanyRecord, ItemRecord, MasterStore, PlantRecord,
-    RoutingOpRecord, RoutingRecord, WorkCenterRecord,
+    RoutingOpRecord, RoutingRecord, VendorRecord, WorkCenterRecord,
 };
 use bomcad_ops::service::OpsCaller;
 use bomcad_ops::service::execution::{
@@ -30,6 +31,9 @@ use bomcad_ops::service::execution::{
 };
 use bomcad_ops::service::work_orders::{CreateWorkOrderBody, create_work_order};
 use bomcad_platform_db::TenantDb;
+use bomcad_procure::service::ProcureCaller;
+use bomcad_procure::service::orders::{CreatePoRequest, create_po};
+use bomcad_procure::service::receipts::{ReceivePoRequest, receive_po};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde_json::{from_value, json};
@@ -970,4 +974,478 @@ fn depreciation_reversal_syncs_register_payroll_cutoff_and_pre_origination_loan_
         ver_final.passed,
         "final farm workspace verify failed: {ver_final:#?}"
     );
+}
+
+#[test]
+fn concurrent_work_order_confirmations_never_double_yield_labor_or_journals_and_require_approved_work_center() {
+    let tmp = TempDir::new().unwrap();
+    let admin = Actor::system_admin("planner");
+    let caller = OpsCaller {
+        actor: &admin,
+        is_agent: false,
+    };
+
+    // 1. Race two unversioned confirm_work_order calls (with 60m labor) across 20 fresh runs.
+    //    Every single run must admit exactly 1 confirmation (3 units, $329 WIP) and pass CPA ZIP.
+    for run in 0..20 {
+        let (db, ws) = setup_mfg_shop(&tmp, &format!("race_{run}"), "90.00");
+        let wo_id = format!("WO-RACE-{run}");
+        create_work_order(
+            &db,
+            caller,
+            from_value(json!({
+                "company": "MFG1",
+                "id": wo_id,
+                "plant_id": "P100",
+                "item_id": "FG-VALVE",
+                "revision": "A",
+                "qty_ordered": "3",
+                "start_date": "2026-12-03",
+                "due_date": "2026-12-10"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        kit_work_order(
+            &db,
+            caller,
+            &wo_id,
+            from_value(json!({
+                "company": "MFG1",
+                "posting_date": "2026-12-04",
+                "storage_location": "MAIN"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = ["op-a", "op-b"]
+                .into_iter()
+                .map(|actor_id| {
+                    let db = Arc::clone(&db);
+                    let barrier = Arc::clone(&barrier);
+                    let wo_id = wo_id.clone();
+                    s.spawn(move || {
+                        let actor = Actor::system_admin(actor_id);
+                        let c = OpsCaller {
+                            actor: &actor,
+                            is_agent: false,
+                        };
+                        let body: ConfirmWorkOrderBody = from_value(json!({
+                            "company": "MFG1",
+                            "seq": 10,
+                            "good_qty": "3",
+                            "scrap_qty": "0",
+                            "actual_labor_minutes": "60",
+                            "actual_machine_minutes": "0",
+                            "confirmed_at": "2026-12-05"
+                        }))
+                        .unwrap();
+                        barrier.wait();
+                        confirm_work_order(&db, c, &wo_id, body)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let ok_count = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(ok_count, 1, "run {run} expected 1 winner, got {results:#?}");
+
+        let ledger = StockLedger::project(db.as_ref(), &CompanyCode::new("MFG1")).unwrap();
+        assert_eq!(
+            ledger.wip_balance_for_order(&wo_id),
+            dec("329.00"),
+            "run {run}: $264 kit + $65 labor must be $329.00"
+        );
+        let ver = verify_workspace(&ws).unwrap();
+        assert!(ver.passed, "run {run} verify failed: {ver:#?}");
+        if run == 0 {
+            let zip = build_accountant_zip_bytes(
+                &ws,
+                d(2026, 12, 1),
+                d(2026, 12, 31),
+                "enterprise_mfg",
+            )
+            .expect("CPA export must pass after raced confirmation");
+            assert!(!zip.zip_bytes.is_empty());
+        }
+    }
+
+    // 2. Closed December must reject even a quantity-only confirmation dated in December.
+    let (db_closed, ws_closed) = setup_mfg_shop(&tmp, "closed_qty_confirm", "90.00");
+    create_work_order(
+        &db_closed,
+        caller,
+        from_value(json!({
+            "company": "MFG1",
+            "id": "WO-CLOSED",
+            "plant_id": "P100",
+            "item_id": "FG-VALVE",
+            "revision": "A",
+            "qty_ordered": "3",
+            "start_date": "2026-12-03",
+            "due_date": "2026-12-10"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    close_month(
+        &ws_closed,
+        CloseMonthRequest {
+            year: 2026,
+            month: 12,
+            require_bank_reconciliation: false,
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    let closed_err = confirm_work_order(
+        &db_closed,
+        caller,
+        "WO-CLOSED",
+        from_value(json!({
+            "company": "MFG1",
+            "seq": 10,
+            "good_qty": "1",
+            "scrap_qty": "0",
+            "actual_labor_minutes": "0",
+            "actual_machine_minutes": "0",
+            "confirmed_at": "2026-12-20"
+        }))
+        .unwrap(),
+    )
+    .expect_err("quantity-only confirmation inside closed December must fail closed");
+    assert!(
+        closed_err.to_string().to_ascii_lowercase().contains("closed"),
+        "expected closed period error, got: {closed_err}"
+    );
+
+    // 3. Omitting WorkCenterRecord must refuse to fabricate $65/$45 labor/machine entries.
+    let (db_nowc, _ws_nowc) = setup_mfg_shop(&tmp, "missing_wc", "90.00");
+    db_nowc
+        .with_writer_tx(|tx| {
+            tx.execute(
+                "DELETE FROM master_entities WHERE id = 'WC-CNC-01'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    create_work_order(
+        &db_nowc,
+        caller,
+        from_value(json!({
+            "company": "MFG1",
+            "id": "WO-NOWC",
+            "plant_id": "P100",
+            "item_id": "FG-VALVE",
+            "revision": "A",
+            "qty_ordered": "3",
+            "start_date": "2026-12-03",
+            "due_date": "2026-12-10"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let nowc_err = confirm_work_order(
+        &db_nowc,
+        caller,
+        "WO-NOWC",
+        from_value(json!({
+            "company": "MFG1",
+            "seq": 10,
+            "good_qty": "1",
+            "scrap_qty": "0",
+            "actual_labor_minutes": "60",
+            "actual_machine_minutes": "0",
+            "confirmed_at": "2026-12-05"
+        }))
+        .unwrap(),
+    )
+    .expect_err("missing work center master must fail closed when confirming labor");
+    assert!(
+        nowc_err.to_string().contains("Work center 'WC-CNC-01' is missing"),
+        "unexpected missing work center error: {nowc_err}"
+    );
+}
+
+#[test]
+fn eur_service_po_receipt_uses_receipt_fx_rate_consistently_for_preview_and_journal() {
+    let tmp = TempDir::new().unwrap();
+    let (db, ws) = setup_mfg_shop(&tmp, "eur_service_po", "90.00");
+    db.with_writer_tx(|tx| {
+        let vendor: VendorRecord = from_value(json!({
+            "id": "VEND-EU",
+            "company": "MFG1",
+            "code": "V-EU",
+            "name": "Euro Precision Machining GmbH",
+            "currency": "EUR"
+        }))?;
+        MasterStore::create(tx, &vendor)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let admin = Actor::system_admin("buyer");
+    let pc = ProcureCaller {
+        actor: &admin,
+        display_name: "Buyer",
+        is_agent: false,
+    };
+    let po_req: CreatePoRequest = from_value(json!({
+        "id": "PO-EU-SVC",
+        "company": "MFG1",
+        "plant_id": "P100",
+        "vendor_id": "VEND-EU",
+        "order_date": "2026-12-01",
+        "currency": "EUR",
+        "fx_rate_to_functional": "1.20",
+        "lines": [{
+            "line_no": 1,
+            "item_id": "SVC-ANODIZE",
+            "description": "Outsourced anodizing service",
+            "unit_cost": "100.00",
+            "qty_ordered": "1",
+            "item_category": "service",
+            "expense_account": "6100"
+        }]
+    }))
+    .unwrap();
+    create_po(&db, pc, po_req).unwrap();
+
+    let rec_req: ReceivePoRequest = from_value(json!({
+        "company": "MFG1",
+        "receipt_id": "GR-EU-SVC",
+        "posting_date": "2026-12-05",
+        "fx_rate_to_functional": "1.25",
+        "lines": [{
+            "po_line_no": 1,
+            "quantity_received": "1"
+        }]
+    }))
+    .unwrap();
+    let outcome = receive_po(&db, pc, "PO-EU-SVC", rec_req).unwrap();
+    let ns = &outcome.data["non_stock_receipts"][0];
+    assert_eq!(ns["functional_amount"], "125");
+
+    let tb = bomcad_books::build_finance_engine(&ws)
+        .unwrap()
+        .trial_balance(ws.store(), ws.company(), d(2026, 12, 31))
+        .unwrap();
+    assert_eq!(tb.account_debit_minus_credit("6100"), dec("125.00"));
+    // $264 seeded castings GR/IR + $125 EUR service receipt at 1.25 FX = $389.00.
+    assert_eq!(
+        -tb.account_debit_minus_credit(accounts::GR_IR_CLEARING),
+        dec("389.00")
+    );
+    let ver = verify_workspace(&ws).unwrap();
+    assert!(ver.passed, "verify failed after EUR service receipt: {ver:#?}");
+}
+
+#[test]
+fn opening_sec179_carryforward_loan_reversal_cutoff_and_atomic_payroll_reversal() {
+    let tmp = TempDir::new().unwrap();
+    let db = Arc::new(TenantDb::open(tmp.path().join("farm_edge.sqlite")).unwrap());
+    db.with_writer_tx(|tx| {
+        MasterStore::init_schema(tx)?;
+        let co: CompanyRecord = from_value(json!({
+            "company_code": "FARM2",
+            "legal_name": "Prairie Creek Orchards",
+            "business_profile": BusinessProfile::AgFarm,
+            "base_currency": "USD"
+        }))?;
+        MasterStore::create(tx, &co)?;
+        Ok(())
+    })
+    .unwrap();
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        CompanyCode::new("FARM2"),
+        tmp.path().join("att"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+
+    // 1. Opening Section 179 carryforward must apply in the first later-year Bomcad preview.
+    register_fixed_asset(
+        &ws,
+        RegisterFixedAssetV2Request {
+            asset_id: "SPRAY-CF".into(),
+            name: "Migrated Orchard Sprayer".into(),
+            category: "Farm Machinery".into(),
+            in_service_date: d(2025, 4, 1),
+            acquisition_date: Some(d(2025, 4, 1)),
+            cost_basis: dec("20000.00"),
+            salvage_value: Decimal::ZERO,
+            method: bomcad_books::DepreciationMethod::Macrs5,
+            useful_life_months: Some(60),
+            section_179_election: Some(dec("10000.00")),
+            bonus_depreciation_elected: false,
+            bonus_depreciation_rate_override: None,
+            is_real_property: false,
+            head_count: None,
+            livestock_class: bomcad_books::LivestockClass::None,
+            asset_account: "1500".into(),
+            funding_account: None,
+            enterprise_tag: Some("Orchard".into()),
+            serial_or_vin: None,
+            declining_balance_pct: Some(200),
+            tax_regime: None,
+            opening_accumulated_depreciation: Some(dec("7000.00")),
+            opening_depreciated_through_year: Some(2025),
+            opening_section_179_carryforward: Some(dec("5000.00")),
+            notes: String::new(),
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    let preview = preview_depreciation(
+        &ws,
+        &PostDepreciationRunV2Request {
+            run_id: "DEPR-2026-CF".into(),
+            tax_year: 2026,
+            posting_date: d(2026, 12, 31),
+            asset_ids: vec!["SPRAY-CF".into()],
+            business_income_limit: None,
+            tax_regime: None,
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    assert_eq!(preview.lines.len(), 1);
+    assert_eq!(
+        preview.lines[0].section_179_amount,
+        dec("5000.00"),
+        "opening Sec 179 carryforward must be claimed in first later-year run: {:#?}",
+        preview.lines[0]
+    );
+
+    // 2. January 2027 reversal of a December 2026 loan payment must preserve 2026 loan schedule.
+    register_loan(
+        &ws,
+        RegisterLoanRequest {
+            loan_id: "LN-CUTOFF".into(),
+            lender_name: "Ag Credit".into(),
+            loan_kind: LoanKind::TermLoan,
+            origination_date: d(2026, 1, 15),
+            maturity_date: d(2031, 1, 15),
+            original_principal: dec("20000.00"),
+            credit_limit: None,
+            apr_percent: dec("6.00"),
+            payment_frequency: PaymentFrequency::Annual,
+            term_periods: Some(5),
+            liability_account: None,
+            proceeds_account: Some("1100".into()),
+            is_mortgage: Some(false),
+            enterprise_tag: None,
+            notes: String::new(),
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    let pmt = record_loan_payment(
+        &ws,
+        RecordLoanPaymentRequest {
+            payment_id: "LPMT-DEC".into(),
+            loan_id: "LN-CUTOFF".into(),
+            date: d(2026, 12, 15),
+            total_payment: Some(dec("1200.00")),
+            principal_amount: Some(dec("1000.00")),
+            interest_amount: Some(dec("200.00")),
+            use_actual_365_interest: false,
+            pay_from_account: "1100".into(),
+            memo: "Dec installment".into(),
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    reverse_journal(
+        &ws,
+        ReverseJournalRequest {
+            entry_id: pmt.journal_entry_id.clone(),
+            date: d(2027, 1, 3),
+            reason: "Returned ACH".into(),
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    let zip_2026 = build_accountant_zip_bytes_extended(
+        &ws,
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+        "ag_farm",
+        true,
+    )
+    .unwrap();
+    let files_2026 = unpack_zip(&zip_2026.zip_bytes);
+    let loan_csv = &files_2026["14_loan_loc_interest_schedule.csv"];
+    assert!(
+        loan_csv.contains("LN-CUTOFF,TermLoan,Ag Credit")
+            && loan_csv.contains(",1000.00,200.00,19000.00,"),
+        "2026 loan schedule must retain Dec 2026 payment when reversed in Jan 2027:\n{loan_csv}"
+    );
+    assert!(
+        !loan_csv.contains("UNRECONCILED"),
+        "2026 loan schedule must not show UNRECONCILED variance:\n{loan_csv}"
+    );
+
+    // 3. reverse_payroll_register must be atomic: if remittance journal fails to reverse, wages
+    //    journal must NOT be reversed either.
+    let pr = import_payroll_register(
+        &ws,
+        PayrollRegisterImportV2Request {
+            batch_id: "PR-ATOM-1".into(),
+            provider_name: "Manual".into(),
+            pay_period_start: d(2026, 11, 1),
+            pay_period_end: d(2026, 11, 15),
+            posting_date: d(2026, 11, 15),
+            bank_account: "1100".into(),
+            lines: vec![PayrollLineV2Input {
+                cost_center: "ORCHARD".into(),
+                gross_wages: dec("2000.00"),
+                employer_taxes: dec("153.00"),
+                employee_withholdings: dec("300.00"),
+                net_pay: dec("1700.00"),
+                is_h2a_exempt: false,
+                h2a_exempt_wages: None,
+                enterprise_tag: Some("Orchard".into()),
+            }],
+            tax_remittance_date: Some(d(2026, 11, 16)),
+            payroll_form: "943".into(),
+            is_agricultural_form_943: true,
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    // Pre-reverse ONLY the remittance journal so reversing the full payroll batch fails on step 2.
+    reverse_journal(
+        &ws,
+        ReverseJournalRequest {
+            entry_id: pr.tax_remittance_journal_id.clone().unwrap(),
+            date: d(2026, 11, 17),
+            reason: "Already reversed".into(),
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    let atom_err = reverse_payroll_register(
+        &ws,
+        ReversePayrollRequest {
+            batch_id: "PR-ATOM-1".into(),
+            reversal_date: d(2026, 11, 18),
+            sign_off: owner_sign_off(),
+        },
+    )
+    .expect_err("batch reversal must fail when remittance journal is already reversed");
+    assert!(atom_err.to_string().contains("already been reversed"), "{atom_err}");
+    // Because reverse_payroll_register stages both reversals into one append, PAYROLL-PR-ATOM-1
+    // must still be unreversed!
+    let still_active = bomcad_books::list_payroll_imports(&ws)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.batch_id == "PR-ATOM-1")
+        .unwrap();
+    assert!(!still_active.is_reversed, "failed atomic reversal must not reverse wages journal");
 }

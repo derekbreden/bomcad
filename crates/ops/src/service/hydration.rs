@@ -359,8 +359,8 @@ pub fn register_configured_routing_for_wo(
                     name: op.work_center_id.as_str().to_string(),
                     kind: WorkCenterKind::Cnc,
                     daily_capacity_minutes: 480,
-                    labor_rate_per_hr: Decimal::from(65),
-                    machine_rate_per_hr: Decimal::from(45),
+                    labor_rate_per_hr: Decimal::ZERO,
+                    machine_rate_per_hr: Decimal::ZERO,
                     currency,
                     cost_center: None,
                     calendar: calendar.clone(),
@@ -380,6 +380,15 @@ pub fn register_configured_routing_for_wo(
 
 pub fn hydrate_ops_engine(
     db: &TenantDb,
+    company: &CompanyCode,
+    writer_id: &str,
+) -> OpsServiceResult<OpsEngine> {
+    hydrate_ops_engine_from_store(db, db, company, writer_id)
+}
+
+pub fn hydrate_ops_engine_from_store(
+    db: &TenantDb,
+    event_store: &dyn bomcad_erp_core::EventStore,
     company: &CompanyCode,
     writer_id: &str,
 ) -> OpsServiceResult<OpsEngine> {
@@ -427,8 +436,8 @@ pub fn hydrate_ops_engine(
                     name: op.work_center_id.clone(),
                     kind: WorkCenterKind::Cnc,
                     daily_capacity_minutes: 480,
-                    labor_rate_per_hr: Decimal::from(65),
-                    machine_rate_per_hr: Decimal::from(45),
+                    labor_rate_per_hr: Decimal::ZERO,
+                    machine_rate_per_hr: Decimal::ZERO,
                     currency,
                     cost_center: None,
                     calendar: calendar.clone(),
@@ -459,7 +468,7 @@ pub fn hydrate_ops_engine(
         });
     }
 
-    ops.replay_orders_from_store(db, Some(company))?;
+    ops.replay_orders_from_store(event_store, Some(company))?;
     Ok(ops)
 }
 

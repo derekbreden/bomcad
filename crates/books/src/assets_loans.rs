@@ -11,8 +11,9 @@ pub use disposal::*;
 pub use forms_1099::*;
 pub use loans::*;
 pub use payments::{
-    CheckbookSource, LinkLoanPaymentsRequest, LoanSummary, link_loan_payments,
-    list_loan_draws, list_loan_payments, list_loans, loan_summaries,
+    CheckbookSource, LinkLoanPaymentsRequest, LoanSummary, link_loan_payments, list_loan_draws,
+    list_loan_draws_as_of, list_loan_payments, list_loan_payments_as_of, list_loans,
+    loan_summaries, loan_summaries_as_of,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};

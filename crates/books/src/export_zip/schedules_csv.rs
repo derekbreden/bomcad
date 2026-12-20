@@ -639,7 +639,7 @@ pub(super) fn collect_cpa_review_exceptions(
     // 3. Debt / loan payable or interest in GL vs registered loans.
     let (gl_loan_bal, gl_interest) = gl_debt_and_interest_totals(catalog, bs, is);
     if !gl_loan_bal.is_zero() || !gl_interest.is_zero() {
-        let active_loans: Vec<_> = loan_summaries(ws)?
+        let active_loans: Vec<_> = loan_summaries_as_of(ws, to)?
             .into_iter()
             .filter(|l| l.loan.origination_date <= to)
             .collect();
@@ -650,8 +650,8 @@ pub(super) fn collect_cpa_review_exceptions(
                 fmt_money_2(gl_interest)
             ));
         } else {
-            let all_draws = list_loan_draws(ws, None, None)?;
-            let all_payments = list_loan_payments(ws, None, None)?;
+            let all_draws = list_loan_draws_as_of(ws, to)?;
+            let all_payments = list_loan_payments_as_of(ws, to)?;
             let ccy = ws.currency();
             let reg_loan_bal: Decimal = active_loans
                 .iter()
@@ -943,9 +943,9 @@ pub(super) fn build_loan_loc_interest_csv(
     from: NaiveDate,
     to: NaiveDate,
 ) -> ErpResult<String> {
-    let loans = loan_summaries(ws)?;
-    let all_draws = list_loan_draws(ws, None, None)?;
-    let all_payments = list_loan_payments(ws, None, None)?;
+    let loans = loan_summaries_as_of(ws, to)?;
+    let all_draws = list_loan_draws_as_of(ws, to)?;
+    let all_payments = list_loan_payments_as_of(ws, to)?;
     let ccy = ws.currency();
 
     let mut wtr = csv::Writer::from_writer(Vec::new());

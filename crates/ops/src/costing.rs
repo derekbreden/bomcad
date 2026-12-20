@@ -599,7 +599,8 @@ pub fn compute_job_costing_sheet_with_breakdown(
         }
         if let Some(amt) = parse_decimal_value(
             ev.payload
-                .get("amount")
+                .get("functional_amount")
+                .or_else(|| ev.payload.get("amount"))
                 .or_else(|| ev.payload.get("total_cost")),
         ) && amt > Decimal::ZERO
         {

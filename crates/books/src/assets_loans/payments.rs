@@ -63,8 +63,16 @@ impl LoanBook {
     // A December check can be linked after January's payment. Rebuild every running
     // balance in posting order, including rows that follow a reversal or a late link.
     fn read(ws: &BooksWorkspace, links: Vec<LoanPaymentRecord>) -> ErpResult<Self> {
+        Self::read_through(ws, links, None)
+    }
+
+    fn read_through(
+        ws: &BooksWorkspace,
+        links: Vec<LoanPaymentRecord>,
+        through: Option<NaiveDate>,
+    ) -> ErpResult<Self> {
         let mut book = Self {
-            reversed: load_reversed_journal_ids(ws)?,
+            reversed: load_reversed_journal_ids_through(ws, through)?,
             ..Default::default()
         };
         let mut events = ws.store().query(&EventFilter {
@@ -82,13 +90,17 @@ impl LoanBook {
                 }
                 "books.loan_drawn" => {
                     let draw: LoanDrawRecord = serde_json::from_value(ev.payload)?;
-                    if !book.reversed.contains(&draw.journal_entry_id) {
+                    if !book.reversed.contains(&draw.journal_entry_id)
+                        && through.is_none_or(|cutoff| draw.date <= cutoff)
+                    {
                         activity.push((draw.date, Activity::Draw(draw)));
                     }
                 }
                 "books.loan_payment_recorded" => {
                     let payment: LoanPaymentRecord = serde_json::from_value(ev.payload)?;
-                    if !book.reversed.contains(&payment.journal_entry_id) {
+                    if !book.reversed.contains(&payment.journal_entry_id)
+                        && through.is_none_or(|cutoff| payment.date <= cutoff)
+                    {
                         activity.push((payment.date, Activity::Payment(payment)));
                     }
                 }
@@ -182,6 +194,13 @@ pub fn list_loan_draws(
         .collect())
 }
 
+pub fn list_loan_draws_as_of(
+    ws: &BooksWorkspace,
+    as_of: NaiveDate,
+) -> ErpResult<Vec<LoanDrawRecord>> {
+    Ok(LoanBook::read_through(ws, vec![], Some(as_of))?.draws)
+}
+
 pub fn list_loan_payments(
     ws: &BooksWorkspace,
     loan_id: Option<&str>,
@@ -195,6 +214,15 @@ pub fn list_loan_payments(
                 && tax_year.is_none_or(|year| year == p.date.year())
         })
         .collect();
+    fill_clearances(ws, &mut payments)?;
+    Ok(payments)
+}
+
+pub fn list_loan_payments_as_of(
+    ws: &BooksWorkspace,
+    as_of: NaiveDate,
+) -> ErpResult<Vec<LoanPaymentRecord>> {
+    let mut payments = LoanBook::read_through(ws, vec![], Some(as_of))?.payments;
     fill_clearances(ws, &mut payments)?;
     Ok(payments)
 }
@@ -297,7 +325,18 @@ fn checkbook_payment(
 }
 
 pub fn loan_summaries(ws: &BooksWorkspace) -> ErpResult<Vec<LoanSummary>> {
-    let book = LoanBook::read(ws, vec![])?;
+    loan_summaries_through(ws, None)
+}
+
+pub fn loan_summaries_as_of(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Vec<LoanSummary>> {
+    loan_summaries_through(ws, Some(as_of))
+}
+
+fn loan_summaries_through(
+    ws: &BooksWorkspace,
+    through: Option<NaiveDate>,
+) -> ErpResult<Vec<LoanSummary>> {
+    let book = LoanBook::read_through(ws, vec![], through)?;
     if book.loans.is_empty() {
         return Ok(vec![]);
     }
@@ -306,7 +345,9 @@ pub fn loan_summaries(ws: &BooksWorkspace) -> ErpResult<Vec<LoanSummary>> {
     let mut used = book.reversed;
     used.extend(book.payments.into_iter().map(|p| p.journal_entry_id));
     let mut journals = build_finance_engine(ws)?.load_journal_entries(ws.store(), ws.company())?;
-    journals.retain(|entry| !used.contains(&entry.id));
+    journals.retain(|entry| {
+        !used.contains(&entry.id) && through.is_none_or(|cutoff| entry.posting_date <= cutoff)
+    });
     journals.sort_by(|a, b| a.posting_date.cmp(&b.posting_date).then(a.id.cmp(&b.id)));
     let mut summaries = Vec::new();
     for loan in book.loans.into_values() {

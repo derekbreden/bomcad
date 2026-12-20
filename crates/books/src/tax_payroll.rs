@@ -1394,24 +1394,30 @@ pub fn reverse_payroll_register(
     let summary: PayrollImportSummary = serde_json::from_value(ev.payload)?;
     let engine = build_finance_engine(ws)?;
     let mut rev_ids = Vec::new();
-    let r1 = engine.reverse_journal_for_company(
+    let mut batch: Vec<EventEnvelope> = Vec::new();
+    let (r1, ev1) = engine.prepare_journal_reversal(
         ws.store(),
         &actor,
         ws.company(),
         &summary.payroll_journal_id,
         req.reversal_date,
+        None,
     )?;
     rev_ids.push(r1.entry.id);
+    batch.push(ev1);
     if let Some(ref tax_je) = summary.tax_remittance_journal_id {
-        let r2 = engine.reverse_journal_for_company(
+        let (r2, ev2) = engine.prepare_journal_reversal(
             ws.store(),
             &actor,
             ws.company(),
             tax_je,
             req.reversal_date,
+            None,
         )?;
         rev_ids.push(r2.entry.id);
+        batch.push(ev2);
     }
+    ws.store().append(&batch)?;
     Ok(rev_ids)
 }
 

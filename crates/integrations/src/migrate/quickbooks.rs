@@ -2245,7 +2245,7 @@ fn stage_iif_subledger_doc(
                 } else {
                     doc_num.to_string()
                 };
-                let check_id = format!("CHK-{}-{}", bank_line.account.as_str(), check_number);
+                let check_id = staged_check_id(bank_line.account.as_str(), &check_number, je_id);
                 let split_lines: Vec<CheckSplitLine> = lines
                     .iter()
                     .filter(|l| l.debit > Decimal::ZERO && l.account != bank_line.account)
@@ -4707,7 +4707,7 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
                 .and_then(|id| qbo_vend_code_by_id.get(id).map(|v| v.0.clone()))
                 .or_else(|| vend_ref_id.map(|id| format!("QBO-VEND-{id}")));
             staged.checks.push(StagedCheck {
-                check_id: format!("CHK-{pay_from_code}-{doc_num}"),
+                check_id: staged_check_id(&pay_from_code, &doc_num, &je_id),
                 check_number: doc_num.clone(),
                 bank_account_code: AccountCode::new(&pay_from_code),
                 date: posting_date,
@@ -4916,7 +4916,7 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
                         .and_then(|_| entity_id.map(|id| format!("QBO-VEND-{id}")))
                 });
             staged.checks.push(StagedCheck {
-                check_id: format!("CHK-{pay_acct_code}-{doc_num}"),
+                check_id: staged_check_id(&pay_acct_code, &doc_num, &je_id),
                 check_number: doc_num.clone(),
                 bank_account_code: AccountCode::new(&pay_acct_code),
                 date: posting_date,
@@ -6576,7 +6576,25 @@ fn finalize_and_maybe_commit(
         "payee_name",
         "memo",
     )?;
+    let mut seen_batch_check_id: BTreeMap<String, String> = BTreeMap::new();
+    let existing_check_by_id: BTreeMap<String, String> = db
+        .query(&EventFilter {
+            company: Some(options.company.clone()),
+            aggregate_type: Some("books_check".to_string()),
+            event_type: Some("books.check_written".to_string()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .filter_map(|ev| {
+            let cid = ev.payload.get("check_id")?.as_str()?.to_string();
+            let je = ev.payload.get("journal_entry_id")?.as_str()?.to_string();
+            Some((cid, je))
+        })
+        .collect();
     for chk in &staged.checks {
+        if skipped_duplicate_je_ids.contains(&chk.journal_entry_id) {
+            continue;
+        }
         if let Some((prev_id, prev_payee, prev_memo)) = existing_check_by_je.get(&chk.journal_entry_id)
             && (prev_id != &chk.check_id
                 || prev_payee != chk.payee_name.trim()
@@ -6587,6 +6605,26 @@ fn finalize_and_maybe_commit(
                 "Re-import conflict: journal '{}' is already bound to check '{}' (payee '{}'); refusing silent skip for '{}'",
                 chk.journal_entry_id, prev_id, prev_payee, chk.check_id
             ));
+        }
+        if let Some(prev_je) = existing_check_by_id.get(&chk.check_id)
+            && prev_je != &chk.journal_entry_id
+        {
+            tied_out_to_source = false;
+            staged.errors.push(format!(
+                "Duplicate check number '{}' on bank account '{}' across distinct journals ('{}' and '{}'); remove the duplicate transaction or void the earlier check before committing",
+                chk.check_number, chk.bank_account_code.as_str(), prev_je, chk.journal_entry_id
+            ));
+        }
+        if let Some(prev_je) = seen_batch_check_id.get(&chk.check_id)
+            && prev_je != &chk.journal_entry_id
+        {
+            tied_out_to_source = false;
+            staged.errors.push(format!(
+                "Duplicate check number '{}' on bank account '{}' across distinct journals ('{}' and '{}'); remove the duplicate transaction or void the earlier check before committing",
+                chk.check_number, chk.bank_account_code.as_str(), prev_je, chk.journal_entry_id
+            ));
+        } else {
+            seen_batch_check_id.insert(chk.check_id.clone(), chk.journal_entry_id.clone());
         }
     }
     if staged.iif_items_with_onhand > 0 {
@@ -7761,6 +7799,7 @@ fn build_books_subledger_envelopes(
     }
 
     // 8. Checks -> `books_check` (`books.check_written`)
+    let mut emitted_check_ids: BTreeSet<EventId> = BTreeSet::new();
     for chk in &staged.checks {
         if skipped_duplicate_je_ids.contains(&chk.journal_entry_id) {
             continue;
@@ -7768,6 +7807,12 @@ fn build_books_subledger_envelopes(
         let ev_id = deterministic_event_id("qb-books-check", company.as_str(), &chk.check_id);
         if existing_checks.contains(&ev_id) || existing_check_jes.contains(&chk.journal_entry_id) {
             continue;
+        }
+        if !emitted_check_ids.insert(ev_id) {
+            return Err(ErpError::Validation(format!(
+                "duplicate check event id '{}' for check '{}' (journal '{}')",
+                chk.check_id, chk.check_number, chk.journal_entry_id
+            )));
         }
         let resolved_applied: Vec<String> = chk
             .applied_bill_ids
@@ -8308,17 +8353,89 @@ fn parse_qb_date(raw: &str) -> Result<NaiveDate, String> {
     Err(format!("unrecognized date format '{s}'"))
 }
 
+fn is_strict_numeric_check_number(check_number: &str) -> bool {
+    let t = check_number.trim();
+    !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())
+}
+
+fn staged_check_id(bank_account: &str, check_number: &str, je_id: &str) -> String {
+    let clean_num = check_number.trim();
+    if is_strict_numeric_check_number(clean_num) {
+        format!("CHK-{bank_account}-{clean_num}")
+    } else {
+        format!("CHK-{bank_account}-{clean_num}-{je_id}")
+    }
+}
+
 fn parse_decimal_strict(raw: &str) -> Result<Decimal, String> {
-    let mut s = raw.trim().to_string();
+    let mut s = raw.trim();
     if s.is_empty() {
         return Ok(Decimal::ZERO);
     }
     let negative_parens = s.starts_with('(') && s.ends_with(')');
     if negative_parens {
-        s = s[1..s.len() - 1].trim().to_string();
+        s = s[1..s.len() - 1].trim();
     }
-    s = s.replace(['$', ',', ' '], "");
-    let mut val = Decimal::from_str(&s).map_err(|e| format!("invalid decimal '{raw}': {e}"))?;
+    let mut sign = "";
+    if let Some(rest) = s.strip_prefix('-') {
+        sign = "-";
+        s = rest.trim_start();
+    } else if let Some(rest) = s.strip_prefix('+') {
+        s = rest.trim_start();
+    }
+    if let Some(rest) = s.strip_prefix('$') {
+        s = rest.trim_start();
+    }
+    if let Some(rest) = s.strip_prefix('-') {
+        if !sign.is_empty() {
+            return Err(format!("invalid decimal '{raw}': duplicate sign"));
+        }
+        sign = "-";
+        s = rest.trim_start();
+    }
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return Err(format!("invalid decimal '{raw}'"));
+    }
+    let (int_part, frac_part) = match s.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') || f.contains(',') || !f.chars().all(|c| c.is_ascii_digit()) {
+                return Err(format!("invalid decimal '{raw}'"));
+            }
+            (i, Some(f))
+        }
+        None => (s, None),
+    };
+    let clean_int = if int_part.contains(',') {
+        let mut groups = int_part.split(',');
+        let first = groups.next().unwrap_or("");
+        if first.is_empty()
+            || first.len() > 3
+            || !first.chars().all(|c| c.is_ascii_digit())
+        {
+            return Err(format!(
+                "invalid numeric format '{raw}': commas must separate 3-digit thousands groups (use '.' for decimals)"
+            ));
+        }
+        for grp in groups {
+            if grp.len() != 3 || !grp.chars().all(|c| c.is_ascii_digit()) {
+                return Err(format!(
+                    "invalid numeric format '{raw}': commas must separate 3-digit thousands groups (use '.' for decimals)"
+                ));
+            }
+        }
+        int_part.replace(',', "")
+    } else {
+        if !int_part.chars().all(|c| c.is_ascii_digit()) {
+            return Err(format!("invalid decimal '{raw}'"));
+        }
+        int_part.to_string()
+    };
+    let normalized = match frac_part {
+        Some(f) => format!("{sign}{clean_int}.{f}"),
+        None => format!("{sign}{clean_int}"),
+    };
+    let mut val =
+        Decimal::from_str(&normalized).map_err(|e| format!("invalid decimal '{raw}': {e}"))?;
     if negative_parens {
         val = -val;
     }

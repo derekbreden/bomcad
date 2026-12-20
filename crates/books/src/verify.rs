@@ -1045,6 +1045,18 @@ fn check_inventory(
                     ));
                 }
             }
+            let mut op_totals: BTreeMap<u32, Decimal> = BTreeMap::new();
+            for c in &order.confirmations {
+                *op_totals.entry(c.seq).or_insert(Decimal::ZERO) += c.good_qty + c.scrap_qty;
+            }
+            for (op_seq, total_qty) in op_totals {
+                if total_qty > order.planned_qty.value {
+                    issues.push(format!(
+                        "Work order '{oid}' op {op_seq} confirmed quantity ({total_qty}) exceeds planned quantity ({})",
+                        order.planned_qty.value
+                    ));
+                }
+            }
         }
 
         if has_wo_stock_movements || has_gl_wip_postings {

@@ -676,16 +676,16 @@ pub fn kit_work_order(
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
     let wo_id = WorkOrderId::new(wo_id_str);
 
-    let mut ops = hydrate_ops_engine(db, &company, "ops-kit")?;
+    let (mut ops, wo_version) =
+        crate::service::snapshot::hydrate_ops_engine_snapshot(db, &company, "ops-kit", wo_id_str)?;
     let (scope_company, scope_plant) = lookup_wo_scope_readonly(db, &ops, &company, &wo_id)?;
-    enforce_write(
-        lcaller,
-        &scope_company,
-        scope_plant.as_ref(),
-        Permission::PostStock,
-    )?;
+    enforce_write(lcaller, &scope_company, scope_plant.as_ref(), Permission::PostStock)?;
     ops.require_quality_release(&wo_id)?;
+    let had_wo = ops.work_order(&wo_id).is_some();
     let order = ensure_wo_in_ops(db, &mut ops, caller.actor, &company, &wo_id, None)?;
+    let wo_version = crate::service::snapshot::refresh_wo_version_if_backfilled(
+        db, &company, wo_id_str, had_wo, wo_version,
+    )?;
     enforce_write(
         lcaller,
         &order.company,
@@ -772,14 +772,6 @@ pub fn kit_work_order(
         .require_released("issuing components")
         .map_err(OpsServiceError::Validation)?;
 
-    let wo_version = db
-        .query(&EventFilter {
-            company: Some(company.clone()),
-            aggregate_type: Some("wo".to_string()),
-            aggregate_id: Some(wo_id_str.to_string()),
-            ..Default::default()
-        })?
-        .len() as u64;
     if let Some(exp) = req.expected_version
         && exp != wo_version
     {
@@ -1243,16 +1235,17 @@ pub fn confirm_work_order(
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
     let wo_id = WorkOrderId::new(wo_id_str);
 
-    let mut ops = hydrate_ops_engine(db, &company, "ops-confirm")?;
-    let (scope_company, scope_plant) = lookup_wo_scope_readonly(db, &ops, &company, &wo_id)?;
-    enforce_write(
-        lcaller,
-        &scope_company,
-        scope_plant.as_ref(),
-        Permission::PostStock,
+    let (mut ops, wo_version) = crate::service::snapshot::hydrate_ops_engine_snapshot(
+        db, &company, "ops-confirm", wo_id_str,
     )?;
+    let (scope_company, scope_plant) = lookup_wo_scope_readonly(db, &ops, &company, &wo_id)?;
+    enforce_write(lcaller, &scope_company, scope_plant.as_ref(), Permission::PostStock)?;
     ops.require_quality_release(&wo_id)?;
+    let had_wo = ops.work_order(&wo_id).is_some();
     let order = ensure_wo_in_ops(db, &mut ops, caller.actor, &company, &wo_id, req.seq)?;
+    let wo_version = crate::service::snapshot::refresh_wo_version_if_backfilled(
+        db, &company, wo_id_str, had_wo, wo_version,
+    )?;
     enforce_write(
         lcaller,
         &order.company,
@@ -1291,15 +1284,12 @@ pub fn confirm_work_order(
     };
     let confirmed_at = parse_date_opt(req.confirmed_at.as_deref(), "confirmed_at")?
         .unwrap_or_else(|| Utc::now().date_naive());
-
-    let wo_version = db
-        .query(&EventFilter {
-            company: Some(company.clone()),
-            aggregate_type: Some("wo".to_string()),
-            aggregate_id: Some(wo_id_str.to_string()),
-            ..Default::default()
-        })?
-        .len() as u64;
+    crate::service::snapshot::check_open_period_for_ops(db, &order.company, confirmed_at)?;
+    if labor_min > Decimal::ZERO || machine_min > Decimal::ZERO {
+        crate::service::snapshot::require_approved_work_center_for_costing(
+            db, &order.company, &ops, &order.routing_id, seq,
+        )?;
+    }
     if let Some(exp) = req.expected_version
         && exp != wo_version
     {

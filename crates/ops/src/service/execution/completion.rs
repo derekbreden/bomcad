@@ -25,7 +25,7 @@ use super::{
 };
 use crate::engine::{CompleteOrderInput, ReceiptBasis};
 use crate::service::hydration::{
-    commit_staged_with_wo_sync, ensure_wo_in_ops, hydrate_ops_engine, lookup_wo_scope_readonly,
+    commit_staged_with_wo_sync, ensure_wo_in_ops, lookup_wo_scope_readonly,
 };
 use crate::service::{OpsCaller, OpsOutcome, OpsServiceError, OpsServiceResult};
 use crate::work_order::{WorkOrder, WorkOrderId, WorkOrderStatus as OpsWorkOrderStatus};
@@ -168,7 +168,12 @@ pub fn complete_work_order(
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
     let wo_id = WorkOrderId::new(wo_id_str);
 
-    let mut ops = hydrate_ops_engine(db, &company, "ops-complete")?;
+    let (mut ops, mut wo_version) = crate::service::snapshot::hydrate_ops_engine_snapshot(
+        db,
+        &company,
+        "ops-complete",
+        wo_id_str,
+    )?;
     let (scope_company, scope_plant) = lookup_wo_scope_readonly(db, &ops, &company, &wo_id)?;
     enforce_write(
         lcaller,
@@ -177,7 +182,18 @@ pub fn complete_work_order(
         Permission::PostStock,
     )?;
     ops.require_quality_release(&wo_id)?;
+    let had_wo_in_ops = ops.work_order(&wo_id).is_some();
     let order = ensure_wo_in_ops(db, &mut ops, caller.actor, &company, &wo_id, None)?;
+    if !had_wo_in_ops {
+        wo_version = db
+            .query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some("wo".to_string()),
+                aggregate_id: Some(wo_id_str.to_string()),
+                ..Default::default()
+            })?
+            .len() as u64;
+    }
     enforce_write(
         lcaller,
         &order.company,
@@ -232,14 +248,6 @@ pub fn complete_work_order(
         ));
     }
 
-    let wo_version = db
-        .query(&EventFilter {
-            company: Some(company.clone()),
-            aggregate_type: Some("wo".to_string()),
-            aggregate_id: Some(wo_id_str.to_string()),
-            ..Default::default()
-        })?
-        .len() as u64;
     let staging = StagingEventStore::new(db);
 
     let mut backflush_stock_event_ids: Vec<EventId> = Vec::new();

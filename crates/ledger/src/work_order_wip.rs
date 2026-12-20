@@ -84,6 +84,16 @@ pub(crate) fn extract_non_stock_wip_delta(ev: &EventEnvelope) -> Option<(String,
             _ => None,
         }
     } else if ev.event_type == "procure.non_stock_received" && ev.reverses.is_none() {
+        let acct = ev
+            .payload
+            .get("expense_account")
+            .or_else(|| ev.payload.get("debit_account"))
+            .or_else(|| ev.payload.get("gl_account"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        if acct != Some(bomcad_erp_core::accounts::INVENTORY_WIP) {
+            return None;
+        }
         let order_id = ev
             .payload
             .get("work_order_id")

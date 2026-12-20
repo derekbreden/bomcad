@@ -1641,19 +1641,25 @@ export const bomcadApi = {
       `/tenants/${encodeURIComponent(tenant)}/ops/work-orders/${encodeURIComponent(id)}/outside-process/receive`,
       { method: "POST", body: payload },
     ),
-  confirmWorkOrder: (tenant: string, id: string, payload: Record<string, unknown> = {}) =>
+  confirmWorkOrder: (
+    tenant: string,
+    id: string,
+    payload: Record<string, unknown> = {},
+    idempotencyKey?: string,
+  ) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/ops/work-orders/${encodeURIComponent(id)}/confirm`,
-      { method: "POST", body: payload },
+      { method: "POST", body: payload, idempotencyKey },
     ),
   completeWorkOrder: (
     tenant: string,
     id: string,
     payload: CompleteWorkOrderRequest | Record<string, unknown>,
+    idempotencyKey?: string,
   ) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/ops/work-orders/${encodeURIComponent(id)}/complete`,
-      { method: "POST", body: payload },
+      { method: "POST", body: payload, idempotencyKey },
     ),
   rescheduleWorkOrder: (
     tenant: string,

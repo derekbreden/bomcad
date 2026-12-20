@@ -130,7 +130,8 @@ pub(crate) fn bind_committed_events_in_tx(
     }
     let primary = events
         .iter()
-        .find(|e| e.event_type == "journal.posted")
+        .find(|e| e.aggregate_type != "journal")
+        .or_else(|| events.iter().find(|e| e.event_type == "journal.posted"))
         .or_else(|| events.first());
     let agg_type = stored_agg_type.or_else(|| primary.map(|e| e.aggregate_type.clone()));
     let agg_id = stored_agg_id.or_else(|| primary.map(|e| e.aggregate_id.clone()));

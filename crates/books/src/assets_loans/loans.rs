@@ -1000,7 +1000,10 @@ pub fn record_loan_payment(
     Ok(rec)
 }
 
-pub(super) fn load_reversed_journal_ids(ws: &BooksWorkspace) -> ErpResult<HashSet<String>> {
+pub(super) fn load_reversed_journal_ids_through(
+    ws: &BooksWorkspace,
+    through: Option<NaiveDate>,
+) -> ErpResult<HashSet<String>> {
     let mut reversed_je_ids: HashSet<String> = HashSet::new();
     let journal_events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
@@ -1009,10 +1012,11 @@ pub(super) fn load_reversed_journal_ids(ws: &BooksWorkspace) -> ErpResult<HashSe
         ..Default::default()
     })?;
     for ev in journal_events {
-        if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload) {
-            if let Some(orig) = je.reverses_entry_id {
-                reversed_je_ids.insert(orig);
-            }
+        if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload)
+            && through.is_none_or(|cutoff| je.posting_date <= cutoff)
+            && let Some(orig) = je.reverses_entry_id
+        {
+            reversed_je_ids.insert(orig);
         }
     }
     Ok(reversed_je_ids)

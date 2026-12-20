@@ -1017,15 +1017,21 @@ pub fn preview_depreciation(
                 let (elected_basis, prior_cf) =
                     if let Some(h) = hist.filter(|h| !h.lines.is_empty()) {
                         scaled_prior_sec179_state(&h.lines, as_of_cost, original_cost, ccy)
-                    } else if asset.method == DepreciationMethod::Section179 {
-                        let elected = if as_of_asset.section_179_election > Decimal::ZERO {
-                            as_of_asset.section_179_election
-                        } else {
-                            as_of_cost
-                        };
-                        (elected, Decimal::ZERO)
                     } else {
-                        (as_of_asset.section_179_election, Decimal::ZERO)
+                        let opening_cf = scale_basis_pro_rata(
+                            asset.section_179_carryforward,
+                            as_of_cost,
+                            original_cost,
+                            ccy,
+                        );
+                        let elected = if asset.method == DepreciationMethod::Section179
+                            && as_of_asset.section_179_election.is_zero()
+                        {
+                            as_of_cost
+                        } else {
+                            as_of_asset.section_179_election
+                        };
+                        (elected, opening_cf)
                     };
                 if prior_cf > Decimal::ZERO {
                     let cap_by_basis = (as_of_cost - prior_accum).max(Decimal::ZERO);

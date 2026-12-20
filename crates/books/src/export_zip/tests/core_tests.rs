@@ -1290,11 +1290,35 @@ fn concurrent_cpa_adjustment_imports_serialize_and_verify_flags_duplicate_journa
     assert_eq!(posted_events.len(), 1);
     assert!(crate::verify::verify_workspace(&ws).unwrap().passed);
 
-    // Injecting a raw duplicate journal.posted with the same entry ID fails verification.
+    // Store-level write guard blocks appending a duplicate journal.posted with the same entry ID.
     let mut dup_ev = posted_events[0].clone();
     dup_ev.id = bomcad_erp_core::EventId::now();
     dup_ev.seq = None;
-    ws.store().append(&[dup_ev]).unwrap();
+    let store_err = ws
+        .store()
+        .append(&[dup_ev.clone()])
+        .expect_err("store guard must reject duplicate journal entry ID");
+    assert!(
+        store_err.to_string().contains("duplicate journal entry id"),
+        "unexpected store error: {store_err}"
+    );
+    // Bypassing the store guard via raw SQL still fails verify_workspace.
+    ws.store()
+        .with_writer_tx(|tx| {
+            let (payload_json, recorded_at, occurred_at): (String, String, String) =
+                tx.query_row(
+                    "SELECT payload_json, recorded_at, occurred_at FROM events WHERE aggregate_id = 'CPA-ADJ-CPA1' LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+            tx.execute(
+                "INSERT INTO events (event_id, schema_version, occurred_at, recorded_at, company, plant, actor_id, writer_id, aggregate_type, aggregate_id, correlation_id, causation_id, reverses, git_commit, event_type, payload_json) \
+                 VALUES (?1, 1, ?2, ?3, 'SHOP', NULL, 'delbert', 'books', 'journal', 'CPA-ADJ-CPA1', NULL, NULL, NULL, NULL, 'journal.posted', ?4)",
+                rusqlite::params![dup_ev.id.to_string(), occurred_at, recorded_at, payload_json],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let report = crate::verify::verify_workspace(&ws).unwrap();
     assert!(!report.passed, "duplicate journal.posted entry ID should fail verify");
 }

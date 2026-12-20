@@ -172,9 +172,16 @@ async fn recover_committed_response(
             .ok()
             .flatten()
             .map(|r| r.data);
+        let journal_entries: Vec<JournalEntry> = events
+            .iter()
+            .filter(|e| e.event_type == "journal.posted")
+            .filter_map(|e| serde_json::from_value::<JournalEntry>(e.payload.clone()).ok())
+            .collect();
         let payload = json!({
             "work_order": order,
             "record": master_rec,
+            "journal_entries": journal_entries,
+            "event_ids": rec.event_ids,
         });
         let is_create = events.iter().any(|e| e.event_type == "wo.created");
         if is_create && scope.method == "POST" {

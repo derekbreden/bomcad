@@ -53,8 +53,8 @@ use crate::ag_domain::{
 };
 use crate::assets_loans::{
     Form1099Type, Iris1099Row, LoanKind, build_1099_iris_export, collect_1099_summary_and_journals,
-    form_1099_threshold, list_fixed_assets, list_loan_draws,
-    list_loan_payments, loan_summaries,
+    form_1099_threshold, list_fixed_assets, list_loan_draws_as_of, list_loan_payments_as_of,
+    loan_summaries_as_of,
 };
 use crate::banking::{
     PaperReconcileStatusRequest, bank_statement_document, list_statement_lines, statement_dates,

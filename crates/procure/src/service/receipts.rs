@@ -299,7 +299,7 @@ pub fn receive_po(
                     )
                 };
                 let mut dr_line = JournalLine::debit(debit_acct, tx_amount, po.currency, dr_memo)
-                    .with_functional(po.functional_currency, po.fx_rate_to_functional);
+                    .with_functional(po.functional_currency, effective_fx_rate);
                 if let Some(wbs) = master_line
                     .and_then(|ml| ml.wbs_id.clone())
                     .or_else(|| gl.wbs_id.clone())
@@ -313,6 +313,7 @@ pub fn receive_po(
                 {
                     dr_line.cost_center = Some(CostCenter::new(cc));
                 }
+                let functional_amt = dr_line.functional_debit;
                 let cr_line = JournalLine::credit(
                     accounts::GR_IR_CLEARING,
                     tx_amount,
@@ -322,7 +323,7 @@ pub fn receive_po(
                         po.id, gl.po_line_no
                     ),
                 )
-                .with_functional(po.functional_currency, po.fx_rate_to_functional);
+                .with_functional(po.functional_currency, effective_fx_rate);
                 let je_id = format!("JE-GR-NS-{}-L{}", gr_id, gl.po_line_no);
                 let je = JournalEntry {
                     id: je_id.clone(),
@@ -349,9 +350,11 @@ pub fn receive_po(
                 if use_wip && let Some(ref wo_id) = linked_wo_id {
                     *wo_outside_cost_deltas
                         .entry(wo_id.clone())
-                        .or_insert(Decimal::ZERO) += tx_amount;
+                        .or_insert(Decimal::ZERO) += functional_amt;
                 }
             }
+            let functional_amount = (tx_amount * effective_fx_rate)
+                .round_dp(po.functional_currency.minor_units());
             let ns_receipt_payload = json!({
                 "po_id": po.id,
                 "pr_id": linked_pr_id,
@@ -367,6 +370,9 @@ pub fn receive_po(
                 "unit_price": gl.unit_price.normalize().to_string(),
                 "amount": tx_amount.normalize().to_string(),
                 "currency": po.currency.as_str(),
+                "fx_rate_to_functional": effective_fx_rate.normalize().to_string(),
+                "functional_amount": functional_amount.normalize().to_string(),
+                "functional_currency": po.functional_currency.as_str(),
                 "journal_entry_id": posted_je_id,
                 "receipt_date": receipt_date.to_string(),
                 "received_by": caller.actor.id,

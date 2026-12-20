@@ -4002,7 +4002,8 @@ impl OpsEngine {
                     }
                     let Some(raw_amt) = parse_payload_decimal(
                         ev.payload
-                            .get("amount")
+                            .get("functional_amount")
+                            .or_else(|| ev.payload.get("amount"))
                             .or_else(|| ev.payload.get("total_cost")),
                     ) else {
                         continue;
