@@ -400,6 +400,40 @@ impl TenantDb {
         Ok(())
     }
 
+    /// Writes a consistent, standalone SQLite snapshot to `dest` via SQLite's online backup API
+    /// from a WAL reader connection, guaranteeing a single point-in-time snapshot without
+    /// blocking concurrent writers and supporting read-only and in-memory handles.
+    pub fn snapshot_to(&self, dest: &Path) -> ErpResult<()> {
+        reject_symlink_path(dest, "snapshot destination")?;
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            reject_symlink_path(parent, "snapshot destination parent")?;
+            fs::create_dir_all(parent)?;
+            set_private_dir_perms(parent)?;
+        }
+        if dest.exists() {
+            fs::remove_file(dest)?;
+        }
+        self.with_reader(|src| {
+            let mut dst = Connection::open_with_flags(
+                dest,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_CREATE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            {
+                let backup = rusqlite::backup::Backup::new(src, &mut dst)?;
+                backup.run_to_completion(i32::MAX, Duration::from_millis(25), None)?;
+            }
+            // Clear any copied WAL header bit on page 1 so read-only readers can open without sidecars.
+            let _: String = dst.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
+            Ok(())
+        })?;
+        set_private_file_perms(dest)?;
+        Ok(())
+    }
+
     /// Updates static tenant metadata keys (`tenant_slug`, `business_profile`) in `proj_meta`.
     pub fn set_tenant_metadata(
         &self,

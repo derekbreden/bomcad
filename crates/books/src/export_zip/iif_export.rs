@@ -52,6 +52,9 @@ pub fn export_quickbooks_iif(
         )));
     }
 
+    let snap = ws.snapshot()?;
+    let ws = &snap.workspace;
+
     let verification = crate::verify::verify_workspace(ws)?;
     let blocking_failures: Vec<String> = verification
         .checks
@@ -169,8 +172,14 @@ pub fn export_quickbooks_iif(
 
         let (trns_type, ordered_lines) = classify_and_order_lines(entry, &catalog, check_no.is_some());
         let date_str = entry.posting_date.format("%m/%d/%Y").to_string();
+        let doc_from_ref = entry
+            .reference
+            .split_once(" #")
+            .map(|(_, rhs)| sanitize_iif_field(rhs.split(':').next().unwrap_or(rhs)))
+            .filter(|s| !s.is_empty());
         let doc_num = check_no
             .or(doc_from_enrich)
+            .or(doc_from_ref)
             .unwrap_or_else(|| sanitize_iif_field(&entry.id));
         let entry_tx_ccy = ordered_lines
             .iter()
@@ -333,7 +342,7 @@ fn build_stock_layers_csv(
         .map(|it| (it.id.as_str().to_string(), it))
         .collect();
 
-    let mut rows: Vec<(String, String, String, NaiveDate, String, [String; 16])> = Vec::new();
+    let mut rows: Vec<(String, String, String, NaiveDate, String, [String; 19])> = Vec::new();
     let mut exported_part_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut open_layer_count = 0usize;
     for pos in ledger.positions() {
@@ -347,6 +356,18 @@ fn build_stock_layers_csv(
         let sell_price = item
             .map(|i| fmt_money_2(i.default_sell_price))
             .unwrap_or_else(|| "0.00".to_string());
+        let rev_acct = item
+            .and_then(|i| i.revenue_account.as_ref().map(|a| a.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let cogs_acct = item
+            .and_then(|i| i.cogs_account.as_ref().map(|a| a.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let inv_acct = item
+            .and_then(|i| i.inventory_account.as_ref().map(|a| a.as_str()))
+            .unwrap_or("")
+            .to_string();
         let val_method = match pos.valuation_method {
             bomcad_ledger::ValuationMethod::Fifo => "fifo",
             bomcad_ledger::ValuationMethod::MovingAverage => "moving_average",
@@ -401,11 +422,15 @@ fn build_stock_layers_csv(
                     val_method.to_string(),
                     inv_class.to_string(),
                     sell_price.clone(),
+                    rev_acct.clone(),
+                    cogs_acct.clone(),
+                    inv_acct.clone(),
                 ],
             ));
         }
     }
-    // Also preserve catalog metadata (name, SKU, standard cost, selling price) for sold-out items.
+    // Also preserve catalog metadata (name, SKU, standard cost, selling price, posting accounts)
+    // for sold-out items.
     let fallback_date = as_of.unwrap_or_else(|| chrono::Utc::now().date_naive());
     for (part_id, item) in &items_by_id {
         if exported_part_ids.contains(part_id) {
@@ -440,6 +465,9 @@ fn build_stock_layers_csv(
                     .unwrap_or_else(|| "fifo".to_string()),
                 "raw".to_string(),
                 fmt_money_2(item.default_sell_price),
+                item.revenue_account.as_ref().map(|a| a.as_str()).unwrap_or("").to_string(),
+                item.cogs_account.as_ref().map(|a| a.as_str()).unwrap_or("").to_string(),
+                item.inventory_account.as_ref().map(|a| a.as_str()).unwrap_or("").to_string(),
             ],
         ));
     }
@@ -471,6 +499,9 @@ fn build_stock_layers_csv(
         "valuation_method",
         "inventory_class",
         "default_sell_price",
+        "revenue_account",
+        "cogs_account",
+        "inventory_account",
     ])
     .map_err(|e| ErpError::Storage(format!("stock layers csv header error: {e}")))?;
     for (_, _, _, _, _, rec) in rows {

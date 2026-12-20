@@ -788,6 +788,14 @@ pub struct PayrollAnnualFilingSummary {
     pub total_employee_withholdings: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_net_pay: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub form_941_gross_wages: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub form_941_fica_subject_wages: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub form_943_gross_wages: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub form_943_fica_subject_wages: Decimal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1521,6 +1529,10 @@ pub fn payroll_tax_filing_summary(
         total_employer_taxes: Decimal::ZERO,
         total_employee_withholdings: Decimal::ZERO,
         total_net_pay: Decimal::ZERO,
+        form_941_gross_wages: Decimal::ZERO,
+        form_941_fica_subject_wages: Decimal::ZERO,
+        form_943_gross_wages: Decimal::ZERO,
+        form_943_fica_subject_wages: Decimal::ZERO,
     };
 
     for ev in events {
@@ -1532,12 +1544,6 @@ pub fn payroll_tax_filing_summary(
             continue;
         }
         summary.batch_count += 1;
-        if item.is_agricultural_form_943 || item.payroll_form == "943" {
-            summary.form_943_batch_count += 1;
-        } else {
-            summary.form_941_batch_count += 1;
-        }
-        summary.total_gross_wages += item.total_gross_wages;
         let fica = if item.total_fica_subject_wages.is_zero()
             && item.total_h2a_exempt_wages.is_zero()
             && item.total_gross_wages > Decimal::ZERO
@@ -1546,6 +1552,16 @@ pub fn payroll_tax_filing_summary(
         } else {
             item.total_fica_subject_wages
         };
+        if item.is_agricultural_form_943 || item.payroll_form == "943" {
+            summary.form_943_batch_count += 1;
+            summary.form_943_gross_wages += item.total_gross_wages;
+            summary.form_943_fica_subject_wages += fica;
+        } else {
+            summary.form_941_batch_count += 1;
+            summary.form_941_gross_wages += item.total_gross_wages;
+            summary.form_941_fica_subject_wages += fica;
+        }
+        summary.total_gross_wages += item.total_gross_wages;
         summary.total_fica_subject_wages += fica;
         summary.total_h2a_exempt_wages += item.total_h2a_exempt_wages;
         summary.total_employer_taxes += item.total_employer_taxes;

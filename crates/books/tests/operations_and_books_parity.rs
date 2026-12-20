@@ -1449,3 +1449,277 @@ fn opening_sec179_carryforward_loan_reversal_cutoff_and_atomic_payroll_reversal(
         .unwrap();
     assert!(!still_active.is_reversed, "failed atomic reversal must not reverse wages journal");
 }
+
+#[test]
+fn cpa_export_snapshot_stays_internally_consistent_under_concurrent_journal_posting() {
+    let tmp = TempDir::new().unwrap();
+    let db = Arc::new(TenantDb::open(tmp.path().join("cpa_snap.sqlite")).unwrap());
+    db.with_writer_tx(|tx| {
+        MasterStore::init_schema(tx)?;
+        let co: CompanyRecord = from_value(json!({
+            "company_code": "SNAP",
+            "legal_name": "Cedar Snapshot Co",
+            "business_profile": BusinessProfile::SmbGeneral,
+            "base_currency": "USD"
+        }))?;
+        MasterStore::create(tx, &co)?;
+        Ok(())
+    })
+    .unwrap();
+    let ws = Arc::new(
+        BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&db),
+            CompanyCode::new("SNAP"),
+            tmp.path().join("att"),
+            Some(BusinessProfile::SmbGeneral),
+        )
+        .unwrap(),
+    );
+    bomcad_books::record_opening_balances(
+        &ws,
+        bomcad_books::OpeningBalanceRequest {
+            entry_id: "OPEN-SNAP".into(),
+            date: d(2026, 1, 1),
+            memo: "Opening cash".into(),
+            lines: vec![
+                bomcad_books::OpeningBalanceLine {
+                    account: "1100".into(),
+                    amount: dec("10000.00"),
+                    side: Some("debit".into()),
+                },
+                bomcad_books::OpeningBalanceLine {
+                    account: "3000".into(),
+                    amount: dec("10000.00"),
+                    side: Some("credit".into()),
+                },
+            ],
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let ws_writer = Arc::clone(&ws);
+    let b_writer = Arc::clone(&barrier);
+    let writer = std::thread::spawn(move || {
+        b_writer.wait();
+        for i in 1..=15 {
+            bomcad_books::post_manual_journal(
+                &ws_writer,
+                bomcad_books::PostManualJournalRequest {
+                    entry_id: format!("JE-RACE-{i:02}"),
+                    date: d(2026, 1, 10),
+                    reference: format!("ADJ-{i:02}"),
+                    memo: format!("Concurrent posting {i}"),
+                    period_13_adjustment: false,
+                    lines: vec![
+                        bomcad_books::ManualJournalLineInput {
+                            account: "6300".into(),
+                            debit: Some(dec("10.00")),
+                            credit: None,
+                            memo: format!("Expense {i}"),
+                            dimensions: None,
+                            cost_center: None,
+                            wbs: None,
+                        },
+                        bomcad_books::ManualJournalLineInput {
+                            account: "1100".into(),
+                            debit: None,
+                            credit: Some(dec("10.00")),
+                            memo: format!("Cash {i}"),
+                            dimensions: None,
+                            cost_center: None,
+                            wbs: None,
+                        },
+                    ],
+                    sign_off: owner_sign_off(),
+                },
+            )
+            .unwrap();
+        }
+    });
+
+    barrier.wait();
+    for attempt in 0..6 {
+        let zip = build_accountant_zip_bytes(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 1, 31),
+            "smb_general",
+        )
+        .unwrap();
+        let files = unpack_zip(&zip.zip_bytes);
+        let extract_1100_tb = |csv_text: &str| -> Decimal {
+            let mut rdr = csv::Reader::from_reader(csv_text.as_bytes());
+            for rec in rdr.records().flatten() {
+                if rec.get(0) == Some("1100") {
+                    let dr = dec(rec.get(3).unwrap_or("0"));
+                    let cr = dec(rec.get(4).unwrap_or("0"));
+                    return dr - cr;
+                }
+            }
+            Decimal::ZERO
+        };
+        let extract_1100_bs = |csv_text: &str| -> Decimal {
+            let mut rdr = csv::Reader::from_reader(csv_text.as_bytes());
+            for rec in rdr.records().flatten() {
+                if rec.get(1) == Some("1100") {
+                    return dec(rec.get(4).unwrap_or("0"));
+                }
+            }
+            Decimal::ZERO
+        };
+        let extract_1100_gl = |csv_text: &str| -> Decimal {
+            let mut rdr = csv::Reader::from_reader(csv_text.as_bytes());
+            let mut net = Decimal::ZERO;
+            for rec in rdr.records().flatten() {
+                if rec.get(2) == Some("1100") {
+                    let dr = dec(rec.get(7).unwrap_or("0"));
+                    let cr = dec(rec.get(8).unwrap_or("0"));
+                    net += dr - cr;
+                }
+            }
+            net
+        };
+        let tb_cash = extract_1100_tb(&files["04_trial_balance.csv"]);
+        let bs_cash = extract_1100_bs(&files["03_balance_sheet.csv"]);
+        let gl_cash = extract_1100_gl(&files["05_general_ledger_detail.csv"]);
+        assert_eq!(
+            bs_cash, tb_cash,
+            "attempt {attempt}: BS cash ({bs_cash}) != TB cash ({tb_cash})"
+        );
+        assert_eq!(
+            gl_cash, tb_cash,
+            "attempt {attempt}: GL detail cash ({gl_cash}) != TB cash ({tb_cash})"
+        );
+    }
+    writer.join().unwrap();
+}
+
+#[test]
+fn bank_csv_rejects_comma_decimal_schedule_f_routes_spraying_repairs_and_migrated_asset_blocks_funding() {
+    // 1. Bank CSV parser must reject European comma-decimal '-218,40' instead of posting -$21,840.
+    assert!(
+        bomcad_books::banking::parse_flexible_money("-218,40").is_err(),
+        "European comma decimal must fail closed"
+    );
+    assert_eq!(
+        bomcad_books::banking::parse_flexible_money("-$1,218.40").unwrap(),
+        dec("-1218.40")
+    );
+
+    // 2. Schedule F routes 'Custom Spraying Repairs' to Line 25 (Repairs), not Line 13 (Custom hire),
+    //    and migrated fixed assets with opening depreciation reject funding_account to prevent double-crediting.
+    let tmp = TempDir::new().unwrap();
+    let db = Arc::new(TenantDb::open(tmp.path().join("farm_guards.sqlite")).unwrap());
+    db.with_writer_tx(|tx| {
+        MasterStore::init_schema(tx)?;
+        let co: CompanyRecord = from_value(json!({
+            "company_code": "FGRD",
+            "legal_name": "Prairie Guard Farm",
+            "business_profile": BusinessProfile::AgFarm,
+            "base_currency": "USD"
+        }))?;
+        MasterStore::create(tx, &co)?;
+        Ok(())
+    })
+    .unwrap();
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        CompanyCode::new("FGRD"),
+        tmp.path().join("att"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+    bomcad_books::create_account(
+        &ws,
+        bomcad_books::CreateAccountRequest {
+            code: "6255".into(),
+            name: "Custom Spraying Repairs".into(),
+            account_type: bomcad_erp_core::AccountType::Expense,
+            role: bomcad_books::AccountRole::Expense,
+            tax_line_hint: None,
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    bomcad_books::post_manual_journal(
+        &ws,
+        bomcad_books::PostManualJournalRequest {
+            entry_id: "JE-REP-1".into(),
+            date: d(2026, 5, 1),
+            reference: "REP-1".into(),
+            memo: "Boom nozzle repair".into(),
+            period_13_adjustment: false,
+            lines: vec![
+                bomcad_books::ManualJournalLineInput {
+                    account: "6255".into(),
+                    debit: Some(dec("350.00")),
+                    credit: None,
+                    memo: String::new(),
+                    dimensions: None,
+                    cost_center: None,
+                    wbs: None,
+                },
+                bomcad_books::ManualJournalLineInput {
+                    account: "1100".into(),
+                    debit: None,
+                    credit: Some(dec("350.00")),
+                    memo: String::new(),
+                    dimensions: None,
+                    cost_center: None,
+                    wbs: None,
+                },
+            ],
+            sign_off: owner_sign_off(),
+        },
+    )
+    .unwrap();
+    let sf = bomcad_books::build_schedule_f_report(
+        &ws,
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+        bomcad_books::AccountingBasis::Cash,
+    )
+    .unwrap();
+    let rep_line = sf
+        .part_ii_expenses
+        .iter()
+        .find(|l| l.line == "25")
+        .expect("Schedule F Line 25 should contain Custom Spraying Repairs");
+    assert_eq!(rep_line.amount, dec("350.00"));
+
+    let mig_err = register_fixed_asset(
+        &ws,
+        RegisterFixedAssetV2Request {
+            asset_id: "FA-MIG-DUP".into(),
+            name: "Existing Tractor".into(),
+            category: "Farm Machinery".into(),
+            in_service_date: d(2023, 3, 1),
+            acquisition_date: Some(d(2023, 3, 1)),
+            cost_basis: dec("50000.00"),
+            salvage_value: Decimal::ZERO,
+            method: bomcad_books::DepreciationMethod::Macrs5,
+            useful_life_months: Some(60),
+            section_179_election: None,
+            bonus_depreciation_elected: false,
+            bonus_depreciation_rate_override: None,
+            is_real_property: false,
+            head_count: None,
+            livestock_class: bomcad_books::LivestockClass::None,
+            asset_account: "1500".into(),
+            funding_account: Some("1100".into()),
+            enterprise_tag: None,
+            serial_or_vin: None,
+            declining_balance_pct: Some(200),
+            tax_regime: None,
+            opening_accumulated_depreciation: Some(dec("15000.00")),
+            opening_depreciated_through_year: Some(2025),
+            opening_section_179_carryforward: None,
+            notes: String::new(),
+            sign_off: owner_sign_off(),
+        },
+    )
+    .expect_err("migrated asset with opening depreciation must reject funding_account");
+    assert!(mig_err.to_string().contains("Register Only"), "{mig_err}");
+}

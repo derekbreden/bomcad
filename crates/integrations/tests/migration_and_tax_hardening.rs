@@ -1523,3 +1523,289 @@ ENDTRNS
         "{rep_comma:#?}"
     );
 }
+
+#[test]
+fn multi_year_tb_rolls_retained_earnings_eur_bill_payment_ties_out_and_item_accounts_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Multi-year IIF (Dec 2025 $640 sale + Jan 2026 collection) must verify against a GAAP
+    //    2026-12-31 Trial Balance where 2025 profit rolled into 3100 Retained Earnings, and
+    //    match exported 04_trial_balance.csv account-for-account.
+    let multi_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tFarm Checking\tBANK\t1100
+ACCNT\tAccounts Receivable\tAR\t1200
+ACCNT\tOwner Equity\tEQUITY\t3000
+ACCNT\tRetained Earnings\tEQUITY\t3100
+ACCNT\tCustom Spraying\tINC\t4000
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t1\tDEPOSIT\t12/01/2025\tFarm Checking\tOwner\t10000.00\tOPEN-1\tOpening equity
+SPL\t10\tDEPOSIT\t12/01/2025\tOwner Equity\tOwner\t-10000.00\tOPEN-1\tOpening equity
+ENDTRNS
+TRNS\t2\tINVOICE\t12/20/2025\tAccounts Receivable\tOrchard Customer\t640.00\tINV-2025\tWinter spray
+SPL\t20\tINVOICE\t12/20/2025\tCustom Spraying\tOrchard Customer\t-640.00\tINV-2025\tWinter spray
+ENDTRNS
+TRNS\t3\tPAYMENT\t01/10/2026\tFarm Checking\tOrchard Customer\t640.00\tPMT-2026\tPaid INV-2025
+SPL\t30\tPAYMENT\t01/10/2026\tAccounts Receivable\tOrchard Customer\t-640.00\tPMT-2026\tPaid INV-2025
+ENDTRNS
+";
+    let rolled_tb = "\
+Account,Debit,Credit
+1100 Farm Checking,10640.00,
+1200 Accounts Receivable,0.00,
+3000 Owner Equity,,10000.00
+3100 Retained Earnings,,640.00
+Total,10640.00,10640.00
+";
+    let unrolled_tb = "\
+Account,Debit,Credit
+1100 Farm Checking,10640.00,
+1200 Accounts Receivable,0.00,
+3000 Owner Equity,,10000.00
+4000 Custom Spraying,,640.00
+Total,10640.00,10640.00
+";
+    let m_good = dir.path().join("multi_rolled");
+    std::fs::create_dir_all(&m_good).unwrap();
+    std::fs::write(m_good.join("books.iif"), multi_iif).unwrap();
+    std::fs::write(m_good.join("tb.csv"), rolled_tb).unwrap();
+    let db_m = Arc::new(TenantDb::open(dir.path().join("multi_good.sqlite")).unwrap());
+    let rep_m = QuickBooksImporter::import_path(
+        &m_good,
+        &db_m,
+        &QuickBooksImportOptions {
+            company: CompanyCode::new("FMY1"),
+            commit: true,
+            as_of_date: d(2026, 12, 31),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_m.committed, "GAAP rolled multi-year TB must commit: {rep_m:#?}");
+    assert!(rep_m.source_trial_balance_verified);
+
+    let ws_m = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_m),
+        CompanyCode::new("FMY1"),
+        dir.path().join("att_m"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+    let zip_m = build_accountant_zip_bytes_extended(
+        &ws_m,
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+        "ag_farm",
+        true,
+    )
+    .unwrap();
+    let files_m = unpack_zip(&zip_m.zip_bytes);
+    let tb_out = String::from_utf8(files_m["04_trial_balance.csv"].clone()).unwrap();
+    assert!(
+        tb_out.contains("3100,Retained Earnings,Equity,0.00,640.00"),
+        "exported TB must match rolled Retained Earnings:\n{tb_out}"
+    );
+    // Unrolled TB (leaving 2025 sales on 4000 as of 2026-12-31) must be rejected.
+    let m_bad = dir.path().join("multi_unrolled");
+    std::fs::create_dir_all(&m_bad).unwrap();
+    std::fs::write(m_bad.join("books.iif"), multi_iif).unwrap();
+    std::fs::write(m_bad.join("tb.csv"), unrolled_tb).unwrap();
+    let db_mbad = Arc::new(TenantDb::open(dir.path().join("multi_bad.sqlite")).unwrap());
+    let rep_mbad = QuickBooksImporter::import_path(
+        &m_bad,
+        &db_mbad,
+        &QuickBooksImportOptions {
+            company: CompanyCode::new("FMY2"),
+            commit: true,
+            as_of_date: d(2026, 12, 31),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!rep_mbad.committed, "unrolled 2025 sales on 2026-12-31 TB must fail: {rep_mbad:#?}");
+
+    // 2. Paid EUR supplier bill (EUR 100 @ 1.15 = $115 bill + EUR 100 @ 1.15 BILLPMT) must tie out
+    //    to $0.00 open AP and pass verify_workspace.
+    let eur_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tChecking\tBANK\t1100
+ACCNT\tAccounts Payable\tAP\t2100
+ACCNT\tOwner Equity\tEQUITY\t3000
+ACCNT\tShop Supplies\tEXP\t6100
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\tCURRENCY\tEXCHRATE
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\tCURRENCY\tEXCHRATE
+!ENDTRNS
+TRNS\t1\tDEPOSIT\t01/02/2026\tChecking\tOwner\t5000.00\tOPEN-1\tOpening\tUSD\t1
+SPL\t10\tDEPOSIT\t01/02/2026\tOwner Equity\tOwner\t-5000.00\tOPEN-1\tOpening\tUSD\t1
+ENDTRNS
+TRNS\t2\tBILL\t01/10/2026\tAccounts Payable\tEuro Valve GmbH\t-100.00\tEUR-100\tMetric seals\tEUR\t1.15
+SPL\t20\tBILL\t01/10/2026\tShop Supplies\tEuro Valve GmbH\t100.00\tEUR-100\tMetric seals\tEUR\t1.15
+ENDTRNS
+TRNS\t3\tBILLPMT\t01/20/2026\tChecking\tEuro Valve GmbH\t-100.00\tWIRE-EU1\tPay EUR-100\tEUR\t1.15
+SPL\t30\tBILLPMT\t01/20/2026\tAccounts Payable\tEuro Valve GmbH\t100.00\tWIRE-EU1\tPay EUR-100\tEUR\t1.15
+ENDTRNS
+";
+    let eur_path = dir.path().join("paid_eur.iif");
+    std::fs::write(&eur_path, eur_iif).unwrap();
+    let db_eu = Arc::new(TenantDb::open(dir.path().join("paid_eur.sqlite")).unwrap());
+    let rep_eu = QuickBooksImporter::import_path(
+        &eur_path,
+        &db_eu,
+        &QuickBooksImportOptions {
+            company: CompanyCode::new("EURP"),
+            commit: true,
+            as_of_date: d(2026, 1, 31),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_eu.committed, "paid EUR bill must commit: {rep_eu:#?}");
+    let ws_eu = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_eu),
+        CompanyCode::new("EURP"),
+        dir.path().join("att_eu"),
+        Some(BusinessProfile::EnterpriseMfg),
+    )
+    .unwrap();
+    let eu_bills = list_vendor_bills(&ws_eu, d(2026, 1, 31)).unwrap();
+    assert_eq!(eu_bills.total_open_bills, Decimal::ZERO);
+    assert!(verify_workspace(&ws_eu).unwrap().passed);
+
+    // 3. IIF INVITEM + --stock-layers with SKU part_id must crosswalk to 1 ItemRecord (not 2)
+    //    and preserve revenue_account, cogs_account, inventory_account + OPEN-1 on round-trip.
+    let item_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tChecking\tBANK\t1100
+ACCNT\tInventory Asset\tOCASSET\t1300
+ACCNT\tOwner Equity\tEQUITY\t3000
+ACCNT\tMerchandise Sales\tINC\t4000
+ACCNT\tCost of Goods Sold\tCOGS\t5000
+!INVITEM\tNAME\tINVITEMTYPE\tDESC\tACCNT\tASSETACCNT\tCOGSACCNT\tPRICE\tCOST
+INVITEM\tSKU000\tINVENTORY\t700x28 Tube\tMerchandise Sales\tInventory Asset\tCost of Goods Sold\t9.99\t4.00
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t1\tDEPOSIT\t01/02/2026\tChecking\tOwner\t1000.00\tOPEN-1\tOpening
+SPL\t10\tDEPOSIT\t01/02/2026\tOwner Equity\tOwner\t-1000.00\tOPEN-1\tOpening
+ENDTRNS
+TRNS\t2\tGENERAL JOURNAL\t01/02/2026\tInventory Asset\tOpening\t4.00\tOPEN-INV\tOpening stock
+SPL\t20\tGENERAL JOURNAL\t01/02/2026\tOwner Equity\tOpening\t-4.00\tOPEN-INV\tOpening stock
+ENDTRNS
+";
+    let layers_csv = "\
+part_id,sku,name,plant,storage_location,received_date,unit,remaining_qty,unit_cost,remaining_value,valuation_method,inventory_class,default_sell_price
+SKU000,SKU000,700x28 Tube,SHOP,MAIN,2026-01-02,ea,1,4.00,4.00,fifo,raw,9.99
+";
+    let item_iif_path = dir.path().join("items.iif");
+    let layers_path = dir.path().join("layers.csv");
+    std::fs::write(&item_iif_path, item_iif).unwrap();
+    std::fs::write(&layers_path, layers_csv).unwrap();
+    let db_it = Arc::new(TenantDb::open(dir.path().join("items.sqlite")).unwrap());
+    let rep_it = QuickBooksImporter::import_path_with_stock_layers(
+        &item_iif_path,
+        Some(&layers_path),
+        &db_it,
+        &QuickBooksImportOptions {
+            company: CompanyCode::new("BSHOP"),
+            commit: true,
+            as_of_date: d(2026, 1, 31),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_it.committed, "{rep_it:#?}");
+    let items_list = db_it
+        .with_reader(|c| {
+            MasterStore::list::<ItemRecord>(
+                c,
+                &ListQuery {
+                    company: Some("BSHOP".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        items_list.items.len(),
+        1,
+        "SKU000 must crosswalk to single ITEM-SKU000 record, not split into 2: {:#?}",
+        items_list.items
+    );
+    assert_eq!(items_list.items[0].data.revenue_account.as_ref().map(|a| a.as_str()), Some("4000"));
+    assert_eq!(items_list.items[0].data.cogs_account.as_ref().map(|a| a.as_str()), Some("5000"));
+    assert_eq!(items_list.items[0].data.inventory_account.as_ref().map(|a| a.as_str()), Some("1300"));
+
+    // Round-trip export + reimport preserves posting accounts AND OPEN-1 document reference!
+    let ws_it = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_it),
+        CompanyCode::new("BSHOP"),
+        dir.path().join("att_it"),
+        Some(BusinessProfile::SmbGeneral),
+    )
+    .unwrap();
+    let exp = export_quickbooks_iif(&ws_it, None, None).unwrap();
+    assert!(exp.content.contains("\tOPEN-1\t"), "OPEN-1 doc num must survive IIF export:\n{}", exp.content);
+    let reimport_iif = dir.path().join("reimport.iif");
+    let reimport_layers = reimport_iif.with_extension("stock-layers.csv");
+    std::fs::write(&reimport_iif, &exp.content).unwrap();
+    std::fs::write(&reimport_layers, exp.stock_layers_csv.as_ref().unwrap()).unwrap();
+    let db_reimport = Arc::new(TenantDb::open(dir.path().join("items_reimport.sqlite")).unwrap());
+    let rep_reimport = QuickBooksImporter::import_path(
+        &reimport_iif,
+        &db_reimport,
+        &QuickBooksImportOptions {
+            company: CompanyCode::new("BSHOP2"),
+            commit: true,
+            as_of_date: d(2026, 1, 31),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_reimport.committed, "{rep_reimport:#?}");
+    let reimport_items = db_reimport
+        .with_reader(|c| {
+            MasterStore::list::<ItemRecord>(
+                c,
+                &ListQuery {
+                    company: Some("BSHOP2".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(reimport_items.items.len(), 1);
+    assert_eq!(reimport_items.items[0].data.revenue_account.as_ref().map(|a| a.as_str()), Some("4000"));
+    assert_eq!(reimport_items.items[0].data.cogs_account.as_ref().map(|a| a.as_str()), Some("5000"));
+    assert_eq!(reimport_items.items[0].data.inventory_account.as_ref().map(|a| a.as_str()), Some("1300"));
+
+    // 4. Conflicting SPL date in different year from TRNS header must fail closed with 0 writes.
+    let bad_spl_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tChecking\tBANK\t1100
+ACCNT\tOwner Equity\tEQUITY\t3000
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t1\tDEPOSIT\t01/15/2026\tChecking\tOwner\t100.00\tD1\tSplit mismatch
+SPL\t10\tDEPOSIT\t12/20/2025\tOwner Equity\tOwner\t-100.00\tD1\tSplit mismatch
+ENDTRNS
+";
+    let bad_spl_path = dir.path().join("bad_spl.iif");
+    std::fs::write(&bad_spl_path, bad_spl_iif).unwrap();
+    let db_spl = Arc::new(TenantDb::open(dir.path().join("bad_spl.sqlite")).unwrap());
+    let rep_spl = QuickBooksImporter::import_path(
+        &bad_spl_path,
+        &db_spl,
+        &QuickBooksImportOptions {
+            company: CompanyCode::new("BSPL"),
+            commit: true,
+            as_of_date: d(2026, 1, 31),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!rep_spl.committed, "conflicting SPL date must fail closed: {rep_spl:#?}");
+    assert_eq!(rep_spl.journals_persisted, 0);
+}

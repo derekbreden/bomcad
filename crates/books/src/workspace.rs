@@ -18,6 +18,18 @@ use bomcad_erp_core::{CompanyCode, Currency, ErpError, ErpResult, EventEnvelope}
 use bomcad_master::{BusinessProfile, CompanyRecord, MasterStore};
 use bomcad_platform_db::TenantDb;
 
+/// Frozen point-in-time snapshot of a [`BooksWorkspace`]; removes its temp directory on drop.
+pub struct WorkspaceSnapshot {
+    pub workspace: BooksWorkspace,
+    dir: PathBuf,
+}
+
+impl Drop for WorkspaceSnapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// The company the books belong to, as its company record describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompanyDetails {
@@ -176,6 +188,34 @@ impl BooksWorkspace {
     /// The workspace's database, which holds every Books event.
     pub fn store(&self) -> &TenantDb {
         &self.db
+    }
+
+    /// Captures a frozen, point-in-time read-only snapshot of this workspace via SQLite's online
+    /// backup API so multi-query exports (CPA ZIP, IIF + stock layers) read one consistent
+    /// ledger state even while other processes write concurrently.
+    pub fn snapshot(&self) -> ErpResult<WorkspaceSnapshot> {
+        let base_tmp = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let dir = base_tmp.join(format!("bomcad-snap-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let snap_path = dir.join("snapshot.sqlite");
+        if let Err(err) = self.db.snapshot_to(&snap_path) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(err);
+        }
+        let snap_db = match TenantDb::open_read_only(&snap_path) {
+            Ok(db) => Arc::new(db),
+            Err(err) => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(err);
+            }
+        };
+        let workspace = BooksWorkspace {
+            db: snap_db,
+            attachments_dir: self.attachments_dir.clone(),
+            details: self.details.clone(),
+            business_profile: self.business_profile,
+        };
+        Ok(WorkspaceSnapshot { workspace, dir })
     }
 
     /// Prepare from a consistent view of the register, payments and bank matches.

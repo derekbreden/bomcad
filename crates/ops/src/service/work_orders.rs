@@ -832,8 +832,6 @@ pub fn update_work_order_components(
     updated.priority = next_priority;
     updated.is_rush = next_rush;
 
-    db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))?;
-
     let ev = EventEnvelope::new(
         company.clone(),
         Some(updated.plant_id.clone()),
@@ -851,7 +849,11 @@ pub fn update_work_order_components(
             "components": updated.components,
         }),
     );
-    db.append(&[ev])?;
+    db.with_writer_tx(|tx| {
+        MasterStore::update(tx, &updated, stored.version)?;
+        TenantDb::append_events_in_tx(tx, std::slice::from_ref(&ev))?;
+        Ok(())
+    })?;
 
     let mut wo_json = serde_json::to_value(&updated)
         .map_err(|e| OpsServiceError::Validation(format!("serializing work order: {e}")))?;

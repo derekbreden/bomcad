@@ -41,7 +41,7 @@ use bomcad_master::{
     MasterEntity, MasterStore, PostalAddress, UpsertAccountInput, VendorRecord,
 };
 use bomcad_platform_db::TenantDb;
-use chrono::{Duration, NaiveDate, TimeZone, Utc};
+use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -282,7 +282,11 @@ struct StagedBillPayment {
     settlement_id: String,
     target_source_bill_id: String,
     date: NaiveDate,
+    currency: Currency,
+    settlement_fx_rate: Decimal,
     amount: Decimal,
+    booked_functional_amount: Decimal,
+    cash_functional_amount: Decimal,
     journal_entry_id: String,
 }
 
@@ -354,7 +358,10 @@ struct StagedPendingPayment {
     doc_num: String,
     memo: String,
     date: NaiveDate,
+    currency: Currency,
+    fx_rate: Decimal,
     amount: Decimal,
+    functional_amount: Decimal,
     journal_entry_id: String,
 }
 
@@ -1621,6 +1628,18 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                 let m = row_map("SPL");
                 match active_tx.as_mut() {
                     Some(tx) => {
+                        let spl_date = m.get("DATE").map(String::as_str).unwrap_or("").trim();
+                        if !spl_date.is_empty()
+                            && !tx.date_str.trim().is_empty()
+                            && let (Ok(hdr_d), Ok(row_d)) =
+                                (parse_qb_date(&tx.date_str), parse_qb_date(spl_date))
+                            && row_d != hdr_d
+                        {
+                            staged.errors.push(format!(
+                                "IIF line {line_no} ({}): SPL date '{row_d}' conflicts with TRNS header date '{hdr_d}'",
+                                tx.trns_id
+                            ));
+                        }
                         tx.rows.push(IifTxRow {
                             line_no,
                             accnt: m.get("ACCNT").cloned().unwrap_or_default(),
@@ -2121,7 +2140,10 @@ fn stage_iif_subledger_doc(
                     doc_num: doc_num.to_string(),
                     memo: combined_memo,
                     date: posting_date,
+                    currency: tx_currency,
+                    fx_rate,
                     amount: ar_line.credit,
+                    functional_amount: ar_line.functional_credit,
                     journal_entry_id: je_id.to_string(),
                 });
             }
@@ -2227,7 +2249,10 @@ fn stage_iif_subledger_doc(
                     doc_num: doc_num.to_string(),
                     memo: memo.trim().to_string(),
                     date: posting_date,
+                    currency: tx_currency,
+                    fx_rate,
                     amount: ap_line.debit,
+                    functional_amount: ap_line.functional_debit,
                     journal_entry_id: je_id.to_string(),
                 });
             }
@@ -4693,7 +4718,11 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
                                 settlement_id: format!("{je_id}-L{}", li + 1),
                                 target_source_bill_id: target_id.to_string(),
                                 date: posting_date,
+                                currency: options.currency,
+                                settlement_fx_rate: Decimal::ONE,
                                 amount: line_amt,
+                                booked_functional_amount: line_amt,
+                                cash_functional_amount: line_amt,
                                 journal_entry_id: je_id.clone(),
                             });
                         }
@@ -5910,6 +5939,7 @@ fn resolve_pending_iif_payments(staged: &mut StagedMigration) {
         counterparty_name: String,
         date: NaiveDate,
         remaining: Decimal,
+        booking_fx_rate: Decimal,
     }
 
     let mut open_invoices: Vec<OpenDoc> = staged
@@ -5924,6 +5954,7 @@ fn resolve_pending_iif_payments(staged: &mut StagedMigration) {
                 counterparty_name: inv.customer_name.clone(),
                 date: inv.date,
                 remaining: inv.grand_total.round_dp(2),
+                booking_fx_rate: Decimal::ONE,
             })
         })
         .collect();
@@ -5941,6 +5972,7 @@ fn resolve_pending_iif_payments(staged: &mut StagedMigration) {
                 counterparty_name: bill.vendor_name.clone(),
                 date: bill.date,
                 remaining: bill.amount.round_dp(2),
+                booking_fx_rate: bill.booking_fx_rate,
             })
         })
         .collect();
@@ -6070,11 +6102,21 @@ fn resolve_pending_iif_payments(staged: &mut StagedMigration) {
                 });
             } else {
                 applied_bill_ids.push(doc.source_id.clone());
+                let booked_fn = (apply * doc.booking_fx_rate).round_dp(2);
+                let cash_fn = if !pay.amount.is_zero() && apply == pay.amount.round_dp(2) {
+                    pay.functional_amount.round_dp(2)
+                } else {
+                    (apply * pay.fx_rate).round_dp(2)
+                };
                 staged.bill_payments.push(StagedBillPayment {
                     settlement_id,
                     target_source_bill_id: doc.source_id.clone(),
                     date: pay.date,
+                    currency: pay.currency,
+                    settlement_fx_rate: pay.fx_rate,
                     amount: apply,
+                    booked_functional_amount: booked_fn,
+                    cash_functional_amount: cash_fn,
                     journal_entry_id: pay.journal_entry_id.clone(),
                 });
             }
@@ -6312,70 +6354,96 @@ fn finalize_and_maybe_commit(
     let has_source_tb_early = !staged.source_account_nets.is_empty()
         || staged.source_tb_debits.is_some()
         || staged.source_tb_credits.is_some();
-    let mut resulting_per_account: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
-    let mut resulting_total_debits = Decimal::ZERO;
-    let mut resulting_total_credits = Decimal::ZERO;
-    if !existing_journals.is_empty() {
-        for je in existing_journals.values() {
-            for line in &je.lines {
-                resulting_total_debits += line.functional_debit;
-                resulting_total_credits += line.functional_credit;
-                let entry = resulting_per_account
-                    .entry(line.account.as_str().to_string())
-                    .or_insert((Decimal::ZERO, Decimal::ZERO));
-                entry.0 += line.functional_debit;
-                entry.1 += line.functional_credit;
-            }
+    let retained_earnings_code = acct_meta
+        .values()
+        .find(|a| a.role.as_deref() == Some("retained_earnings"))
+        .map(|a| a.code.clone())
+        .unwrap_or_else(|| accounts::RETAINED_EARNINGS.to_string());
+    let is_pnl_account = |code: &str| match acct_meta.get(code) {
+        Some(a) => matches!(a.account_type, AccountType::Revenue | AccountType::Expense),
+        None => code.starts_with(['4', '5', '6', '7', '8', '9']),
+    };
+    let mut source_check_journals: Vec<&JournalEntry> = Vec::new();
+    for je in existing_journals.values() {
+        source_check_journals.push(je);
+    }
+    for je in &staged.journals {
+        if !already_imported_je_ids.contains(&je.id) {
+            source_check_journals.push(je);
         }
-        for je in &staged.journals {
-            if already_imported_je_ids.contains(&je.id) {
+    }
+    let effective_as_of = if source_check_journals
+        .iter()
+        .all(|j| j.posting_date > options.as_of_date)
+    {
+        source_check_journals
+            .iter()
+            .map(|j| j.posting_date)
+            .max()
+            .unwrap_or(options.as_of_date)
+    } else {
+        options.as_of_date
+    };
+    let fy_start = NaiveDate::from_ymd_opt(effective_as_of.year(), 1, 1)
+        .unwrap_or(effective_as_of);
+
+    let mut rolled_per_account: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
+    let mut rolled_total_debits = Decimal::ZERO;
+    let mut rolled_total_credits = Decimal::ZERO;
+    if has_source_tb_early {
+        for je in &source_check_journals {
+            if je.posting_date > effective_as_of {
                 continue;
             }
             for line in &je.lines {
-                resulting_total_debits += line.functional_debit;
-                resulting_total_credits += line.functional_credit;
-                let entry = resulting_per_account
-                    .entry(line.account.as_str().to_string())
+                rolled_total_debits += line.functional_debit;
+                rolled_total_credits += line.functional_credit;
+                let target_code = if je.posting_date < fy_start && is_pnl_account(line.account.as_str()) {
+                    retained_earnings_code.clone()
+                } else {
+                    line.account.as_str().to_string()
+                };
+                let entry = rolled_per_account
+                    .entry(target_code)
                     .or_insert((Decimal::ZERO, Decimal::ZERO));
                 entry.0 += line.functional_debit;
                 entry.1 += line.functional_credit;
             }
         }
     }
-    let mut resulting_net_debits = Decimal::ZERO;
-    let mut resulting_net_credits = Decimal::ZERO;
-    for (dr, cr) in resulting_per_account.values() {
+    let mut rolled_net_debits = Decimal::ZERO;
+    let mut rolled_net_credits = Decimal::ZERO;
+    for (dr, cr) in rolled_per_account.values() {
         let net = (*dr - *cr).round_dp(2);
         if net > Decimal::ZERO {
-            resulting_net_debits += net;
+            rolled_net_debits += net;
         } else if net < Decimal::ZERO {
-            resulting_net_credits += -net;
+            rolled_net_credits += -net;
         }
     }
 
-    let check_against_resulting = has_source_tb_early && !existing_journals.is_empty();
-    let tb_per_account = if check_against_resulting {
-        &resulting_per_account
+    let tb_per_account = if has_source_tb_early {
+        &rolled_per_account
     } else {
         &per_account
     };
-    let tb_gross_dr = if check_against_resulting {
-        resulting_total_debits
+    let tb_gross_dr = if has_source_tb_early {
+        rolled_total_debits
     } else {
         total_debits
     };
-    let tb_gross_cr = if check_against_resulting {
-        resulting_total_credits
+    let tb_gross_cr = if has_source_tb_early {
+        rolled_total_credits
     } else {
         total_credits
     };
-    let tb_net_dr = if check_against_resulting {
-        resulting_net_debits
+    let tb_net_dr = if has_source_tb_early {
+        rolled_net_debits
     } else {
         total_net_debits
     };
-    let tb_net_cr = if check_against_resulting {
-        resulting_net_credits
+    let tb_net_cr = if has_source_tb_early {
+        rolled_net_credits
     } else {
         total_net_credits
     };
@@ -6475,7 +6543,11 @@ fn finalize_and_maybe_commit(
             .filter(|c| !c.is_ar)
             .map(|c| c.amount)
             .sum();
-        let ap_paid: Decimal = staged.bill_payments.iter().map(|p| p.amount).sum();
+        let ap_paid: Decimal = staged
+            .bill_payments
+            .iter()
+            .map(|p| p.booked_functional_amount)
+            .sum();
         let staged_ap_open = (ap_billed - ap_credits - ap_paid).round_dp(2);
         if staged_ap_open != gl_ap_net {
             tied_out_to_source = false;
@@ -7566,18 +7638,31 @@ fn build_books_subledger_envelopes(
                 .and_hms_opt(12, 0, 0)
                 .expect("noon is valid time"),
         );
+        let booked_fn = if !bp.amount.is_zero() && apply_amt == bp.amount.round_dp(2) {
+            bp.booked_functional_amount
+        } else if !bp.amount.is_zero() {
+            (bp.booked_functional_amount * apply_amt / bp.amount).round_dp(2)
+        } else {
+            apply_amt
+        };
+        let cash_fn = if !bp.amount.is_zero() && apply_amt == bp.amount.round_dp(2) {
+            bp.cash_functional_amount
+        } else {
+            (apply_amt * bp.settlement_fx_rate).round_dp(2)
+        };
+        let realized_fx = (booked_fn - cash_fn).round_dp(2);
         let payload = serde_json::json!({
             "settlement_id": bp.settlement_id,
             "invoice_id": internal_bill_id,
             "journal_entry_id": bp.journal_entry_id,
             "settlement_date": bp.date,
-            "currency": options.currency,
+            "currency": bp.currency,
             "functional_currency": options.currency,
             "amount": apply_amt.to_string(),
-            "settlement_fx_rate": "1",
-            "booked_functional_amount": apply_amt.to_string(),
-            "cash_functional_amount": apply_amt.to_string(),
-            "realized_fx_gain_loss": "0",
+            "settlement_fx_rate": bp.settlement_fx_rate.normalize().to_string(),
+            "booked_functional_amount": booked_fn.to_string(),
+            "cash_functional_amount": cash_fn.to_string(),
+            "realized_fx_gain_loss": realized_fx.to_string(),
             "revaluation_delta_cleared": "0",
         });
         let mut ev = EventEnvelope::new(
@@ -8484,6 +8569,9 @@ fn parse_stock_layers_csv(
     let idx_val_method = col_idx(&["valuation_method", "valuation method"]);
     let idx_class = col_idx(&["inventory_class", "inventory class"]);
     let idx_sell = col_idx(&["default_sell_price", "default sell price", "sell_price"]);
+    let idx_rev_acct = col_idx(&["revenue_account", "revenue account"]);
+    let idx_cogs_acct = col_idx(&["cogs_account", "cogs account"]);
+    let idx_inv_acct = col_idx(&["inventory_account", "inventory account"]);
 
     for (idx, row) in rows.iter().enumerate() {
         let row_no = idx + 2;
@@ -8494,8 +8582,8 @@ fn parse_stock_layers_csv(
             let l = get(row, idx_layer_id);
             (!l.is_empty()).then(|| l.to_string())
         };
-        let part_id = get(row, idx_part).to_string();
-        if part_id.is_empty() {
+        let raw_part_id = get(row, idx_part).to_string();
+        if raw_part_id.is_empty() {
             staged.errors.push(format!(
                 "Stock layers CSV '{file_name}' row {row_no}: missing part_id"
             ));
@@ -8503,11 +8591,42 @@ fn parse_stock_layers_csv(
         }
         let sku = {
             let s = get(row, idx_sku);
-            if s.is_empty() { part_id.clone() } else { s.to_string() }
+            if s.is_empty() { raw_part_id.clone() } else { s.to_string() }
         };
         let name = {
             let n = get(row, idx_name);
-            if n.is_empty() { part_id.clone() } else { n.to_string() }
+            if n.is_empty() { raw_part_id.clone() } else { n.to_string() }
+        };
+        // Crosswalk layer part_id against already-staged IIF INVITEM records by id, prefixed
+        // ITEM-<sku>, sku, or name so one physical SKU is never split into duplicate items.
+        let part_id = if staged.items.contains_key(&raw_part_id) {
+            raw_part_id.clone()
+        } else {
+            let prefixed_id = format!("ITEM-{raw_part_id}");
+            let mut candidates: Vec<String> = staged
+                .items
+                .iter()
+                .filter(|(k, it)| {
+                    k.eq_ignore_ascii_case(&prefixed_id)
+                        || it.sku.eq_ignore_ascii_case(&raw_part_id)
+                        || (!sku.is_empty() && it.sku.eq_ignore_ascii_case(&sku))
+                        || (name != raw_part_id && it.name.eq_ignore_ascii_case(&name))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            candidates.sort();
+            candidates.dedup();
+            if candidates.len() == 1 {
+                candidates.remove(0)
+            } else if candidates.len() > 1 {
+                staged.errors.push(format!(
+                    "Stock layers CSV '{file_name}' row {row_no}: part_id '{raw_part_id}' ambiguously matches multiple catalog items ({}); supply the canonical item ID",
+                    candidates.join(", ")
+                ));
+                continue;
+            } else {
+                raw_part_id.clone()
+            }
         };
         let plant_raw = get(row, idx_plant);
         let plant = PlantId::new(if plant_raw.is_empty() { "MAIN" } else { plant_raw });
@@ -8606,6 +8725,18 @@ fn parse_stock_layers_csv(
             .filter(|p| *p >= Decimal::ZERO)
             .map(|p| p.round_dp(options.currency.minor_units()))
             .unwrap_or(Decimal::ZERO);
+        let rev_acct = {
+            let s = get(row, idx_rev_acct);
+            (!s.is_empty()).then(|| AccountCode::new(s))
+        };
+        let cogs_acct = {
+            let s = get(row, idx_cogs_acct);
+            (!s.is_empty()).then(|| AccountCode::new(s))
+        };
+        let inv_acct = {
+            let s = get(row, idx_inv_acct);
+            (!s.is_empty()).then(|| AccountCode::new(s))
+        };
 
         staged
             .items
@@ -8624,6 +8755,15 @@ fn parse_stock_layers_csv(
                 if it.standard_unit_cost_6dp.is_zero() && unit_cost > Decimal::ZERO {
                     it.standard_unit_cost_6dp = unit_cost;
                 }
+                if it.revenue_account.is_none() && rev_acct.is_some() {
+                    it.revenue_account = rev_acct.clone();
+                }
+                if it.cogs_account.is_none() && cogs_acct.is_some() {
+                    it.cogs_account = cogs_acct.clone();
+                }
+                if it.inventory_account.is_none() && inv_acct.is_some() {
+                    it.inventory_account = inv_acct.clone();
+                }
             })
             .or_insert_with(|| ItemRecord {
             id: PartId::new(&part_id),
@@ -8636,9 +8776,9 @@ fn parse_stock_layers_csv(
             uom_conversions: Vec::new(),
             standard_unit_cost_6dp: unit_cost,
             default_sell_price,
-            revenue_account: None,
-            cogs_account: None,
-            inventory_account: None,
+            revenue_account: rev_acct,
+            cogs_account: cogs_acct,
+            inventory_account: inv_acct,
             service_tax_category: None,
             cad_part_id: None,
             cad_file: None,

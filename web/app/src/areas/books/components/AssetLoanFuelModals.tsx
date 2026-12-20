@@ -12,7 +12,13 @@ import { useAppState } from "../../../state/AppStateContext";
 export interface RegisterFixedAssetModalProps {
   open: boolean;
   onClose: () => void;
-  existingAssets: Array<{ inServiceDate: string; costBasis: string; macrsClass: string }>;
+  existingAssets: Array<{
+    inServiceDate: string;
+    costBasis: string;
+    macrsClass: string;
+    sec179Taken?: string;
+    section179Election?: string;
+  }>;
   isAgFarm: boolean;
 }
 
@@ -135,20 +141,38 @@ export function RegisterFixedAssetModal({
     setAssetAccount(resolveDefaultAssetAccount(category));
   }, [category, liveFixedAssetAccounts, open, assetAccountTouched]);
 
-  // IRC §168(d)(3) Mid-Quarter Q4 > 40% advisory check
+  // Migrated assets with prior depreciation already exist on the balance sheet; clear
+  // fundingAccount to Register Only so the owner never double-credits Checking 1100.
+  const isMigratedAsset =
+    openingAccumDepr.trim().length > 0 || openingDeprThroughYear.trim().length > 0;
+  useEffect(() => {
+    if (isMigratedAsset && fundingAccount !== "") {
+      setFundingAccount("");
+    }
+  }, [isMigratedAsset, fundingAccount]);
+
+  // IRC §168(d)(3) Mid-Quarter Q4 > 40% advisory check (net of Section 179 election,
+  // matching crates/books/src/assets_loans/assets.rs::is_mid_quarter_convention_triggered).
   const mqAdvisory = useMemo(() => {
     const year = inServiceDate.slice(0, 4);
     const month = Number(inServiceDate.slice(5, 7));
     const isRealProp = method === "macrs27_5" || method === "macrs39";
     if (!year || isRealProp) return null;
 
-    let totalYear = parseDecimal(costBasis);
-    let q4Year = month >= 10 ? parseDecimal(costBasis) : 0;
+    const newCost = parseDecimal(costBasis);
+    const newSec179 = method === "section179" ? newCost : Math.min(newCost, Math.max(0, parseDecimal(sec179Election)));
+    const newNetBasis = Math.max(0, newCost - newSec179);
+    let totalYear = newNetBasis;
+    let q4Year = month >= 10 ? newNetBasis : 0;
     for (const a of existingAssets) {
       if (!a.inServiceDate.startsWith(year)) continue;
       const cls = a.macrsClass.toLowerCase();
       if (cls.includes("27.5") || cls.includes("27_5") || cls.includes("39")) continue;
-      const basis = parseDecimal(a.costBasis);
+      const rawBasis = parseDecimal(a.costBasis);
+      const sec179 = cls.includes("179")
+        ? rawBasis
+        : Math.min(rawBasis, Math.max(0, parseDecimal(a.sec179Taken ?? a.section179Election ?? "0")));
+      const basis = Math.max(0, rawBasis - sec179);
       totalYear += basis;
       const m = Number(a.inServiceDate.slice(5, 7));
       if (m >= 10) q4Year += basis;
@@ -159,7 +183,7 @@ export function RegisterFixedAssetModal({
       q4Ratio,
       triggered: q4Ratio > 40,
     };
-  }, [inServiceDate, costBasis, method, existingAssets]);
+  }, [inServiceDate, costBasis, sec179Election, method, existingAssets]);
 
   const is15Or20Yr = method === "macrs15" || method === "macrs20";
   const supportsDecliningBalanceRate =
@@ -575,7 +599,8 @@ export function RegisterFixedAssetModal({
             <select
               id="fa-funding"
               className="select mono"
-              value={fundingAccounts.some(a => a.code === fundingAccount) ? fundingAccount : ""}
+              disabled={isMigratedAsset}
+              value={!isMigratedAsset && fundingAccounts.some(a => a.code === fundingAccount) ? fundingAccount : ""}
               onChange={(e) => setFundingAccount(e.target.value)}
             >
               {fundingAccounts.map(a => <option key={a.code} value={a.code}>{accountLabel(a)}</option>)}

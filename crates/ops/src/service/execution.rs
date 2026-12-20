@@ -1329,8 +1329,7 @@ pub fn confirm_work_order(
         &out.journal_entries,
     )?;
     staging.record_expected("wo", &wo_id_str, wo_version)?;
-    staging.commit()?;
-    sync_wo_to_master(db, &ops, &out.order);
+    commit_staged_with_wo_sync(db, staging, &ops, &out.order, None)?;
 
     Ok(OpsOutcome::with_event(
         json!({

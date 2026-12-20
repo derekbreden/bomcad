@@ -119,10 +119,67 @@ pub fn parse_flexible_money(raw: &str) -> ErpResult<Decimal> {
         s.pop();
         s = s.trim().to_string();
     }
-    let cleaned = s
-        .replace("USD", "")
-        .replace("usd", "")
-        .replace(['$', ',', ' ', '\u{00a0}'], "");
+    let mut t = s.as_str().trim();
+    if let Some(rest) = t.strip_prefix("USD").or_else(|| t.strip_prefix("usd")) {
+        t = rest.trim_start();
+    }
+    if let Some(rest) = t.strip_suffix("USD").or_else(|| t.strip_suffix("usd")) {
+        t = rest.trim_end();
+    }
+    if let Some(rest) = t.strip_prefix('-') {
+        neg = !neg;
+        t = rest.trim_start();
+    } else if let Some(rest) = t.strip_prefix('+') {
+        t = rest.trim_start();
+    }
+    if let Some(rest) = t.strip_prefix('$') {
+        t = rest.trim_start();
+    }
+    if let Some(rest) = t.strip_prefix('-') {
+        neg = !neg;
+        t = rest.trim_start();
+    }
+    if t.is_empty() || t.chars().any(|c| c.is_whitespace() || c == '\u{00a0}') {
+        return Err(ErpError::Validation(format!("invalid money amount '{raw}'")));
+    }
+    let (int_part, frac_part) = match t.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') || f.contains(',') || !f.chars().all(|c| c.is_ascii_digit()) {
+                return Err(ErpError::Validation(format!("invalid money amount '{raw}'")));
+            }
+            (i, Some(f))
+        }
+        None => (t, None),
+    };
+    let clean_int = if int_part.contains(',') {
+        let mut groups = int_part.split(',');
+        let first = groups.next().unwrap_or("");
+        if first.is_empty()
+            || first.len() > 3
+            || !first.chars().all(|c| c.is_ascii_digit())
+        {
+            return Err(ErpError::Validation(format!(
+                "invalid money amount '{raw}': commas must separate 3-digit thousands groups (use '.' for decimals)"
+            )));
+        }
+        for grp in groups {
+            if grp.len() != 3 || !grp.chars().all(|c| c.is_ascii_digit()) {
+                return Err(ErpError::Validation(format!(
+                    "invalid money amount '{raw}': commas must separate 3-digit thousands groups (use '.' for decimals)"
+                )));
+            }
+        }
+        int_part.replace(',', "")
+    } else {
+        if !int_part.chars().all(|c| c.is_ascii_digit()) {
+            return Err(ErpError::Validation(format!("invalid money amount '{raw}'")));
+        }
+        int_part.to_string()
+    };
+    let cleaned = match frac_part {
+        Some(f) => format!("{clean_int}.{f}"),
+        None => clean_int,
+    };
     let val = cleaned
         .parse::<Decimal>()
         .map_err(|e| ErpError::Validation(format!("invalid money amount '{raw}': {e}")))?;

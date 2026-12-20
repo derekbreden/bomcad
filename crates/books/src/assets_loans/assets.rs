@@ -240,6 +240,14 @@ pub fn register_fixed_asset(
         .filter(|s| !s.is_empty())
         && cost_basis > Decimal::ZERO
     {
+        if req
+            .opening_accumulated_depreciation
+            .is_some_and(|v| v > Decimal::ZERO)
+        {
+            return Err(ErpError::Validation(format!(
+                "Asset '{aid}' carries opening accumulated depreciation (already booked in prior books); leave funding_account empty (Register Only) to avoid double-crediting '{fund_code}'"
+            )));
+        }
         let fund_acct = require_active_account(&catalog, fund_code)?;
         let je_id = format!("FA-ACQ-{aid}");
         let mut dims = DimensionTags::new()

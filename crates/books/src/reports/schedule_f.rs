@@ -434,16 +434,18 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
     {
         return Some("Schedule F Line 11");
     }
-    if lower.contains("custom hire")
-        || lower.contains("machine work")
-        || lower.contains("contract spray")
-        || lower.contains("custom spray")
-        || lower.contains("aerial spray")
-        || lower.contains("spraying")
-        || lower.contains("custom applicat")
-        || lower.contains("custom harvest")
-        || lower.contains("custom combin")
-        || lower.contains("custom work")
+    if !lower.contains("repair")
+        && !lower.contains("maintenance")
+        && (lower.contains("custom hire")
+            || lower.contains("machine work")
+            || lower.contains("contract spray")
+            || lower.contains("custom spray")
+            || lower.contains("aerial spray")
+            || lower.contains("spraying")
+            || lower.contains("custom applicat")
+            || lower.contains("custom harvest")
+            || lower.contains("custom combin")
+            || lower.contains("custom work"))
     {
         return Some("Schedule F Line 13");
     }

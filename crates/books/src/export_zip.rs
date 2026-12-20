@@ -148,6 +148,9 @@ pub fn build_accountant_zip_bytes_extended(
         )));
     }
 
+    let snap = ws.snapshot()?;
+    let ws = &snap.workspace;
+
     let verification = crate::verify::verify_workspace(ws)?;
     let mut blocking_failures: Vec<String> = verification
         .checks

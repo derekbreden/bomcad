@@ -1142,7 +1142,7 @@ function CompanyReports() {
   const [periodCloseOpen, setPeriodCloseOpen] = useState(false);
   const [periodAction, setPeriodAction] = useState<"close" | "reopen">("close");
   const [periodYm, setPeriodYm] = useState(defaultPeriodYm);
-  const [requireBankRecon, setRequireBankRecon] = useState(false);
+  const [requireBankRecon, setRequireBankRecon] = useState(true);
   const [reopenReason, setReopenReason] = useState("");
   const [submittingPeriod, setSubmittingPeriod] = useState(false);
   const [periodResult, setPeriodResult] = useState<Record<string, unknown> | null>(null);
