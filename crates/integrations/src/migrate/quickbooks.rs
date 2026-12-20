@@ -251,7 +251,10 @@ struct StagedBill {
     ap_account: AccountCode,
     offset_account: AccountCode,
     description: String,
+    currency: Currency,
+    booking_fx_rate: Decimal,
     amount: Decimal,
+    functional_amount: Decimal,
     journal_entry_id: String,
     lines: Vec<BillLineInput>,
 }
@@ -324,6 +327,19 @@ struct StagedCheck {
     applied_bill_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+struct StagedPendingPayment {
+    is_ar: bool,
+    settlement_id: String,
+    counterparty_id: String,
+    counterparty_name: String,
+    doc_num: String,
+    memo: String,
+    date: NaiveDate,
+    amount: Decimal,
+    journal_entry_id: String,
+}
+
 #[derive(Debug, Default)]
 struct StagedMigration {
     detected_format: String,
@@ -337,11 +353,13 @@ struct StagedMigration {
     vendors: BTreeMap<String, VendorRecord>,
     items: BTreeMap<String, ItemRecord>,
     journals: Vec<JournalEntry>,
+    tb_opening_journal: Option<JournalEntry>,
     seen_journal_ids: BTreeSet<String>,
     bills: Vec<StagedBill>,
     bill_payments: Vec<StagedBillPayment>,
     invoices: Vec<StagedInvoice>,
     invoice_payments: Vec<StagedInvoicePayment>,
+    pending_payments: Vec<StagedPendingPayment>,
     credit_notes: Vec<StagedCreditNote>,
     checks: Vec<StagedCheck>,
     source_tb_debits: Option<Decimal>,
@@ -1058,6 +1076,8 @@ struct PendingIifTx {
     date_str: String,
     doc_num: String,
     memo: String,
+    currency_str: String,
+    exch_rate_str: String,
     rows: Vec<IifTxRow>,
 }
 
@@ -1327,6 +1347,17 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                 let amount_str = m.get("AMOUNT").cloned().unwrap_or_default();
                 let class = m.get("CLASS").cloned().unwrap_or_default();
                 let name = m.get("NAME").cloned().unwrap_or_default();
+                let currency_str = m
+                    .get("CURRENCY")
+                    .or_else(|| m.get("CURR"))
+                    .cloned()
+                    .unwrap_or_default();
+                let exch_rate_str = m
+                    .get("EXCHRATE")
+                    .or_else(|| m.get("EXCHANGERATE"))
+                    .or_else(|| m.get("FXRATE"))
+                    .cloned()
+                    .unwrap_or_default();
 
                 active_tx = Some(PendingIifTx {
                     line_no,
@@ -1335,6 +1366,8 @@ fn parse_iif(input: &str, options: &QuickBooksImportOptions, staged: &mut Staged
                     date_str,
                     doc_num,
                     memo: memo.clone(),
+                    currency_str,
+                    exch_rate_str,
                     rows: vec![IifTxRow {
                         line_no,
                         accnt,
@@ -1404,6 +1437,21 @@ fn finalize_iif_tx(
         }
     };
 
+    let (tx_currency, fx_rate) = match resolve_iif_tx_fx(
+        &tx.currency_str,
+        &tx.exch_rate_str,
+        options.currency,
+    ) {
+        Ok(v) => v,
+        Err(msg) => {
+            staged.errors.push(format!(
+                "IIF line {} ({}): {msg}",
+                tx.line_no, tx.trns_id
+            ));
+            return;
+        }
+    };
+
     let mut lines = Vec::new();
     let mut tx_debits = Decimal::ZERO;
     let mut tx_credits = Decimal::ZERO;
@@ -1442,17 +1490,34 @@ fn finalize_iif_tx(
         // QuickBooks IIF convention: positive AMOUNT = Debit, negative AMOUNT = Credit.
         let mut jl = if amount > Decimal::ZERO {
             tx_debits += amount;
-            JournalLine::debit(AccountCode::new(acct_code), amount, options.currency, line_memo)
+            JournalLine::debit(AccountCode::new(acct_code), amount, tx_currency, line_memo)
         } else {
             let cr = amount.abs();
             tx_credits += cr;
-            JournalLine::credit(AccountCode::new(acct_code), cr, options.currency, line_memo)
+            JournalLine::credit(AccountCode::new(acct_code), cr, tx_currency, line_memo)
         };
+        if tx_currency != options.currency {
+            match jl.try_with_functional(options.currency, fx_rate) {
+                Ok(converted) => jl = converted,
+                Err(err) => {
+                    staged.errors.push(format!(
+                        "IIF line {} ({}): {err}",
+                        row.line_no, tx.trns_id
+                    ));
+                    continue;
+                }
+            }
+        }
 
         if !row.class.trim().is_empty() {
-            jl = jl.with_dimensions(DimensionTags::new().with_class(row.class.trim()));
+            let cls = row.class.trim();
+            jl = jl.with_dimensions(DimensionTags::new().with_class(cls).with_enterprise(cls));
         }
         lines.push(jl);
+    }
+
+    if tx_currency != options.currency && tx_debits == tx_credits {
+        reconcile_functional_rounding(&mut lines, options.currency);
     }
 
     if lines.is_empty() {
@@ -1488,18 +1553,20 @@ fn finalize_iif_tx(
         tx.trns_type.clone()
     };
 
-    if diff.is_zero() {
-        stage_iif_subledger_doc(
-            &trns_type_upper,
-            &je_id,
-            &doc_num_clean,
-            &header_name,
-            &tx.memo,
-            posting_date,
-            &lines,
-            staged,
-        );
-    }
+                if diff.is_zero() {
+                    stage_iif_subledger_doc(
+                        &trns_type_upper,
+                        &je_id,
+                        &doc_num_clean,
+                        &header_name,
+                        &tx.memo,
+                        posting_date,
+                        tx_currency,
+                        fx_rate,
+                        &lines,
+                        staged,
+                    );
+                }
 
     staged.journals.push(JournalEntry {
         id: je_id,
@@ -1523,6 +1590,8 @@ fn stage_iif_subledger_doc(
     counterparty_name: &str,
     memo: &str,
     posting_date: NaiveDate,
+    tx_currency: Currency,
+    fx_rate: Decimal,
     lines: &[JournalLine],
     staged: &mut StagedMigration,
 ) {
@@ -1574,7 +1643,7 @@ fn stage_iif_subledger_doc(
                     .unwrap_or_else(|| AccountCode::new("6000"));
                 let internal_bill_id = scoped_internal_bill_id(&vendor_id, &bill_id);
                 staged.bills.push(StagedBill {
-                    source_id: None,
+                    source_id: Some(internal_bill_id.clone()),
                     internal_bill_id,
                     bill_id: bill_id.clone(),
                     vendor_id,
@@ -1593,7 +1662,10 @@ fn stage_iif_subledger_doc(
                     } else {
                         memo.trim().to_string()
                     },
+                    currency: tx_currency,
+                    booking_fx_rate: fx_rate,
                     amount: ap_line.credit,
+                    functional_amount: ap_line.functional_credit,
                     journal_entry_id: je_id.to_string(),
                     lines: bill_lines,
                 });
@@ -1657,7 +1729,7 @@ fn stage_iif_subledger_doc(
                 }
                 let subtotal = (ar_line.debit - tax_amt).max(Decimal::ZERO);
                 staged.invoices.push(StagedInvoice {
-                    source_id: None,
+                    source_id: Some(invoice_id.clone()),
                     invoice_id,
                     customer_id,
                     customer_name,
@@ -1694,7 +1766,164 @@ fn stage_iif_subledger_doc(
                 });
             }
         }
+        "PAYMENT" | "PMT" | "RECEIVE PAYMENT" | "CUSTPMT" | "CUSTOMER PAYMENT" => {
+            if let Some(ar_line) = lines.iter().find(|l| {
+                l.credit > Decimal::ZERO
+                    && (l.account.as_str() == accounts::ACCOUNTS_RECEIVABLE
+                        || staged.accounts.iter().any(|a| {
+                            a.code == l.account.as_str() && a.role.as_deref() == Some("receivable")
+                        }))
+            }) {
+                let customer = staged.find_customer_by_name(counterparty_name);
+                let customer_id = customer
+                    .map(|c| c.code.clone())
+                    .unwrap_or_else(|| slug_id("CUST", counterparty_name));
+                let customer_name = customer
+                    .map(|c| c.name.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if counterparty_name.is_empty() {
+                            "Customer".to_string()
+                        } else {
+                            counterparty_name.to_string()
+                        }
+                    });
+                let settlement_id = if doc_num.is_empty() {
+                    je_id.to_string()
+                } else {
+                    doc_num.to_string()
+                };
+                let combined_memo = lines
+                    .iter()
+                    .map(|l| l.memo.trim())
+                    .filter(|s| !s.is_empty())
+                    .fold(memo.trim().to_string(), |mut acc, m| {
+                        if !acc.contains(m) {
+                            if !acc.is_empty() {
+                                acc.push(' ');
+                            }
+                            acc.push_str(m);
+                        }
+                        acc
+                    });
+                staged.pending_payments.push(StagedPendingPayment {
+                    is_ar: true,
+                    settlement_id,
+                    counterparty_id: customer_id,
+                    counterparty_name: customer_name,
+                    doc_num: doc_num.to_string(),
+                    memo: combined_memo,
+                    date: posting_date,
+                    amount: ar_line.credit,
+                    journal_entry_id: je_id.to_string(),
+                });
+            }
+        }
+        "CREDIT MEMO" | "CREDITMEMO" => {
+            if let Some(ar_line) = lines.iter().find(|l| {
+                l.credit > Decimal::ZERO
+                    && (l.account.as_str() == accounts::ACCOUNTS_RECEIVABLE
+                        || staged.accounts.iter().any(|a| {
+                            a.code == l.account.as_str() && a.role.as_deref() == Some("receivable")
+                        }))
+            }) {
+                let customer = staged.find_customer_by_name(counterparty_name);
+                let customer_id = customer
+                    .map(|c| c.code.clone())
+                    .unwrap_or_else(|| slug_id("CUST", counterparty_name));
+                let customer_name = customer
+                    .map(|c| c.name.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| counterparty_name.to_string());
+                let cn_id = if doc_num.is_empty() {
+                    je_id.to_string()
+                } else {
+                    doc_num.to_string()
+                };
+                staged.credit_notes.push(StagedCreditNote {
+                    is_ar: true,
+                    credit_note_id: cn_id,
+                    counterparty_id: customer_id,
+                    counterparty_name: customer_name,
+                    date: posting_date,
+                    control_account: ar_line.account.clone(),
+                    amount: ar_line.credit,
+                    journal_entry_id: je_id.to_string(),
+                });
+            }
+        }
+        "BILL REFUND" | "VENDOR CREDIT" | "BILLCREDIT" => {
+            if let Some(ap_line) = lines.iter().find(|l| {
+                l.debit > Decimal::ZERO
+                    && (l.account.as_str() == accounts::ACCOUNTS_PAYABLE
+                        || staged.accounts.iter().any(|a| {
+                            a.code == l.account.as_str() && a.role.as_deref() == Some("payable")
+                        }))
+            }) {
+                let vendor = staged.find_vendor_by_name(counterparty_name);
+                let vendor_id = vendor
+                    .map(|v| v.code.clone())
+                    .unwrap_or_else(|| slug_id("VEND", counterparty_name));
+                let vendor_name = vendor
+                    .map(|v| v.name.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| counterparty_name.to_string());
+                let cn_id = if doc_num.is_empty() {
+                    je_id.to_string()
+                } else {
+                    doc_num.to_string()
+                };
+                staged.credit_notes.push(StagedCreditNote {
+                    is_ar: false,
+                    credit_note_id: cn_id,
+                    counterparty_id: vendor_id,
+                    counterparty_name: vendor_name,
+                    date: posting_date,
+                    control_account: ap_line.account.clone(),
+                    amount: ap_line.debit,
+                    journal_entry_id: je_id.to_string(),
+                });
+            }
+        }
         "CHECK" | "BILLPMT" | "BILL PMT" | "BILL PMT -CHECK" => {
+            if let Some(ap_line) = lines.iter().find(|l| {
+                l.debit > Decimal::ZERO
+                    && (l.account.as_str() == accounts::ACCOUNTS_PAYABLE
+                        || staged.accounts.iter().any(|a| {
+                            a.code == l.account.as_str() && a.role.as_deref() == Some("payable")
+                        }))
+            }) {
+                let vendor = staged.find_vendor_by_name(counterparty_name);
+                let vendor_id = vendor
+                    .map(|v| v.code.clone())
+                    .unwrap_or_else(|| slug_id("VEND", counterparty_name));
+                let vendor_name = vendor
+                    .map(|v| v.name.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if counterparty_name.is_empty() {
+                            "Vendor".to_string()
+                        } else {
+                            counterparty_name.to_string()
+                        }
+                    });
+                let settlement_id = if doc_num.is_empty() {
+                    je_id.to_string()
+                } else {
+                    doc_num.to_string()
+                };
+                staged.pending_payments.push(StagedPendingPayment {
+                    is_ar: false,
+                    settlement_id,
+                    counterparty_id: vendor_id,
+                    counterparty_name: vendor_name,
+                    doc_num: doc_num.to_string(),
+                    memo: memo.trim().to_string(),
+                    date: posting_date,
+                    amount: ap_line.debit,
+                    journal_entry_id: je_id.to_string(),
+                });
+            }
             if let Some(bank_line) = lines.iter().find(|l| {
                 l.credit > Decimal::ZERO
                     && (l.account.as_str() == accounts::CASH
@@ -1849,9 +2078,22 @@ fn parse_single_csv(
 
     // Locate the real header row (skipping QuickBooks title banners like company name / date range).
     let Some((header_idx, kind)) = detect_csv_header(&rows, file_name) else {
-        staged.errors.push(format!(
-            "CSV '{file_name}': unable to detect QuickBooks CSV header (expected Trial Balance, General Ledger, Chart of Accounts, Customers, or Vendors columns)"
-        ));
+        let looks_like_bank_csv = rows.iter().take(5).any(|row| {
+            let cols: Vec<String> = row.iter().map(|c| normalize_csv_col(c)).collect();
+            let has_date = cols.iter().any(|c| c == "date" || c == "post date" || c == "transaction date");
+            let has_desc = cols.iter().any(|c| c == "description" || c == "memo" || c == "payee");
+            let has_amt = cols.iter().any(|c| c == "amount" || c == "debit" || c == "credit");
+            has_date && has_desc && has_amt
+        });
+        if looks_like_bank_csv {
+            staged.errors.push(format!(
+                "CSV '{file_name}' looks like a bank statement (Date/Description/Amount), not a QuickBooks ledger export; import it via `bomcad books import-bank` or Books > Banking"
+            ));
+        } else {
+            staged.errors.push(format!(
+                "CSV '{file_name}': unable to detect QuickBooks CSV header (expected Trial Balance, General Ledger, Chart of Accounts, Customers, or Vendors columns)"
+            ));
+        }
         return;
     };
 
@@ -2129,7 +2371,7 @@ fn parse_trial_balance_csv(
     }
 
     let je_id = staged.unique_journal_id(&format!("QB-CSV-TB-{}", options.as_of_date));
-    staged.journals.push(JournalEntry {
+    staged.tb_opening_journal = Some(JournalEntry {
         id: je_id,
         company: options.company.clone(),
         posting_date: options.as_of_date,
@@ -3196,6 +3438,40 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
         );
     }
 
+    // Fail closed if non-Bill QBO JSON entities carry a foreign CurrencyRef so foreign amounts
+    // are never silently posted in functional currency at par.
+    for (kind, keys) in [
+        ("JournalEntry", &["JournalEntry", "JournalEntries", "journal_entries"][..]),
+        ("Invoice", &["Invoice", "Invoices", "invoices"][..]),
+        ("Payment", &["Payment", "Payments", "payments"][..]),
+        ("BillPayment", &["BillPayment", "BillPayments", "bill_payments"][..]),
+        ("Purchase", &["Purchase", "Purchases", "purchases"][..]),
+        ("Deposit", &["Deposit", "Deposits", "deposits"][..]),
+        ("SalesReceipt", &["SalesReceipt", "SalesReceipts", "sales_receipts"][..]),
+        ("CreditMemo", &["CreditMemo", "CreditMemos", "credit_memos"][..]),
+        ("VendorCredit", &["VendorCredit", "VendorCredits", "vendor_credits"][..]),
+        ("RefundReceipt", &["RefundReceipt", "RefundReceipts", "refund_receipts"][..]),
+        ("Transfer", &["Transfer", "Transfers", "transfers"][..]),
+    ] {
+        for (idx, tx) in json_array_variants(container, keys).into_iter().enumerate() {
+            let doc_num = json_str(tx, &["DocNumber", "PaymentRefNum", "Id", "id"])
+                .unwrap_or("unknown");
+            match resolve_qbo_tx_fx(tx, options.currency) {
+                Ok((ccy, _)) if ccy != options.currency => {
+                    staged.errors.push(format!(
+                        "QBO {kind} '{doc_num}' (#{}): foreign currency '{ccy}' import is supported for Bills only; refusing silent 1:1 {} posting",
+                        idx + 1,
+                        options.currency
+                    ));
+                }
+                Err(msg) => {
+                    staged.errors.push(format!("QBO {kind} '{doc_num}' (#{}): {msg}", idx + 1));
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+
     // 5. JournalEntries
     for (idx, je) in json_array_variants(
         container,
@@ -3567,6 +3843,13 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
                 continue;
             }
         };
+        let (tx_currency, fx_rate) = match resolve_qbo_tx_fx(bill, options.currency) {
+            Ok(v) => v,
+            Err(msg) => {
+                staged.errors.push(format!("QBO Bill '{doc_num}': {msg}"));
+                continue;
+            }
+        };
         let ap_code = resolve_qbo_ref(bill.get("APAccountRef"), staged)
             .unwrap_or_else(|| staged.resolve_or_infer_account("Accounts Payable", None));
         let mut lines = Vec::new();
@@ -3607,18 +3890,27 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
                     JournalLine::debit(
                         AccountCode::new(&acct_code),
                         amt,
-                        options.currency,
+                        tx_currency,
                         desc,
                     )
                 } else {
                     JournalLine::credit(
                         AccountCode::new(&acct_code),
                         amt.abs(),
-                        options.currency,
+                        tx_currency,
                         desc,
                     )
                 };
-                let dims = class.map(|c| DimensionTags::new().with_class(c));
+                if tx_currency != options.currency {
+                    match jl.try_with_functional(options.currency, fx_rate) {
+                        Ok(converted) => jl = converted,
+                        Err(err) => {
+                            staged.errors.push(format!("QBO Bill '{doc_num}': {err}"));
+                            continue;
+                        }
+                    }
+                }
+                let dims = class.map(|c| DimensionTags::new().with_class(c).with_enterprise(c));
                 if let Some(ref d) = dims {
                     jl = jl.with_dimensions(d.clone());
                 }
@@ -3646,23 +3938,47 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
         {
             let tax_code = staged.resolve_or_infer_account("Sales Tax Payable", None);
             sum_dr += tax;
-            lines.push(JournalLine::debit(
+            let mut tax_line = JournalLine::debit(
                 AccountCode::new(tax_code),
                 tax,
-                options.currency,
+                tx_currency,
                 format!("Tax on QBO Bill #{doc_num}"),
-            ));
+            );
+            if tx_currency != options.currency {
+                match tax_line.try_with_functional(options.currency, fx_rate) {
+                    Ok(converted) => tax_line = converted,
+                    Err(err) => {
+                        staged.errors.push(format!("QBO Bill '{doc_num}': {err}"));
+                        continue;
+                    }
+                }
+            }
+            lines.push(tax_line);
         }
 
         if total_amt.is_zero() && lines.is_empty() {
             continue;
         }
-        lines.push(JournalLine::credit(
+        let mut ap_line = JournalLine::credit(
             AccountCode::new(&ap_code),
             total_amt,
-            options.currency,
+            tx_currency,
             format!("QBO Bill #{doc_num}"),
-        ));
+        );
+        if tx_currency != options.currency {
+            match ap_line.try_with_functional(options.currency, fx_rate) {
+                Ok(converted) => ap_line = converted,
+                Err(err) => {
+                    staged.errors.push(format!("QBO Bill '{doc_num}': {err}"));
+                    continue;
+                }
+            }
+        }
+        let functional_total = ap_line.functional_credit;
+        lines.push(ap_line);
+        if tx_currency != options.currency && total_amt == sum_dr {
+            reconcile_functional_rounding(&mut lines, options.currency);
+        }
         if total_amt != sum_dr {
             staged.errors.push(format!(
                 "QBO Bill '{doc_num}': TotalAmt ({total_amt}) != line debits ({sum_dr})"
@@ -3707,7 +4023,10 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
                 description: json_str(bill, &["PrivateNote", "memo"])
                     .unwrap_or(&format!("QBO Bill #{doc_num}"))
                     .to_string(),
+                currency: tx_currency,
+                booking_fx_rate: fx_rate,
                 amount: total_amt,
+                functional_amount: functional_total,
                 journal_entry_id: je_id.clone(),
                 lines: bill_line_inputs,
             });
@@ -5132,11 +5451,254 @@ fn parse_qbo_addr(v: &Value) -> Option<PostalAddress> {
 // Trial Balance Tie-Out & Atomic Commit into MasterStore + TenantDb + Books
 // ============================================================================
 
+fn text_contains_doc_token(haystack: &str, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.len() < 2 {
+        return false;
+    }
+    let hay_lower = haystack.to_ascii_lowercase();
+    let ned_lower = needle.to_ascii_lowercase();
+    hay_lower.match_indices(&ned_lower).any(|(start, _)| {
+        let before_ok = start == 0
+            || !hay_lower[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let after = start + ned_lower.len();
+        let after_ok = after == hay_lower.len()
+            || !hay_lower[after..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        before_ok && after_ok
+    })
+}
+
+fn resolve_pending_iif_payments(staged: &mut StagedMigration) {
+    if staged.pending_payments.is_empty() {
+        return;
+    }
+    let mut pending = std::mem::take(&mut staged.pending_payments);
+    pending.sort_by(|a, b| (a.date, &a.settlement_id).cmp(&(b.date, &b.settlement_id)));
+
+    struct OpenDoc {
+        source_id: String,
+        display_id: String,
+        counterparty_id: String,
+        counterparty_name: String,
+        date: NaiveDate,
+        remaining: Decimal,
+    }
+
+    let mut open_invoices: Vec<OpenDoc> = staged
+        .invoices
+        .iter()
+        .filter_map(|inv| {
+            let sid = inv.source_id.clone()?;
+            Some(OpenDoc {
+                source_id: sid,
+                display_id: inv.invoice_id.clone(),
+                counterparty_id: inv.customer_id.clone(),
+                counterparty_name: inv.customer_name.clone(),
+                date: inv.date,
+                remaining: inv.grand_total.round_dp(2),
+            })
+        })
+        .collect();
+    open_invoices.sort_by(|a, b| (a.date, &a.display_id).cmp(&(b.date, &b.display_id)));
+
+    let mut open_bills: Vec<OpenDoc> = staged
+        .bills
+        .iter()
+        .filter_map(|bill| {
+            let sid = bill.source_id.clone()?;
+            Some(OpenDoc {
+                source_id: sid,
+                display_id: bill.bill_id.clone(),
+                counterparty_id: bill.vendor_id.clone(),
+                counterparty_name: bill.vendor_name.clone(),
+                date: bill.date,
+                remaining: bill.amount.round_dp(2),
+            })
+        })
+        .collect();
+    open_bills.sort_by(|a, b| (a.date, &a.display_id).cmp(&(b.date, &b.display_id)));
+
+    for pay in pending {
+        let docs = if pay.is_ar {
+            &mut open_invoices
+        } else {
+            &mut open_bills
+        };
+        let label = if pay.is_ar {
+            "customer payment"
+        } else {
+            "vendor bill payment"
+        };
+        let amount = pay.amount.round_dp(2);
+        let search_text = format!("{} {}", pay.doc_num, pay.memo);
+
+        let same_party = |d: &OpenDoc| {
+            (!pay.counterparty_id.is_empty() && d.counterparty_id == pay.counterparty_id)
+                || (!pay.counterparty_name.is_empty()
+                    && d.counterparty_name.eq_ignore_ascii_case(&pay.counterparty_name))
+        };
+
+        let has_party = !pay.counterparty_id.is_empty() || !pay.counterparty_name.is_empty();
+
+        // 1. Explicit document reference in memo or doc_num. Never match another party's open
+        //    document when the payment identifies a customer or vendor.
+        let ref_idxs: Vec<usize> = docs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                d.remaining > Decimal::ZERO
+                    && (!has_party || same_party(d))
+                    && (text_contains_doc_token(&search_text, &d.display_id)
+                        || text_contains_doc_token(&search_text, &d.source_id))
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let selected: Option<Vec<usize>> = if !ref_idxs.is_empty() {
+            let total_avail: Decimal = ref_idxs.iter().map(|&i| docs[i].remaining).sum();
+            if total_avail >= amount {
+                Some(ref_idxs)
+            } else {
+                None
+            }
+        } else {
+            // 2. Same counterparty open documents on or before payment date (or all open for party).
+            let mut party_idxs: Vec<usize> = docs
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.remaining > Decimal::ZERO && same_party(d) && d.date <= pay.date)
+                .map(|(i, _)| i)
+                .collect();
+            if party_idxs.is_empty() {
+                party_idxs = docs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| d.remaining > Decimal::ZERO && same_party(d))
+                    .map(|(i, _)| i)
+                    .collect();
+            }
+            let exact_matches: Vec<usize> = party_idxs
+                .iter()
+                .copied()
+                .filter(|&i| docs[i].remaining == amount)
+                .collect();
+            let party_total: Decimal = party_idxs.iter().map(|&i| docs[i].remaining).sum();
+            if exact_matches.len() == 1 {
+                Some(exact_matches)
+            } else if party_idxs.len() == 1 && docs[party_idxs[0]].remaining >= amount {
+                Some(party_idxs)
+            } else if !party_idxs.is_empty() && party_total == amount {
+                Some(party_idxs)
+            } else {
+                None
+            }
+        };
+
+        let Some(target_idxs) = selected else {
+            staged.errors.push(format!(
+                "Ambiguous or unmatched IIF {label} '{}' ({} on {} for '{}'): could not unambiguously match open subledger document(s); reference the invoice/bill number in MEMO",
+                pay.settlement_id, amount, pay.date, pay.counterparty_name
+            ));
+            continue;
+        };
+
+        let mut remaining_to_apply = amount;
+        let multi = target_idxs.len() > 1;
+        let mut applied_bill_ids = Vec::new();
+        for (split_idx, doc_idx) in target_idxs.into_iter().enumerate() {
+            if remaining_to_apply <= Decimal::ZERO {
+                break;
+            }
+            let doc = &mut docs[doc_idx];
+            let apply = remaining_to_apply.min(doc.remaining).round_dp(2);
+            if apply <= Decimal::ZERO {
+                continue;
+            }
+            doc.remaining -= apply;
+            remaining_to_apply -= apply;
+            let settlement_id = if multi {
+                format!("{}-{}", pay.settlement_id, split_idx + 1)
+            } else {
+                pay.settlement_id.clone()
+            };
+            if pay.is_ar {
+                staged.invoice_payments.push(StagedInvoicePayment {
+                    settlement_id,
+                    target_source_invoice_id: doc.source_id.clone(),
+                    date: pay.date,
+                    amount: apply,
+                    journal_entry_id: pay.journal_entry_id.clone(),
+                });
+            } else {
+                applied_bill_ids.push(doc.source_id.clone());
+                staged.bill_payments.push(StagedBillPayment {
+                    settlement_id,
+                    target_source_bill_id: doc.source_id.clone(),
+                    date: pay.date,
+                    amount: apply,
+                    journal_entry_id: pay.journal_entry_id.clone(),
+                });
+            }
+        }
+        if !applied_bill_ids.is_empty() {
+            for chk in &mut staged.checks {
+                if chk.journal_entry_id == pay.journal_entry_id {
+                    chk.applied_bill_ids.extend(applied_bill_ids.clone());
+                }
+            }
+        }
+    }
+}
+
+fn journal_financial_fingerprint(
+    je: &JournalEntry,
+) -> (
+    NaiveDate,
+    Vec<(String, Decimal, Decimal, Decimal, Decimal, Option<String>)>,
+) {
+    let mut lines: Vec<(String, Decimal, Decimal, Decimal, Decimal, Option<String>)> = je
+        .lines
+        .iter()
+        .map(|l| {
+            let dim = l
+                .dimensions
+                .as_ref()
+                .and_then(|d| d.enterprise.clone().or_else(|| d.class.clone()));
+            (
+                l.account.as_str().to_string(),
+                l.debit.round_dp(2),
+                l.credit.round_dp(2),
+                l.functional_debit.round_dp(2),
+                l.functional_credit.round_dp(2),
+                dim,
+            )
+        })
+        .collect();
+    lines.sort();
+    (je.posting_date, lines)
+}
+
 fn finalize_and_maybe_commit(
     mut staged: StagedMigration,
     db: &TenantDb,
     options: &QuickBooksImportOptions,
 ) -> ErpResult<MigrationTieOutReport> {
+    // Only treat a Trial Balance CSV as an opening journal when no detailed transaction journals
+    // (GL CSV, IIF, or QBO JSON) are present; otherwise keep it strictly as the tie-out control.
+    if staged.journals.is_empty()
+        && let Some(tb_je) = staged.tb_opening_journal.take()
+    {
+        staged.journals.push(tb_je);
+    }
+
+    resolve_pending_iif_payments(&mut staged);
+
     // Merge explicit caller expected Trial Balance expectations if supplied.
     if let Some(ref exp) = options.expected_tb {
         if exp.total_debits.is_some() {
@@ -5176,23 +5738,130 @@ fn finalize_and_maybe_commit(
     }
 
     let variance = (total_debits - total_credits).round_dp(2);
+    let mut total_net_debits = Decimal::ZERO;
+    let mut total_net_credits = Decimal::ZERO;
+    for (dr, cr) in per_account.values() {
+        let net = (*dr - *cr).round_dp(2);
+        if net > Decimal::ZERO {
+            total_net_debits += net;
+        } else if net < Decimal::ZERO {
+            total_net_credits += -net;
+        }
+    }
     let mut tied_out_to_source = true;
 
     if let Some(exp_dr) = staged.source_tb_debits
         && exp_dr != total_debits.round_dp(2)
+        && exp_dr != total_net_debits.round_dp(2)
     {
         tied_out_to_source = false;
         staged.errors.push(format!(
-            "Trial Balance total debits ({total_debits}) do not match source Trial Balance debits ({exp_dr})"
+            "Trial Balance total debits (gross {total_debits}, net {total_net_debits}) do not match source Trial Balance debits ({exp_dr})"
         ));
     }
     if let Some(exp_cr) = staged.source_tb_credits
         && exp_cr != total_credits.round_dp(2)
+        && exp_cr != total_net_credits.round_dp(2)
     {
         tied_out_to_source = false;
         staged.errors.push(format!(
-            "Trial Balance total credits ({total_credits}) do not match source Trial Balance credits ({exp_cr})"
+            "Trial Balance total credits (gross {total_credits}, net {total_net_credits}) do not match source Trial Balance credits ({exp_cr})"
         ));
+    }
+
+    // Verify staged AR/AP subledgers tie out to GL control accounts before committing.
+    let is_ar_code = |code: &str| {
+        code == accounts::ACCOUNTS_RECEIVABLE
+            || acct_meta
+                .get(code)
+                .is_some_and(|a| a.role.as_deref() == Some("receivable"))
+    };
+    let is_ap_code = |code: &str| {
+        code == accounts::ACCOUNTS_PAYABLE
+            || acct_meta
+                .get(code)
+                .is_some_and(|a| a.role.as_deref() == Some("payable"))
+    };
+    let gl_ar_net: Decimal = per_account
+        .iter()
+        .filter(|(code, _)| is_ar_code(code))
+        .map(|(_, (dr, cr))| *dr - *cr)
+        .sum::<Decimal>()
+        .round_dp(2);
+    let gl_ap_net: Decimal = per_account
+        .iter()
+        .filter(|(code, _)| is_ap_code(code))
+        .map(|(_, (dr, cr))| *cr - *dr)
+        .sum::<Decimal>()
+        .round_dp(2);
+
+    let has_ar_docs = !staged.invoices.is_empty()
+        || !staged.invoice_payments.is_empty()
+        || staged.credit_notes.iter().any(|c| c.is_ar);
+    if has_ar_docs {
+        let ar_invoiced: Decimal = staged.invoices.iter().map(|i| i.grand_total).sum();
+        let ar_credits: Decimal = staged
+            .credit_notes
+            .iter()
+            .filter(|c| c.is_ar)
+            .map(|c| c.amount)
+            .sum();
+        let ar_paid: Decimal = staged.invoice_payments.iter().map(|p| p.amount).sum();
+        let staged_ar_open = (ar_invoiced - ar_credits - ar_paid).round_dp(2);
+        if staged_ar_open != gl_ar_net {
+            tied_out_to_source = false;
+            staged.errors.push(format!(
+                "AR subledger open balance ({staged_ar_open}) does not tie out to GL Accounts Receivable ({gl_ar_net})"
+            ));
+        }
+    }
+
+    let has_ap_docs = !staged.bills.is_empty()
+        || !staged.bill_payments.is_empty()
+        || staged.credit_notes.iter().any(|c| !c.is_ar);
+    if has_ap_docs {
+        let ap_billed: Decimal = staged.bills.iter().map(|b| b.functional_amount).sum();
+        let ap_credits: Decimal = staged
+            .credit_notes
+            .iter()
+            .filter(|c| !c.is_ar)
+            .map(|c| c.amount)
+            .sum();
+        let ap_paid: Decimal = staged.bill_payments.iter().map(|p| p.amount).sum();
+        let staged_ap_open = (ap_billed - ap_credits - ap_paid).round_dp(2);
+        if staged_ap_open != gl_ap_net {
+            tied_out_to_source = false;
+            staged.errors.push(format!(
+                "AP subledger open balance ({staged_ap_open}) does not tie out to GL Accounts Payable ({gl_ap_net})"
+            ));
+        }
+    }
+
+    // Check existing journals in this tenant so modified re-imports fail closed instead of silently skipping.
+    let existing_journals: BTreeMap<String, JournalEntry> = db
+        .query(&EventFilter {
+            company: Some(options.company.clone()),
+            aggregate_type: Some("journal".to_string()),
+            event_type: Some("journal.posted".to_string()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .filter_map(|ev| {
+            serde_json::from_value::<JournalEntry>(ev.payload)
+                .ok()
+                .map(|je| (ev.aggregate_id, je))
+        })
+        .collect();
+    for je in &staged.journals {
+        if let Some(existing) = existing_journals.get(&je.id)
+            && journal_financial_fingerprint(existing) != journal_financial_fingerprint(je)
+        {
+            tied_out_to_source = false;
+            staged.errors.push(format!(
+                "Re-import conflict: journal '{}' already exists in company '{}' with different date, accounts, or amounts; refusing silent skip",
+                je.id, options.company
+            ));
+        }
     }
 
     let mut all_tb_codes: BTreeSet<String> = per_account.keys().cloned().collect();
@@ -5272,14 +5941,50 @@ fn finalize_and_maybe_commit(
         errors: std::mem::take(&mut staged.errors),
     };
 
-    // Fail closed: NEVER persist a single record if unbalanced or any validation error occurred.
+    // Fail closed: do not persist any record if unbalanced or any validation error occurred.
     if !options.commit || !report.balanced || !report.tied_out_to_source || !report.errors.is_empty()
     {
         return Ok(report);
     }
 
-    // 1. Persist Chart of Accounts + Customers + Vendors + Items atomically in MasterStore.
+    // Build all journal and subledger event envelopes before opening the single commit transaction.
     let ordered_accounts = sort_accounts_parents_first(&staged.accounts);
+    let mut journal_envelopes = Vec::new();
+    for je in &staged.journals {
+        if existing_journals.contains_key(&je.id) {
+            continue;
+        }
+        je.validate_balanced()?;
+        let mut ev = EventEnvelope::new(
+            options.company.clone(),
+            None,
+            &options.actor_id,
+            MIGRATION_WRITER_ID,
+            "journal",
+            je.id.clone(),
+            "journal.posted",
+            serde_json::to_value(je)?,
+        );
+        ev.id = deterministic_event_id("qb-journal", options.company.as_str(), &je.id);
+        let occurred = Utc.from_utc_datetime(
+            &je.posting_date
+                .and_hms_opt(12, 0, 0)
+                .expect("noon is valid time"),
+        );
+        ev.occurred_at = occurred;
+        journal_envelopes.push(ev);
+    }
+    let appended_journals = journal_envelopes.len();
+
+    let (subledger_envelopes, sub_counts) =
+        build_books_subledger_envelopes(db, &staged, &ordered_accounts, options)?;
+
+    let mut all_envelopes = Vec::with_capacity(journal_envelopes.len() + subledger_envelopes.len());
+    all_envelopes.extend(journal_envelopes);
+    all_envelopes.extend(subledger_envelopes);
+
+    // Persist Chart of Accounts, counterparties, items, journals, and subledgers in ONE atomic
+    // SQLite transaction so any failure rolls back the entire migration cleanly.
     let (accts_n, custs_n, vends_n, items_n) = db.with_writer_tx(|tx| {
         MasterStore::init_schema(tx)?;
 
@@ -5287,8 +5992,12 @@ fn finalize_and_maybe_commit(
             ($ty:ty, $rec:expr) => {{
                 if let Some(existing) = MasterStore::get::<$ty>(tx, $rec.entity_id())? {
                     if existing.status == "archived" {
-                        let restored =
-                            MasterStore::restore(tx, <$ty as MasterEntity>::KIND, $rec.entity_id(), existing.version)?;
+                        let restored = MasterStore::restore(
+                            tx,
+                            <$ty as MasterEntity>::KIND,
+                            $rec.entity_id(),
+                            existing.version,
+                        )?;
                         MasterStore::update(tx, $rec, restored)?;
                     } else {
                         MasterStore::update(tx, $rec, existing.version)?;
@@ -5299,8 +6008,26 @@ fn finalize_and_maybe_commit(
             }};
         }
 
+        let has_ledger_history: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE company = ?1 AND event_type IN ('journal.posted', 'period.closed'))",
+                [options.company.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)?;
+
         let mut a_count = 0usize;
         for acct in &ordered_accounts {
+            if let Some(existing) =
+                MasterStore::get_account(tx, options.company.as_str(), &acct.code)?
+                && existing.account_type != acct.account_type
+                && has_ledger_history
+            {
+                return Err(ErpError::Validation(format!(
+                    "Cannot reclassify existing account {} ({}) from {:?} to {:?} via import after journals or closed periods exist",
+                    acct.code, acct.name, existing.account_type, acct.account_type
+                )));
+            }
             let input = UpsertAccountInput {
                 code: AccountCode::new(&acct.code),
                 company: options.company.clone(),
@@ -5334,66 +6061,12 @@ fn finalize_and_maybe_commit(
             i_count += 1;
         }
 
+        if !all_envelopes.is_empty() {
+            TenantDb::append_events_in_tx(tx, &all_envelopes)?;
+        }
+
         Ok((a_count, c_count, v_count, i_count))
     })?;
-
-    // 2. Append balanced JournalEntry events atomically to TenantDb (idempotent via deterministic EventId).
-    let existing_journal_ids: BTreeSet<String> = db
-        .query(&EventFilter {
-            company: Some(options.company.clone()),
-            aggregate_type: Some("journal".to_string()),
-            event_type: Some("journal.posted".to_string()),
-            ..Default::default()
-        })?
-        .into_iter()
-        .map(|ev| ev.aggregate_id)
-        .collect();
-
-    let mut envelopes = Vec::new();
-    for je in &staged.journals {
-        if existing_journal_ids.contains(&je.id) {
-            continue;
-        }
-        je.validate_balanced()?;
-        let mut ev = EventEnvelope::new(
-            options.company.clone(),
-            None,
-            &options.actor_id,
-            MIGRATION_WRITER_ID,
-            "journal",
-            je.id.clone(),
-            "journal.posted",
-            serde_json::to_value(je)?,
-        );
-        ev.id = deterministic_event_id("qb-journal", options.company.as_str(), &je.id);
-        let occurred = Utc
-            .from_utc_datetime(
-                &je.posting_date
-                    .and_hms_opt(12, 0, 0)
-                    .expect("noon is valid time"),
-            );
-        ev.occurred_at = occurred;
-        envelopes.push(ev);
-    }
-
-    let appended_journals = if envelopes.is_empty() {
-        0
-    } else {
-        db.append(&envelopes)?.len()
-    };
-
-    // 3. Hydrate canonical Books subledgers (AR invoices, AP bills, checks, 1099 vendor profiles,
-    //    and service customers) in the workspace without posting the GL twice.
-    let (subledger_envelopes, sub_counts) = build_books_subledger_envelopes(
-        db,
-        &staged,
-        &ordered_accounts,
-        options,
-    )?;
-    if !subledger_envelopes.is_empty() {
-        db.append(&subledger_envelopes)?;
-    }
-
 
     report.accounts_persisted = accts_n;
     report.customers_persisted = custs_n;
@@ -5613,11 +6286,11 @@ fn build_books_subledger_envelopes(
                 "counterparty_tax_id": if bill.vendor_tax_id.is_empty() { &bill.vendor_id } else { &bill.vendor_tax_id },
                 "partner_company": null,
                 "control_account": bill.ap_account,
-                "currency": options.currency,
+                "currency": bill.currency,
                 "functional_currency": options.currency,
-                "booking_fx_rate": "1",
+                "booking_fx_rate": bill.booking_fx_rate.to_string(),
                 "grand_total": bill.amount.round_dp(2).to_string(),
-                "functional_grand_total": bill.amount.round_dp(2).to_string(),
+                "functional_grand_total": bill.functional_amount.round_dp(2).to_string(),
             });
             let mut ev = EventEnvelope::new(
                 company.clone(),
@@ -5648,6 +6321,8 @@ fn build_books_subledger_envelopes(
                 "receipt_id": null,
                 "offset_account": bill.offset_account,
                 "description": bill.description,
+                "currency": bill.currency,
+                "fx_rate_to_functional": bill.booking_fx_rate.to_string(),
                 "amount": bill.amount.round_dp(2).to_string(),
                 "journal_entry_id": bill.journal_entry_id,
                 "attachment_id": null,
@@ -6311,40 +6986,148 @@ fn map_qb_item_kind(raw: &str) -> ItemKind {
     }
 }
 
+fn resolve_qbo_tx_fx(obj: &Value, functional_currency: Currency) -> Result<(Currency, Decimal), String> {
+    let raw_code = obj
+        .get("CurrencyRef")
+        .and_then(|c| json_str(c, &["value", "code", "name"]))
+        .or_else(|| json_str(obj, &["currency", "Currency"]))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(code) = raw_code else {
+        return Ok((functional_currency, Decimal::ONE));
+    };
+    let tx_ccy = Currency::new(code).map_err(|e| format!("invalid currency '{code}': {e}"))?;
+    if tx_ccy == functional_currency {
+        return Ok((functional_currency, Decimal::ONE));
+    }
+    let rate = json_decimal(obj, &["ExchangeRate", "exchange_rate", "fx_rate", "FxRate"])
+        .ok_or_else(|| {
+            format!(
+                "foreign currency '{tx_ccy}' (functional '{functional_currency}') requires a positive ExchangeRate"
+            )
+        })?;
+    if rate <= Decimal::ZERO {
+        return Err(format!(
+            "foreign currency '{tx_ccy}' ExchangeRate ({rate}) must be positive"
+        ));
+    }
+    Ok((tx_ccy, rate))
+}
+
+fn resolve_iif_tx_fx(
+    currency_str: &str,
+    exch_rate_str: &str,
+    functional_currency: Currency,
+) -> Result<(Currency, Decimal), String> {
+    let code = currency_str.trim();
+    if code.is_empty() {
+        return Ok((functional_currency, Decimal::ONE));
+    }
+    let tx_ccy = Currency::new(code).map_err(|e| format!("invalid CURRENCY '{code}': {e}"))?;
+    if tx_ccy == functional_currency {
+        return Ok((functional_currency, Decimal::ONE));
+    }
+    let raw_rate = exch_rate_str.trim();
+    if raw_rate.is_empty() {
+        return Err(format!(
+            "foreign currency '{tx_ccy}' (functional '{functional_currency}') requires a positive EXCHRATE"
+        ));
+    }
+    let rate = parse_decimal_strict(raw_rate)
+        .map_err(|e| format!("invalid EXCHRATE '{raw_rate}': {e}"))?;
+    if rate <= Decimal::ZERO {
+        return Err(format!(
+            "foreign currency '{tx_ccy}' EXCHRATE ({rate}) must be positive"
+        ));
+    }
+    Ok((tx_ccy, rate))
+}
+
+fn reconcile_functional_rounding(lines: &mut [JournalLine], functional_currency: Currency) {
+    let dp = functional_currency.minor_units();
+    let dr_sum: Decimal = lines.iter().map(|l| l.functional_debit).sum();
+    let cr_sum: Decimal = lines.iter().map(|l| l.functional_credit).sum();
+    let diff = (dr_sum - cr_sum).round_dp(dp);
+    if diff.is_zero() {
+        return;
+    }
+    if let Some(target) = lines
+        .iter_mut()
+        .filter(|l| l.functional_debit > Decimal::ZERO)
+        .max_by_key(|l| l.functional_debit)
+    {
+        let adjusted = (target.functional_debit - diff).round_dp(dp);
+        if adjusted > Decimal::ZERO {
+            target.functional_debit = adjusted;
+        }
+    }
+}
+
 fn parse_qb_date(raw: &str) -> Result<NaiveDate, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err("empty date".into());
     }
-    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Ok(d);
-    }
-    if let Ok(d) = NaiveDate::parse_from_str(s, "%m/%d/%Y") {
-        return Ok(d);
-    }
-    if let Ok(d) = NaiveDate::parse_from_str(s, "%-m/%-d/%Y") {
-        return Ok(d);
-    }
-    if let Ok(d) = NaiveDate::parse_from_str(s, "%m-%d-%Y") {
-        return Ok(d);
-    }
-    // Support QuickBooks Desktop 2-digit year `M/D/YY` (e.g. `4/15/25` -> 2025-04-15).
-    let parts: Vec<&str> = s.split('/').collect();
-    if parts.len() == 3
-        && let (Ok(m), Ok(day), Ok(yr)) = (
-            parts[0].trim().parse::<u32>(),
-            parts[1].trim().parse::<u32>(),
-            parts[2].trim().parse::<i32>(),
-        )
-    {
-        let full_year = if yr < 100 {
-            if yr >= 70 { 1900 + yr } else { 2000 + yr }
-        } else {
-            yr
-        };
-        if let Some(d) = NaiveDate::from_ymd_opt(full_year, m, day) {
-            return Ok(d);
+    // Strict ISO `YYYY-MM-DD` (4-digit year in 1900..=2100).
+    let dash_parts: Vec<&str> = s.split('-').collect();
+    if dash_parts.len() == 3 {
+        if dash_parts[0].len() == 4 {
+            if let (Ok(yr), Ok(m), Ok(day)) = (
+                dash_parts[0].parse::<i32>(),
+                dash_parts[1].parse::<u32>(),
+                dash_parts[2].parse::<u32>(),
+            ) && (1900..=2100).contains(&yr)
+                && let Some(d) = NaiveDate::from_ymd_opt(yr, m, day)
+            {
+                return Ok(d);
+            }
+            return Err(format!("invalid ISO date '{s}' (year must be 1900..=2100)"));
         }
+        if dash_parts[2].len() == 4 || dash_parts[2].len() == 2 {
+            if let (Ok(m), Ok(day), Ok(raw_yr)) = (
+                dash_parts[0].parse::<u32>(),
+                dash_parts[1].parse::<u32>(),
+                dash_parts[2].parse::<i32>(),
+            ) {
+                let yr = if dash_parts[2].len() == 2 {
+                    if raw_yr >= 70 { 1900 + raw_yr } else { 2000 + raw_yr }
+                } else {
+                    raw_yr
+                };
+                if (1900..=2100).contains(&yr)
+                    && let Some(d) = NaiveDate::from_ymd_opt(yr, m, day)
+                {
+                    return Ok(d);
+                }
+            }
+            return Err(format!("invalid date '{s}' (year must be 1900..=2100)"));
+        }
+    }
+    // QuickBooks US slash dates: `M/D/YYYY` (4-digit year) or `M/D/YY` (2-digit year expanded to 1970..=2069).
+    let slash_parts: Vec<&str> = s.split('/').collect();
+    if slash_parts.len() == 3 {
+        let yr_str = slash_parts[2].trim();
+        if (yr_str.len() == 2 || yr_str.len() == 4)
+            && let (Ok(m), Ok(day), Ok(raw_yr)) = (
+                slash_parts[0].trim().parse::<u32>(),
+                slash_parts[1].trim().parse::<u32>(),
+                yr_str.parse::<i32>(),
+            )
+        {
+            let full_year = if yr_str.len() == 2 {
+                if raw_yr >= 70 { 1900 + raw_yr } else { 2000 + raw_yr }
+            } else {
+                raw_yr
+            };
+            if (1900..=2100).contains(&full_year)
+                && let Some(d) = NaiveDate::from_ymd_opt(full_year, m, day)
+            {
+                return Ok(d);
+            }
+        }
+        return Err(format!(
+            "invalid slash date '{s}' (expected M/D/YYYY or M/D/YY with year in 1900..=2100)"
+        ));
     }
     Err(format!("unrecognized date format '{s}'"))
 }

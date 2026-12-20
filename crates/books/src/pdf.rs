@@ -1080,7 +1080,7 @@ mod tests {
         request.customer_po = Some("PO-AA-90210".into());
         create_customer_invoice(&ws, request).unwrap();
 
-        // Without a configured payment processor URL, create_payment_link MUST fail closed!
+        // Without a configured payment processor URL, create_payment_link fails closed.
         let unconfigured_err = create_payment_link(
             &ws,
             PaymentLinkRequest {
@@ -1098,7 +1098,7 @@ mod tests {
             "expected INTEGRATION_NOT_CONFIGURED, got: {unconfigured_err}"
         );
 
-        // Fake sandbox URL MUST also be rejected fail-closed!
+        // Fake sandbox URL is also rejected fail-closed.
         let fake_url_err = create_payment_link(
             &ws,
             PaymentLinkRequest {

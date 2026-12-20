@@ -1,0 +1,54 @@
+{
+  "briefs": [
+    {
+      "id": "bike-shop",
+      "title": "Retail & Parts Shop (Maple Spoke Bikes)",
+      "business": "A 6-person neighborhood bicycle shop and repair bench doing ~$850k/yr: ~350 SKUs (tubes, chains, tires, bikes), walk-in counter sales, repair invoices, vendor bills, one checking account + one business credit card, monthly reconciliation, and annual CPA tax prep. Two clerks answer the phone and ring up customers at the same time.",
+      "alternatives": [
+        "QuickBooks Online Plus",
+        "GnuCash",
+        "Frappe Books",
+        "ERPNext"
+      ],
+      "workflow_checks": [
+        "Assess whether the codebase looks solid and maintainable or suffers from brittle AI-generated bloat, dead twins, or unverified claims.",
+        "Run the verification tooling, tests, or compiled `bomcad` CLI against real data (including testing `brief/quickbooks_sample.iif` and `brief/bank_statement.csv` if supported).",
+        "Check core financial guarantees: balanced postings, closed-period finality, stock availability when two clerks promise the last item, retry safety, backup/restore integrity, and clean CPA export / exit path.",
+        "Check security, authentication, local data ownership, and what happens if the database or a backup is tampered with or corrupted."
+      ]
+    },
+    {
+      "id": "hardware-mfg",
+      "title": "Small Hardware Manufacturer (Cedar Valve & Pump)",
+      "business": "A 14-person electro-mechanical manufacturer building ~400 pumps/yr from ~180 purchased and machined parts: multi-level BOMs, purchase orders, FIFO inventory valuation, shop-floor work orders, customer deposits on custom builds, multi-currency supplier bills (USD + EUR), and monthly financial close for a bank line of credit.",
+      "alternatives": [
+        "QuickBooks Enterprise",
+        "Odoo Community",
+        "ERPNext",
+        "InvenTree + GnuCash"
+      ],
+      "workflow_checks": [
+        "Inspect the financial, inventory/FIFO, reservation, and shop-floor architecture and verify whether formal proofs or tests are genuine production checks or theater.",
+        "Check data storage, concurrency, API contracts, retry idempotency, and auditability for a lender/CPA.",
+        "Test real CLI or server/migration workflows using the repo and `brief/` files.",
+        "Weigh Bomcad's single-binary SQLite architecture and verification depth against the operational weight and ecosystem maturity of Odoo Community, ERPNext, and InvenTree + GnuCash."
+      ]
+    },
+    {
+      "id": "farm-service",
+      "title": "Owner-Operator Farm & Custom Service (Prairie Creek Orchards)",
+      "business": "A family orchard, farm stand, and seasonal custom-spraying operation doing ~$600k/yr: Schedule F tax categories, seasonal payroll entries, equipment loans and depreciation, messy QuickBooks Desktop history to import, quarterly bank statement reconciliations, and a local rural CPA who needs clean workpapers at year end.",
+      "alternatives": [
+        "QuickBooks Desktop / Online",
+        "PcMars",
+        "GnuCash",
+        "Akaunting"
+      ],
+      "workflow_checks": [
+        "Test importing `brief/quickbooks_sample.iif` (or inspect the QuickBooks migration path) and check whether balances tie out cleanly and whether getting data back out to a CPA is painless.",
+        "Audit tax, payroll, fixed-asset, loan, and bank reconciliation code for real bugs, floating-point drift, sloppy fallbacks, or missing edge cases.",
+        "Verify backup/restore safety, offline durability, tamper evidence, and whether a non-technical owner + their AI assistant can trust the books long-term."
+      ]
+    }
+  ]
+}

@@ -234,7 +234,7 @@ pub struct ApproveReceiptRequest {
     /// Paying account (`1100` Checking, `2050` Credit Card, `2100` AP). Ignored when `attach_only_to_journal_id` is set.
     #[serde(default = "default_card_acct")]
     pub paid_from_account: String,
-    /// When set, attaches this receipt as evidence to an existing journal without posting a second expense!
+    /// When set, attaches this receipt as evidence to an existing journal without posting a second expense.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attach_only_to_journal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,7 +312,7 @@ pub fn ingest_receipt(ws: &BooksWorkspace, req: IngestReceiptRequest) -> ErpResu
     let att = ws.store_attachment(&req.filename, &req.mime_type, &bytes)?;
     let existing = list_receipts(ws)?;
 
-    // SHA-256 duplicate detection: attach evidence reference without creating a second payable expense!
+    // SHA-256 duplicate detection: attach evidence reference without creating a second payable expense.
     if let Some(orig) = existing.iter().find(|r| r.sha256 == att.sha256) {
         let mut dup = orig.clone();
         dup.duplicate_of_receipt_id = Some(orig.receipt_id.clone());
@@ -419,7 +419,7 @@ pub fn approve_receipt(
         .find(|r| r.receipt_id == req.receipt_id.trim())
         .ok_or_else(|| ErpError::NotFound(format!("receipt '{}' not found", req.receipt_id)))?;
 
-    // Idempotent guard: never post a second expense for an already approved receipt!
+    // Idempotent guard: never post a second expense for an already approved receipt.
     if rec.status == "approved" {
         return Ok(ReceiptApprovalResult {
             receipt_id: rec.receipt_id,
@@ -550,6 +550,8 @@ pub fn approve_receipt(
                     offset_account: None,
                     description: format!("Receipt {} — {}", rec.receipt_id, vendor),
                     amount: Some(total),
+                    currency: None,
+                    fx_rate_to_functional: None,
                     lines: bill_lines,
                     dimensions: None,
                     final_receipt_match: false,
@@ -1055,7 +1057,7 @@ pub fn extract_text_from_pdf_bytes(bytes: &[u8]) -> String {
 
     while let Some(rel) = find_subslice(&bytes[cursor..], needle_start) {
         let pos = cursor + rel;
-        // Skip "endstream" false match!
+        // Skip "endstream" false match.
         if pos >= 3 && &bytes[pos - 3..pos] == b"end" {
             cursor = pos + needle_start.len();
             continue;
@@ -2304,7 +2306,7 @@ mod tests {
 
     #[test]
     fn parses_us_dates_and_extracts_flate_compressed_pdf_receipt_text() {
-        // US date formats + Month name formats!
+        // US date formats + Month name formats.
         assert_eq!(
             parse_receipt_date_from_text("Date: 06/14/2026\nTotal: $84.50"),
             NaiveDate::from_ymd_opt(2026, 6, 14)
@@ -2318,7 +2320,7 @@ mod tests {
             NaiveDate::from_ymd_opt(2026, 6, 19)
         );
 
-        // Build a real /FlateDecode PDF content stream with BT..ET Tj & TJ operators!
+        // Build a real /FlateDecode PDF content stream with BT..ET Tj & TJ operators.
         let content_stream = b"BT\n/F1 12 Tf\n(Central Valley Co-op Fuel) Tj\n0 -14 Td\n(Date: 07/04/2026) Tj\n0 -14 Td\n[(Subtotal: ) -10 ($120.00)] TJ\n0 -14 Td\n(Total: $128.40) Tj\nET\n";
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
         enc.write_all(content_stream).unwrap();
@@ -2346,7 +2348,7 @@ mod tests {
     #[test]
     fn decodes_cidfont_tounicode_cmap_and_hex_string_pdf_receipts() {
         // Real /ToUnicode CMap with both beginbfchar and beginbfrange mapping arbitrary CIDs
-        // to Unicode text, simulating Quartz / Chrome / QuickBooks CIDFont PDF exports!
+        // to Unicode text, simulating Quartz / Chrome / QuickBooks CIDFont PDF exports.
         let cmap_stream = concat!(
             "/CIDInit /ProcSet findresource begin\n",
             "12 dict begin\n",

@@ -5,7 +5,7 @@ import type { CounterItem } from "./CounterSale";
 import { decimal } from "../books/receiptAmounts";
 
 export function canTakePayment(caps: CapabilityMap) {
-  return !caps.is_agent && caps.can_post_stock && caps.can_write_sales && caps.can_post_invoice && caps.can_post_journal;
+  return !caps.is_agent && caps.can_post_stock && caps.can_write_sales && caps.can_post_invoice && (caps.can_collect_payment || caps.can_post_journal);
 }
 
 export interface PickupCheckout {

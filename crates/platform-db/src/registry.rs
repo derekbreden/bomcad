@@ -646,6 +646,20 @@ impl TenantRegistry {
         slug: &str,
         archive_bytes: &[u8],
     ) -> ErpResult<InPlaceRestoreReport> {
+        self.restore_tenant_in_place_verified(slug, archive_bytes, |_| Ok(()))
+    }
+
+    /// Validates archive checksums, SQLite integrity, the event hash chain, and `verify_staged`
+    /// against the staged database before snapshotting and swapping it over live books.
+    pub fn restore_tenant_in_place_verified<F>(
+        &self,
+        slug: &str,
+        archive_bytes: &[u8],
+        verify_staged: F,
+    ) -> ErpResult<InPlaceRestoreReport>
+    where
+        F: FnOnce(&Path) -> ErpResult<()>,
+    {
         validate_tenant_slug(slug)?;
         if archive_bytes.is_empty() {
             return Err(ErpError::Validation(
@@ -653,30 +667,7 @@ impl TenantRegistry {
             ));
         }
 
-        let extracted = decode_tar_gz(archive_bytes)?;
-        if let Some(manifest_bytes) = extracted.get("manifest.json") {
-            let manifest: TenantBackupManifest = serde_json::from_slice(manifest_bytes)
-                .map_err(|e| ErpError::Validation(format!("corrupt manifest.json: {e}")))?;
-            if manifest.format_version != TENANT_BACKUP_FORMAT_VERSION {
-                return Err(ErpError::Validation(format!(
-                    "unsupported tenant backup format version {}",
-                    manifest.format_version
-                )));
-            }
-            for (rel, expected_sha) in &manifest.files_sha256 {
-                validate_backup_entry_name(rel)?;
-                let data = extracted.get(rel).ok_or_else(|| {
-                    ErpError::Validation(format!("backup archive missing manifest entry '{rel}'"))
-                })?;
-                let actual_sha = sha256_hex(data);
-                if &actual_sha != expected_sha {
-                    return Err(ErpError::Validation(format!(
-                        "SHA-256 mismatch for '{rel}': expected {expected_sha}, got {actual_sha}"
-                    )));
-                }
-            }
-        }
-
+        let extracted = decode_and_verify_backup_entries(archive_bytes)?;
         let sqlite_bytes = extracted.get(TENANT_DB_FILENAME).ok_or_else(|| {
             ErpError::Validation(format!(
                 "backup archive missing required '{TENANT_DB_FILENAME}'"
@@ -705,32 +696,37 @@ impl TenantRegistry {
         let verify_result: ErpResult<()> = (|| {
             fs::write(&staging_path, sqlite_bytes)?;
             set_private_file_perms(&staging_path)?;
-            let conn = Connection::open_with_flags(&staging_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|e| {
-                    ErpError::Validation(format!(
-                        "backup workspace.sqlite could not be opened by SQLite: {e}"
-                    ))
-                })?;
-            let mut stmt = conn.prepare("PRAGMA integrity_check")?;
-            let rows: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            if rows.len() != 1 || !rows[0].eq_ignore_ascii_case("ok") {
-                return Err(ErpError::Validation(format!(
-                    "backup workspace.sqlite failed PRAGMA integrity_check: {}",
-                    rows.join("; ")
-                )));
+            {
+                let conn =
+                    Connection::open_with_flags(&staging_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(|e| {
+                            ErpError::Validation(format!(
+                                "backup workspace.sqlite could not be opened by SQLite: {e}"
+                            ))
+                        })?;
+                let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+                let rows: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if rows.len() != 1 || !rows[0].eq_ignore_ascii_case("ok") {
+                    return Err(ErpError::Validation(format!(
+                        "backup workspace.sqlite failed PRAGMA integrity_check: {}",
+                        rows.join("; ")
+                    )));
+                }
+                let has_events: i64 = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if has_events == 0 {
+                    return Err(ErpError::Validation(
+                        "backup workspace.sqlite is missing the events table".into(),
+                    ));
+                }
+                crate::event_chain::require_valid_event_hash_chain(&conn)?;
             }
-            let has_events: i64 = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events')",
-                [],
-                |r| r.get(0),
-            )?;
-            if has_events == 0 {
-                return Err(ErpError::Validation(
-                    "backup workspace.sqlite is missing the events table".into(),
-                ));
-            }
+            verify_staged(&staging_path)?;
             Ok(())
         })();
         if let Err(err) = verify_result {
@@ -738,9 +734,56 @@ impl TenantRegistry {
             return Err(err);
         }
 
+        // Stage and verify all attachments/files BEFORE touching the live database so a read-only
+        // directory or write failure aborts cleanly without losing supporting documents.
+        let mut staged_attachments: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let stage_attachments_result: ErpResult<()> = (|| {
+            for (idx, (rel, data)) in extracted.iter().enumerate() {
+                if !(rel.starts_with("attachments/") || rel.starts_with("files/")) {
+                    continue;
+                }
+                validate_backup_entry_name(rel)?;
+                let target_path = canon_dir.join(rel);
+                let parent = target_path.parent().ok_or_else(|| {
+                    ErpError::Validation(format!("restore asset '{rel}' has no parent directory"))
+                })?;
+                fs::create_dir_all(parent).map_err(|e| {
+                    ErpError::Storage(format!(
+                        "cannot create restore asset directory for '{rel}': {e}"
+                    ))
+                })?;
+                let canon_parent = fs::canonicalize(parent)?;
+                if !canon_parent.starts_with(&canon_dir) {
+                    return Err(ErpError::Validation(format!(
+                        "restore asset path escapes tenant directory: '{rel}'"
+                    )));
+                }
+                reject_symlink_path(&target_path, "restore asset file")?;
+                let tmp_path = canon_parent.join(format!(".restore-asset-{nonce}-{idx}.tmp"));
+                fs::write(&tmp_path, data).map_err(|e| {
+                    ErpError::Storage(format!(
+                        "failed staging restore attachment '{rel}': {e}"
+                    ))
+                })?;
+                set_private_file_perms(&tmp_path)?;
+                staged_attachments.push((tmp_path, target_path));
+            }
+            Ok(())
+        })();
+        if let Err(err) = stage_attachments_result {
+            let _ = fs::remove_file(&staging_path);
+            for (tmp_path, _) in &staged_attachments {
+                let _ = fs::remove_file(tmp_path);
+            }
+            return Err(err);
+        }
+
         let pre_restore_dir = canon_dir.join(".pre-restore-backups");
         if let Err(err) = fs::create_dir_all(&pre_restore_dir) {
             let _ = fs::remove_file(&staging_path);
+            for (tmp_path, _) in &staged_attachments {
+                let _ = fs::remove_file(tmp_path);
+            }
             return Err(err.into());
         }
         set_private_dir_perms(&pre_restore_dir)?;
@@ -754,12 +797,18 @@ impl TenantRegistry {
             Ok(report) => report,
             Err(err) => {
                 let _ = fs::remove_file(&staging_path);
+                for (tmp_path, _) in &staged_attachments {
+                    let _ = fs::remove_file(tmp_path);
+                }
                 return Err(err);
             }
         };
 
         if let Err(err) = self.evict_cached(slug) {
             let _ = fs::remove_file(&staging_path);
+            for (tmp_path, _) in &staged_attachments {
+                let _ = fs::remove_file(tmp_path);
+            }
             return Err(err);
         }
         for suffix in ["-wal", "-shm", "-journal"] {
@@ -770,31 +819,35 @@ impl TenantRegistry {
         }
         if let Err(err) = fs::rename(&staging_path, &db_path) {
             let _ = fs::remove_file(&staging_path);
+            for (tmp_path, _) in &staged_attachments {
+                let _ = fs::remove_file(tmp_path);
+            }
             return Err(err.into());
         }
         set_private_file_perms(&db_path)?;
 
         let mut restored_attachments = 0usize;
-        for (rel, data) in &extracted {
-            if !(rel.starts_with("attachments/") || rel.starts_with("files/")) {
-                continue;
-            }
-            validate_backup_entry_name(rel)?;
-            let target_path = canon_dir.join(rel);
-            if let Some(parent) = target_path.parent() {
-                let _ = fs::create_dir_all(parent);
-                if let Ok(canon_parent) = fs::canonicalize(parent)
-                    && canon_parent.starts_with(&canon_dir)
+        for (idx, (tmp_path, target_path)) in staged_attachments.iter().enumerate() {
+            if let Err(err) = fs::rename(tmp_path, target_path) {
+                for (leftover, _) in staged_attachments.iter().skip(idx) {
+                    let _ = fs::remove_file(leftover);
+                }
+                if let Ok(prev_archive) = fs::read(&snapshot_path)
+                    && let Ok(prev_sqlite) = extract_verified_backup_sqlite(&prev_archive)
                 {
-                    let is_symlink = fs::symlink_metadata(&target_path)
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false);
-                    if !is_symlink && fs::write(&target_path, data).is_ok() {
-                        let _ = set_private_file_perms(&target_path);
-                        restored_attachments += 1;
+                    let rollback_tmp = canon_dir.join(format!(".restore-rollback-{nonce}.sqlite"));
+                    if fs::write(&rollback_tmp, &prev_sqlite).is_ok() {
+                        let _ = fs::rename(&rollback_tmp, &db_path);
+                        let _ = set_private_file_perms(&db_path);
                     }
                 }
+                return Err(ErpError::Storage(format!(
+                    "failed committing restore attachment '{}'; rolled back database: {err}",
+                    target_path.display()
+                )));
             }
+            set_private_file_perms(target_path)?;
+            restored_attachments += 1;
         }
 
         let restored_db = self.open_tenant(slug)?;
@@ -1182,7 +1235,7 @@ pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
 }
 
 /// Encodes `raw` into a standard RFC 1952 GZIP stream using RFC 1951 stored DEFLATE blocks.
-/// Readable by standard `gunzip`, `tar -xzf`, `flate2`, and [`gzip_decompress_stored`].
+/// Readable by standard `gunzip`, `tar -xzf`, `flate2`, and [`gzip_decompress`].
 fn gzip_compress_stored(raw: &[u8]) -> Vec<u8> {
     let block_count = if raw.is_empty() {
         1
@@ -1218,8 +1271,10 @@ fn gzip_compress_stored(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decodes an RFC 1952 GZIP stream composed of RFC 1951 stored DEFLATE blocks and verifies CRC-32 + ISIZE.
-fn gzip_decompress_stored(gz: &[u8]) -> ErpResult<Vec<u8>> {
+/// Decodes any standard RFC 1952 GZIP stream (stored or compressed DEFLATE blocks) and verifies
+/// header magic, CRC-32, and ISIZE via `flate2`.
+fn gzip_decompress(gz: &[u8]) -> ErpResult<Vec<u8>> {
+    use std::io::Read;
     if gz.len() < 18 {
         return Err(ErpError::Validation("gzip archive too short".into()));
     }
@@ -1228,103 +1283,11 @@ fn gzip_decompress_stored(gz: &[u8]) -> ErpResult<Vec<u8>> {
             "invalid gzip magic header or compression method".into(),
         ));
     }
-
-    let flg = gz[3];
-    let mut pos = 10usize;
-    let body_end = gz.len() - 8;
-
-    if (flg & 0x04) != 0 {
-        if pos + 2 > body_end {
-            return Err(ErpError::Validation("truncated gzip FEXTRA header".into()));
-        }
-        let xlen = u16::from_le_bytes([gz[pos], gz[pos + 1]]) as usize;
-        pos += 2 + xlen;
-    }
-    if (flg & 0x08) != 0 {
-        while pos < body_end && gz[pos] != 0 {
-            pos += 1;
-        }
-        pos += 1;
-    }
-    if (flg & 0x10) != 0 {
-        while pos < body_end && gz[pos] != 0 {
-            pos += 1;
-        }
-        pos += 1;
-    }
-    if (flg & 0x02) != 0 {
-        pos += 2;
-    }
-    if pos > body_end {
-        return Err(ErpError::Validation("truncated gzip optional headers".into()));
-    }
-
+    let mut decoder = flate2::read::GzDecoder::new(gz);
     let mut out = Vec::new();
-    loop {
-        if pos + 5 > body_end {
-            return Err(ErpError::Validation("truncated deflate stored block".into()));
-        }
-        let bheader = gz[pos];
-        pos += 1;
-        let bfinal = (bheader & 0x01) != 0;
-        let btype = (bheader >> 1) & 0x03;
-        if btype != 0 {
-            return Err(ErpError::Validation(format!(
-                "unsupported deflate block type {btype} in pure-Rust stored gzip reader"
-            )));
-        }
-        let len = u16::from_le_bytes([gz[pos], gz[pos + 1]]);
-        let nlen = u16::from_le_bytes([gz[pos + 2], gz[pos + 3]]);
-        pos += 4;
-        if len != !nlen {
-            return Err(ErpError::Validation(
-                "corrupt deflate stored block LEN/NLEN complement check".into(),
-            ));
-        }
-        let len_usize = len as usize;
-        if pos + len_usize > body_end {
-            return Err(ErpError::Validation(
-                "truncated deflate stored block payload".into(),
-            ));
-        }
-        out.extend_from_slice(&gz[pos..pos + len_usize]);
-        pos += len_usize;
-        if bfinal {
-            break;
-        }
-    }
-
-    if pos != body_end {
-        return Err(ErpError::Validation(
-            "unexpected trailing bytes before gzip trailer".into(),
-        ));
-    }
-
-    let expected_crc = u32::from_le_bytes([
-        gz[body_end],
-        gz[body_end + 1],
-        gz[body_end + 2],
-        gz[body_end + 3],
-    ]);
-    let expected_isize = u32::from_le_bytes([
-        gz[body_end + 4],
-        gz[body_end + 5],
-        gz[body_end + 6],
-        gz[body_end + 7],
-    ]);
-
-    let actual_crc = crc32_ieee(&out);
-    if actual_crc != expected_crc {
-        return Err(ErpError::Validation(format!(
-            "gzip CRC-32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
-        )));
-    }
-    let actual_isize = out.len() as u32;
-    if actual_isize != expected_isize {
-        return Err(ErpError::Validation(format!(
-            "gzip ISIZE mismatch: expected {expected_isize}, got {actual_isize}"
-        )));
-    }
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| ErpError::Validation(format!("corrupt gzip stream: {e}")))?;
     Ok(out)
 }
 
@@ -1333,7 +1296,56 @@ fn encode_tar_gz(files: &[(&str, &[u8])]) -> ErpResult<Vec<u8>> {
     Ok(gzip_compress_stored(&tar))
 }
 
+fn decode_and_verify_backup_entries(
+    archive_bytes: &[u8],
+) -> ErpResult<BTreeMap<String, Vec<u8>>> {
+    let extracted = decode_tar_gz(archive_bytes)?;
+    let manifest_bytes = extracted.get("manifest.json").ok_or_else(|| {
+        ErpError::Validation("backup archive missing required 'manifest.json'".into())
+    })?;
+    let manifest: TenantBackupManifest = serde_json::from_slice(manifest_bytes)
+        .map_err(|e| ErpError::Validation(format!("corrupt manifest.json: {e}")))?;
+    if manifest.format_version != TENANT_BACKUP_FORMAT_VERSION {
+        return Err(ErpError::Validation(format!(
+            "unsupported tenant backup format version {}",
+            manifest.format_version
+        )));
+    }
+    for (rel, expected_sha) in &manifest.files_sha256 {
+        validate_backup_entry_name(rel)?;
+        let data = extracted.get(rel).ok_or_else(|| {
+            ErpError::Validation(format!("backup archive missing manifest entry '{rel}'"))
+        })?;
+        let actual_sha = sha256_hex(data);
+        if &actual_sha != expected_sha {
+            return Err(ErpError::Validation(format!(
+                "SHA-256 mismatch for '{rel}': expected {expected_sha}, got {actual_sha}"
+            )));
+        }
+    }
+    Ok(extracted)
+}
+
+/// Verifies backup archive manifest checksums and extracts `workspace.sqlite` bytes.
+pub fn extract_verified_backup_sqlite(archive_bytes: &[u8]) -> ErpResult<Vec<u8>> {
+    if archive_bytes.is_empty() {
+        return Err(ErpError::Validation("backup archive is empty".into()));
+    }
+    let mut extracted = decode_and_verify_backup_entries(archive_bytes)?;
+    let sqlite_bytes = extracted.remove(TENANT_DB_FILENAME).ok_or_else(|| {
+        ErpError::Validation(format!(
+            "backup archive missing required '{TENANT_DB_FILENAME}'"
+        ))
+    })?;
+    if sqlite_bytes.len() < 16 || &sqlite_bytes[..16] != b"SQLite format 3\0" {
+        return Err(ErpError::Validation(
+            "backup workspace.sqlite does not have a valid SQLite 3 header".into(),
+        ));
+    }
+    Ok(sqlite_bytes)
+}
+
 fn decode_tar_gz(gz_bytes: &[u8]) -> ErpResult<BTreeMap<String, Vec<u8>>> {
-    let tar = gzip_decompress_stored(gz_bytes)?;
+    let tar = gzip_decompress(gz_bytes)?;
     decode_ustar(&tar)
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::purchasing::{PayBillV2Request, pay_vendor_bill_v2};
+use crate::purchasing::{PayBillV2Request, pay_vendor_bill};
 use crate::reports::{ReverseJournalRequest, reverse_journal};
 use bomcad_platform_db::TenantDb;
 use std::sync::{Arc, Barrier};
@@ -59,7 +59,7 @@ fn interrupted_void_keeps_both_bills_paid_until_the_whole_void_commits() {
             ("books.check_voided", 0),
         ] {
             let (dir, ws, payment) = two_bills();
-            let check = write_check_v2(&ws, payment.clone()).unwrap();
+            let check = write_check(&ws, payment.clone()).unwrap();
             let before = history(&ws).len();
             let reverse = |ws: &BooksWorkspace, day| {
                 let req = request(&check, day);
@@ -91,7 +91,7 @@ fn interrupted_void_keeps_both_bills_paid_until_the_whole_void_commits() {
                 date: d(2026, 5, 5),
                 ..payment
             };
-            assert!(write_check_v2(&ws, replacement.clone()).is_err());
+            assert!(write_check(&ws, replacement.clone()).is_err());
             let posted = reverse(&ws, 4).unwrap();
             assert_eq!(reverse(&ws, 4).unwrap(), posted);
             assert!(reverse(&ws, 5).is_err());
@@ -110,7 +110,7 @@ fn interrupted_void_keeps_both_bills_paid_until_the_whole_void_commits() {
                     .total_open_bills,
                 Decimal::ZERO
             );
-            write_check_v2(&ws, replacement).unwrap();
+            write_check(&ws, replacement).unwrap();
             balances(&ws, "48000", "0");
             assert_eq!(
                 list_checks(&ws)
@@ -131,6 +131,8 @@ fn bill_payment() -> PayBillV2Request {
         vendor_id: Some("V-COOP".into()),
         date: d(2026, 5, 2),
         amount: dec("300"),
+        currency: None,
+        fx_rate_to_functional: None,
         pay_from_account: "1100".into(),
         reference: "May".into(),
         payment_method: Some("check".into()),
@@ -145,21 +147,21 @@ fn paying_by_check_creates_a_payment_and_register_entry_together() {
     let (dir, ws, _) = two_bills();
     let before = history(&ws).len();
     interrupt(&ws, "books.check_written", 0);
-    let err = pay_vendor_bill_v2(&ws, bill_payment()).unwrap_err();
+    let err = pay_vendor_bill(&ws, bill_payment()).unwrap_err();
     assert!(err.to_string().contains("interrupted posting"), "{err}");
     drop(ws);
     let ws = reopen(&dir);
     balances(&ws, "50000", "2000");
     assert_eq!(history(&ws).len(), before);
-    let posted = pay_vendor_bill_v2(&ws, bill_payment()).unwrap();
-    let same = pay_vendor_bill_v2(&ws, bill_payment()).unwrap();
+    let posted = pay_vendor_bill(&ws, bill_payment()).unwrap();
+    let same = pay_vendor_bill(&ws, bill_payment()).unwrap();
     assert_eq!(posted.subledger_event_id, same.subledger_event_id);
     balances(&ws, "49700", "1700");
     let checks = list_checks(&ws).unwrap();
     assert_eq!(checks.len(), 1);
     let mut other = bill_payment();
     other.payment_id = "another".into();
-    assert!(pay_vendor_bill_v2(&ws, other).is_err());
+    assert!(pay_vendor_bill(&ws, other).is_err());
     void_check(&ws, request(&checks[0], 3)).unwrap();
     balances(&ws, "50000", "2000");
 }
@@ -169,8 +171,8 @@ fn two_desks_voiding_partial_payments_restore_only_this_checks_share_once() {
     let (dir, ws, mut payment) = two_bills();
     payment.apply_to_bills[0].amount = Some(dec("200.01"));
     payment.apply_to_bills[1].amount = Some(dec("499.99"));
-    let check = write_check_v2(&ws, payment).unwrap();
-    pay_vendor_bill_v2(&ws, bill_payment()).unwrap();
+    let check = write_check(&ws, payment).unwrap();
+    pay_vendor_bill(&ws, bill_payment()).unwrap();
     balances(&ws, "49000", "1000");
     let start = Arc::new(Barrier::new(2));
     let desks: Vec<_> = [reopen(&dir), reopen(&dir)]
@@ -218,16 +220,16 @@ fn two_desks_voiding_partial_payments_restore_only_this_checks_share_once() {
 #[test]
 fn a_replacement_cannot_spend_the_same_payment_twice_in_a_prior_period() {
     let (_dir, ws, payment) = two_bills();
-    let check = write_check_v2(&ws, payment.clone()).unwrap();
+    let check = write_check(&ws, payment.clone()).unwrap();
     void_check(&ws, request(&check, 10)).unwrap();
     let mut replacement = WriteCheckV2Request {
         check_id: Some("replacement".into()),
         date: d(2026, 5, 4),
         ..payment
     };
-    assert!(write_check_v2(&ws, replacement.clone()).is_err());
+    assert!(write_check(&ws, replacement.clone()).is_err());
     replacement.date = d(2026, 5, 10);
-    write_check_v2(&ws, replacement).unwrap();
+    write_check(&ws, replacement).unwrap();
     balances(&ws, "48000", "0");
 }
 
@@ -245,7 +247,7 @@ fn two_checks_cannot_spend_the_same_bills() {
             };
             std::thread::spawn(move || {
                 start.wait();
-                write_check_v2(&desk, request).is_ok()
+                write_check(&desk, request).is_ok()
             })
         })
         .into_iter()
@@ -264,7 +266,7 @@ fn two_checks_cannot_spend_the_same_bills() {
 fn clearing_and_voiding_compete_for_the_same_check() {
     use crate::banking::{PaperReconcileCompleteRequest, paper_reconcile_complete};
     let (dir, ws, payment) = two_bills();
-    let check = write_check_v2(&ws, payment).unwrap();
+    let check = write_check(&ws, payment).unwrap();
     let statement = PaperReconcileCompleteRequest {
         utc_offset_minutes: None,
         reconciliation_id: None,
@@ -414,7 +416,7 @@ fn checks_agrees_with_lean() {
                     })
                     .collect();
                     let before = ws.store().latest_seq().unwrap();
-                    (before, write_check_v2(&ws, req).map(|_| ()))
+                    (before, write_check(&ws, req).map(|_| ()))
                 }
                 LeanCheckAction::Clear => {
                     let check = list_checks(&ws)

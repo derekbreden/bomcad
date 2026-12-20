@@ -31,7 +31,7 @@ use bomcad_books::{
     AccountRole, ActionSignOff, BankSplitLineInput, BatchInvoicingMode, BatchInvoicingRequest,
     BillLineInput, BooksWorkspace, CreateFromLineRequest, CreateInvoiceV3Request,
     CreateSplitFromLineRequest, InvoiceLineInput, InvoiceLineV2, RecordBillV2Request,
-    create_and_match_from_statement, create_customer_invoice_v3,
+    create_and_match_from_statement, create_customer_invoice,
     create_split_and_match_from_statement, dispatch_json, list_service_customers,
     list_statement_lines, load_accounts_catalog,
     record_vendor_bill, run_batch_invoicing,
@@ -5786,6 +5786,8 @@ fn execute_bus_proposal_internal(
                             .clone()
                             .unwrap_or_else(|| proposal.title.clone()),
                         amount: Some(total),
+                        currency: None,
+                        fx_rate_to_functional: None,
                         lines: bill_lines,
                         dimensions: header_dims,
                         final_receipt_match: false,
@@ -6340,7 +6342,7 @@ fn execute_bus_proposal_internal(
                 });
 
                 if let Some(ws) = ws_opt {
-                    let created = create_customer_invoice_v3(
+                    let created = create_customer_invoice(
                         ws,
                         CreateInvoiceV3Request {
                             invoice_id: inv_id.clone(),

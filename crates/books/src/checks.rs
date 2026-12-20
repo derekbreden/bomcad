@@ -343,11 +343,7 @@ pub fn write_check(
     ws: &BooksWorkspace,
     req: impl Into<WriteCheckV2Request>,
 ) -> ErpResult<CheckRecord> {
-    write_check_v2(ws, req.into())
-}
-
-/// Concrete-typed v2 entry point supporting unified AP bill payment + Check Register + Voucher PDF.
-pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResult<CheckRecord> {
+    let req: WriteCheckV2Request = req.into();
     ws.post_events(|| prepare_check(ws, &req))
 }
 

@@ -141,6 +141,171 @@ pub trait EventStore: Send + Sync {
     }
 }
 
+/// Non-mutating staging overlay around an [`EventStore`] so multi-step domain operations
+/// (PO receipts + stock movements + GR/IR journals, work-order kits/confirmations/completions
+/// + costing journals, MES quality gates) collect all resulting events in memory and commit
+/// them in a single atomic [`EventStore::append_expected_all`] batch on the backing store.
+pub struct StagingEventStore<'a> {
+    backing: &'a dyn EventStore,
+    staged: std::sync::Mutex<Vec<EventEnvelope>>,
+    expected: std::sync::Mutex<BTreeMap<(String, String), u64>>,
+}
+
+impl<'a> StagingEventStore<'a> {
+    pub fn new(backing: &'a dyn EventStore) -> Self {
+        Self {
+            backing,
+            staged: std::sync::Mutex::new(Vec::new()),
+            expected: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Record an optimistic-concurrency precondition against the backing store for `commit`.
+    pub fn record_expected(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        backing_version: u64,
+    ) -> ErpResult<()> {
+        let mut exp = self
+            .expected
+            .lock()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        exp.entry((aggregate_type.to_string(), aggregate_id.to_string()))
+            .or_insert(backing_version);
+        Ok(())
+    }
+
+    pub fn into_staged(self) -> ErpResult<Vec<EventEnvelope>> {
+        self.staged
+            .into_inner()
+            .map_err(|e| ErpError::Storage(e.to_string()))
+    }
+
+    /// Atomically flush every staged event to the backing store, checking all recorded
+    /// stream preconditions together in one [`EventStore::append_expected_all`] call.
+    pub fn commit(self) -> ErpResult<Vec<EventEnvelope>> {
+        let staged = self
+            .staged
+            .into_inner()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        let expected = self
+            .expected
+            .into_inner()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        if staged.is_empty() {
+            return Ok(Vec::new());
+        }
+        let checks: Vec<(&str, &str, u64)> = expected
+            .iter()
+            .map(|((kind, id), ver)| (kind.as_str(), id.as_str(), *ver))
+            .collect();
+        self.backing.append_expected_all(&checks, &staged)
+    }
+}
+
+impl EventStore for StagingEventStore<'_> {
+    fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
+        let mut g = self
+            .staged
+            .lock()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        g.extend(events.iter().cloned());
+        Ok(events.to_vec())
+    }
+
+    fn append_expected(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        expected_version: u64,
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        self.append_expected_all(&[(aggregate_type, aggregate_id, expected_version)], events)
+    }
+
+    fn append_expected_all(
+        &self,
+        expected: &[(&str, &str, u64)],
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        let mut g = self
+            .staged
+            .lock()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        let mut exp_map = self
+            .expected
+            .lock()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        for &(kind, id, exp_ver) in expected {
+            let backing_count = self
+                .backing
+                .query(&EventFilter {
+                    aggregate_type: Some(kind.to_string()),
+                    aggregate_id: Some(id.to_string()),
+                    ..Default::default()
+                })?
+                .len() as u64;
+            let staged_count = g
+                .iter()
+                .filter(|e| e.aggregate_type == kind && e.aggregate_id == id)
+                .count() as u64;
+            let actual = backing_count + staged_count;
+            if actual != exp_ver {
+                return Err(ErpError::ConcurrencyConflict {
+                    aggregate: format!("{kind}:{id}"),
+                    expected: exp_ver,
+                    actual,
+                });
+            }
+            exp_map
+                .entry((kind.to_string(), id.to_string()))
+                .or_insert(backing_count);
+        }
+        g.extend(events.iter().cloned());
+        Ok(events.to_vec())
+    }
+
+    fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
+        let mut out = self.backing.query(filter)?;
+        let g = self
+            .staged
+            .lock()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        for ev in g.iter() {
+            if filter.matches(ev) {
+                out.push(ev.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    fn get(&self, id: EventId) -> ErpResult<Option<EventEnvelope>> {
+        if let Some(ev) = self.backing.get(id)? {
+            return Ok(Some(ev));
+        }
+        let g = self
+            .staged
+            .lock()
+            .map_err(|e| ErpError::Storage(e.to_string()))?;
+        Ok(g.iter().find(|e| e.id == id).cloned())
+    }
+
+    fn latest_seq(&self) -> ErpResult<u64> {
+        self.backing.latest_seq()
+    }
+
+    fn save_checkpoint(&self, _cp: &Checkpoint) -> ErpResult<()> {
+        Err(ErpError::Storage(
+            "StagingEventStore does not support save_checkpoint".into(),
+        ))
+    }
+
+    fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>> {
+        self.backing.latest_checkpoint(company)
+    }
+}
+
 // ============================================================================
 // 1. InMemoryEventStore (Fast branchable what-if simulations & unit tests)
 // ============================================================================

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bomcad_books::{
     ActionSignOff, BooksWorkspace, CreateInvoiceV3Request, ImportStatementOptionsRequest,
     InvoiceLineV2, PaymentLinkRequest as BooksPaymentLinkRequest, ProcessorPayoutRequest,
-    RawStatementLine, RecordCustomerPaymentV2Request, StatementFormat, create_customer_invoice_v3,
+    RawStatementLine, RecordCustomerPaymentV2Request, StatementFormat, create_customer_invoice,
     create_payment_link as books_create_payment_link, import_statement_with_options,
     list_customer_invoices, record_customer_payment, record_processor_payout, small_biz_accounts,
 };
@@ -518,7 +518,7 @@ fn ingest_commerce_orders_into_books(
             .customer_email
             .clone()
             .unwrap_or_else(|| format!("{provider}-customer"));
-        let res = create_customer_invoice_v3(
+        let res = create_customer_invoice(
             ws,
             CreateInvoiceV3Request {
                 invoice_id: inv_id.clone(),

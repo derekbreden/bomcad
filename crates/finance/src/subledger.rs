@@ -2049,7 +2049,12 @@ impl FinanceEngine {
         actor: &Actor,
         receipt: &ArReceiptRequest,
     ) -> ErpResult<(SubledgerSettlementPosting, Vec<EventEnvelope>)> {
-        Authorizer::check(actor, Permission::PostJournal, &receipt.company, None)?;
+        Authorizer::check_any(
+            actor,
+            &[Permission::PostJournal, Permission::CollectPayment],
+            &receipt.company,
+            None,
+        )?;
         if receipt.receipt_id.trim().is_empty() {
             return Err(ErpError::Validation("receipt_id must not be empty".into()));
         }
@@ -2488,7 +2493,15 @@ impl FinanceEngine {
         amount: Decimal,
         apply_date: NaiveDate,
     ) -> ErpResult<EventId> {
-        Authorizer::check(actor, Permission::PostJournal, company, None)?;
+        match kind {
+            SubledgerKind::Ar => Authorizer::check_any(
+                actor,
+                &[Permission::PostJournal, Permission::CollectPayment],
+                company,
+                None,
+            )?,
+            SubledgerKind::Ap => Authorizer::check(actor, Permission::PostJournal, company, None)?,
+        }
         self.validate_entry_period_writable(
             store,
             actor,

@@ -6,10 +6,9 @@
 //! and deterministic replay from any [`EventStore`] (including [`bomcad_erp_core::JsonlSqliteStore`]).
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 
 use bomcad_erp_core::{
-    Actor, Checkpoint, CompanyCode, ErpError, ErpResult, EventEnvelope, EventFilter, EventId,
+    Actor, CompanyCode, ErpError, ErpResult, EventEnvelope, EventFilter,
     EventStore, LotId, PartId, PlantId, Qty, Revision, SerialNo,
 };
 use bomcad_field::AsBuiltComponent;
@@ -226,79 +225,7 @@ fn plant_stream_id(company: &CompanyCode, plant: &PlantId) -> String {
     format!("mes_plant:{company}:{plant}")
 }
 
-/// Non-mutating staging wrapper around an [`EventStore`] used by
-/// [`MesEngine::record_station_measurement`] so `qm.inspection_recorded` and `ncr.opened`
-/// are captured without mutating the backing store and committed atomically in the same
-/// `append_expected` batch as the `mes.*` QA gate/occupancy events.
-struct StagingEventStore<'a> {
-    backing: &'a dyn EventStore,
-    staged: Mutex<Vec<EventEnvelope>>,
-}
-
-impl<'a> StagingEventStore<'a> {
-    fn new(backing: &'a dyn EventStore) -> Self {
-        Self {
-            backing,
-            staged: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn into_staged(self) -> ErpResult<Vec<EventEnvelope>> {
-        self.staged
-            .into_inner()
-            .map_err(|e| ErpError::Storage(e.to_string()))
-    }
-}
-
-impl EventStore for StagingEventStore<'_> {
-    fn append(&self, events: &[EventEnvelope]) -> ErpResult<Vec<EventEnvelope>> {
-        let mut g = self
-            .staged
-            .lock()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
-        g.extend(events.iter().cloned());
-        Ok(events.to_vec())
-    }
-
-    fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
-        let mut out = self.backing.query(filter)?;
-        let g = self
-            .staged
-            .lock()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
-        for ev in g.iter() {
-            if filter.matches(ev) {
-                out.push(ev.clone());
-            }
-        }
-        Ok(out)
-    }
-
-    fn get(&self, id: EventId) -> ErpResult<Option<EventEnvelope>> {
-        if let Some(ev) = self.backing.get(id)? {
-            return Ok(Some(ev));
-        }
-        let g = self
-            .staged
-            .lock()
-            .map_err(|e| ErpError::Storage(e.to_string()))?;
-        Ok(g.iter().find(|e| e.id == id).cloned())
-    }
-
-    fn latest_seq(&self) -> ErpResult<u64> {
-        self.backing.latest_seq()
-    }
-
-    fn save_checkpoint(&self, _cp: &Checkpoint) -> ErpResult<()> {
-        Err(ErpError::Storage(
-            "StagingEventStore does not support save_checkpoint".into(),
-        ))
-    }
-
-    fn latest_checkpoint(&self, company: &CompanyCode) -> ErpResult<Option<Checkpoint>> {
-        self.backing.latest_checkpoint(company)
-    }
-}
+use bomcad_erp_core::StagingEventStore;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MrbGateDecisionPayload {

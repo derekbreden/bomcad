@@ -16,6 +16,7 @@ pub enum Role {
     WarehouseOperator,
     ShopFloorOperator,
     SalesRep,
+    Cashier,
     Accountant,
     QualityInspector,
     Auditor,
@@ -32,6 +33,7 @@ impl Role {
         Role::WarehouseOperator,
         Role::ShopFloorOperator,
         Role::SalesRep,
+        Role::Cashier,
         Role::Accountant,
         Role::QualityInspector,
         Role::Auditor,
@@ -51,6 +53,9 @@ pub enum Permission {
     ApproveEco,
     ReleaseProduction,
     PostInvoice,
+    /// Collect customer payments at the counter or against open AR invoices without granting
+    /// general ledger journal, period-close, or financial export privileges.
+    CollectPayment,
     ConfigureQuote,
     WriteSales,
     /// Engineering master data: Parts/Items, BOMs, Routings, Revisions, CAD/PDM.
@@ -85,6 +90,7 @@ impl fmt::Display for Permission {
             Self::ApproveEco => "approve_eco",
             Self::ReleaseProduction => "release_production",
             Self::PostInvoice => "post_invoice",
+            Self::CollectPayment => "collect_payment",
             Self::ConfigureQuote => "configure_quote",
             Self::WriteSales => "write_sales",
             Self::EditEngineeringMaster => "edit_engineering_master",
@@ -115,6 +121,7 @@ impl Role {
                 ApproveEco,
                 ReleaseProduction,
                 PostInvoice,
+                CollectPayment,
                 ConfigureQuote,
                 WriteSales,
                 EditEngineeringMaster,
@@ -159,12 +166,21 @@ impl Role {
                 WriteSales,
                 PostInvoice,
             ],
+            Role::Cashier => &[
+                ReadAll,
+                WriteDraft,
+                WriteSales,
+                PostStock,
+                PostInvoice,
+                CollectPayment,
+            ],
             Role::Accountant => &[
                 ReadAll,
                 WriteDraft,
                 PostJournal,
                 ClosePeriod,
                 PostInvoice,
+                CollectPayment,
                 WriteSales,
                 ManageFinanceMaster,
                 ExportFinancials,
@@ -296,6 +312,8 @@ pub struct CapabilityMap {
     pub can_write_sales: bool,
     pub can_configure_quote: bool,
     pub can_post_invoice: bool,
+    #[serde(default)]
+    pub can_collect_payment: bool,
     pub can_post_journal: bool,
     pub can_close_period: bool,
     pub can_export_financials: bool,
@@ -357,6 +375,7 @@ pub fn capabilities_for_actor(actor: &Actor, is_agent: bool) -> CapabilityMap {
         can_write_sales: human_has(Permission::WriteSales),
         can_configure_quote: has(Permission::ConfigureQuote),
         can_post_invoice: human_has(Permission::PostInvoice),
+        can_collect_payment: human_has(Permission::CollectPayment),
         can_post_journal,
         can_close_period: human_has(Permission::ClosePeriod),
         can_export_financials: human_has(Permission::ExportFinancials),
@@ -479,5 +498,21 @@ mod tests {
         let auditor = capabilities_for_actor(&actor_with(Role::Auditor), false);
         assert!(auditor.can_read_all && auditor.can_export_financials);
         assert!(!auditor.can_write_draft && !auditor.can_post_journal && !auditor.can_post_stock);
+
+        let cashier = capabilities_for_actor(&actor_with(Role::Cashier), false);
+        assert!(
+            cashier.can_write_sales
+                && cashier.can_post_stock
+                && cashier.can_post_invoice
+                && cashier.can_collect_payment
+        );
+        assert!(
+            !cashier.can_post_journal
+                && !cashier.can_close_period
+                && !cashier.can_manage_finance_master
+                && !cashier.can_export_financials
+                && !cashier.can_download_backup
+                && !cashier.can_manage_members
+        );
     }
 }

@@ -290,9 +290,32 @@ impl App {
         principal: &AuthenticatedPrincipal,
         archive_bytes: &[u8],
     ) -> ErpResult<InPlaceRestoreReport> {
-        self.inner
-            .tenants
-            .restore_tenant_in_place(&principal.tenant_slug, archive_bytes)
+        self.inner.tenants.restore_tenant_in_place_verified(
+            &principal.tenant_slug,
+            archive_bytes,
+            |staged_sqlite| {
+                let staged_db = Arc::new(TenantDb::open(staged_sqlite)?);
+                let reports = bomcad_books::verify_all_companies_in_db(&staged_db)?;
+                let mut failures = Vec::new();
+                for report in reports {
+                    if !report.passed {
+                        for check in report.checks.into_iter().filter(|c| !c.passed) {
+                            failures.push(format!(
+                                "{}/{}: {}",
+                                report.company_code, check.id, check.summary
+                            ));
+                        }
+                    }
+                }
+                if !failures.is_empty() {
+                    return Err(ErpError::Validation(format!(
+                        "backup failed ledger verification before restore: {}",
+                        failures.join("; ")
+                    )));
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Computes a combined balance sheet across pre-authorized tenant vaults using read-only

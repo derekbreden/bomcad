@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use bomcad_erp_core::{
-    CompanyCode, ErpResult, EventEnvelope, EventFilter, EventId, EventStore, FiscalPeriod,
-    JournalEntry, PeriodStatus, apply_period_event, is_period_event_aggregate,
+    AccountCode, CompanyCode, ErpResult, EventEnvelope, EventFilter, EventId, EventStore,
+    FiscalPeriod, JournalEntry, PeriodStatus, apply_period_event, is_period_event_aggregate,
     is_period_transition_event, period_closing_range,
 };
 use bomcad_ledger::StockLedger;
@@ -77,6 +77,8 @@ pub struct WorkspaceVerificationReport {
     pub latest_seq: u64,
     pub closed_periods: Vec<String>,
     pub audit_digest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_chain_hash: Option<String>,
     pub checks: Vec<VerificationCheck>,
 }
 
@@ -87,6 +89,20 @@ struct StoredCheckpointRow {
     cutoff_event_id: String,
     state_hash: String,
     state_json: String,
+}
+
+/// Verifies every known company inside `db` in read-only mode (falling back to the default
+/// resolved company when `db` has no recorded companies yet).
+pub fn verify_all_companies_in_db(db: &Arc<TenantDb>) -> ErpResult<Vec<WorkspaceVerificationReport>> {
+    let known = db.known_companies()?;
+    if known.is_empty() {
+        return Ok(vec![verify_tenant_db(db, None)?]);
+    }
+    let mut reports = Vec::with_capacity(known.len());
+    for company in known {
+        reports.push(verify_tenant_db(db, Some(&company))?);
+    }
+    Ok(reports)
 }
 
 /// Verifies a company inside `db` in read-only mode. When `company` is omitted, uses the
@@ -121,14 +137,28 @@ pub fn verify_workspace(ws: &BooksWorkspace) -> ErpResult<WorkspaceVerificationR
 
     let checkpoints = load_company_checkpoints(ws.store(), company)?;
 
+    let (chain_check, chain_head) = check_event_hash_chain(ws.store());
     let journal_check = check_journals(&events);
-    let trial_balance_check = check_trial_balance(ws, &currency);
+    let tb_as_of = events
+        .iter()
+        .filter(|ev| ev.event_type == "journal.posted")
+        .filter_map(|ev| {
+            ev.payload
+                .get("posting_date")
+                .and_then(|v| v.as_str())
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        })
+        .max()
+        .unwrap_or_else(|| Utc::now().date_naive());
+    let trial_balance_check = check_trial_balance(ws, &currency, tb_as_of);
     let (periods_check, closed_periods) = check_closed_periods(&events, &checkpoints);
     let inventory_check = check_inventory(company, &events, &currency);
-    let deposits_check = check_deposits(ws, &events, &currency);
+    let deposits_check = check_deposits(ws, &events, &currency, tb_as_of);
     let subledgers_check = check_subledgers(ws, &currency);
 
+    let accounts = crate::accounts::load_accounts_catalog(ws)?;
     let checks = vec![
+        chain_check,
         journal_check,
         trial_balance_check,
         periods_check,
@@ -143,7 +173,9 @@ pub fn verify_workspace(ws: &BooksWorkspace) -> ErpResult<WorkspaceVerificationR
         currency: &currency,
         event_count,
         latest_seq,
+        chain_head: &chain_head,
         closed_periods: &closed_periods,
+        accounts: &accounts,
         events: &events,
         checkpoints: &checkpoints,
         checks: &checks,
@@ -160,6 +192,11 @@ pub fn verify_workspace(ws: &BooksWorkspace) -> ErpResult<WorkspaceVerificationR
         latest_seq,
         closed_periods,
         audit_digest_sha256,
+        head_chain_hash: if chain_head.is_empty() {
+            None
+        } else {
+            Some(chain_head)
+        },
         checks,
     })
 }
@@ -221,6 +258,45 @@ fn load_company_checkpoints(
     })
 }
 
+fn check_event_hash_chain(db: &TenantDb) -> (VerificationCheck, String) {
+    match db.verify_event_hash_chain() {
+        Ok(res) => {
+            let passed = res.issues.is_empty();
+            let count = res.verified_events;
+            let summary = if !passed {
+                format!("{} hash-chain mismatch(es) detected in event log", res.issues.len())
+            } else if count == 0 {
+                "No events recorded yet".to_string()
+            } else {
+                let short: String = res.head_hash.chars().take(12).collect();
+                format!("All {count} event(s) linked cleanly (head {short}...)")
+            };
+            (
+                VerificationCheck {
+                    id: "event_chain".to_string(),
+                    label: "Event hash chain".to_string(),
+                    passed,
+                    summary,
+                    count,
+                    issues: res.issues,
+                },
+                res.head_hash,
+            )
+        }
+        Err(err) => (
+            VerificationCheck {
+                id: "event_chain".to_string(),
+                label: "Event hash chain".to_string(),
+                passed: false,
+                summary: "Event hash chain check failed".to_string(),
+                count: 0,
+                issues: vec![err.to_string()],
+            },
+            String::new(),
+        ),
+    }
+}
+
 fn check_journals(events: &[EventEnvelope]) -> VerificationCheck {
     let mut count = 0usize;
     let mut issues = Vec::new();
@@ -276,7 +352,11 @@ fn check_journals(events: &[EventEnvelope]) -> VerificationCheck {
     }
 }
 
-fn check_trial_balance(ws: &BooksWorkspace, currency: &str) -> VerificationCheck {
+fn check_trial_balance(
+    ws: &BooksWorkspace,
+    currency: &str,
+    as_of: NaiveDate,
+) -> VerificationCheck {
     let engine = match build_finance_engine(ws) {
         Ok(engine) => engine,
         Err(err) => {
@@ -291,7 +371,7 @@ fn check_trial_balance(ws: &BooksWorkspace, currency: &str) -> VerificationCheck
         }
     };
 
-    match engine.trial_balance(ws.store(), ws.company(), NaiveDate::MAX) {
+    match engine.trial_balance(ws.store(), ws.company(), as_of) {
         Ok(tb) => {
             let mut issues = Vec::new();
             if !tb.is_balanced || tb.total_debits != tb.total_credits {
@@ -352,9 +432,12 @@ fn check_closed_periods(
     let mut states: BTreeMap<String, PeriodStatus> = BTreeMap::new();
     let mut event_ids: BTreeSet<EventId> = BTreeSet::new();
 
+    let mut event_seq_by_id: BTreeMap<EventId, u64> = BTreeMap::new();
+
     for ev in events {
         event_ids.insert(ev.id);
         let seq = ev.seq.unwrap_or(0);
+        event_seq_by_id.insert(ev.id, seq);
         if is_period_event_aggregate(&ev.aggregate_type)
             && is_period_transition_event(&ev.event_type)
         {
@@ -387,24 +470,28 @@ fn check_closed_periods(
 
     for cp in checkpoints {
         let period_key = format!("{:04}-{:02}", cp.period_year, cp.period_num);
+        let mut parsed_state: Option<serde_json::Value> = None;
         match serde_json::from_str::<serde_json::Value>(&cp.state_json) {
-            Ok(parsed) => match serde_json::to_vec(&parsed) {
-                Ok(canonical) => {
-                    let recomputed = sha256_hex(&canonical);
-                    if recomputed != cp.state_hash {
-                        let stored_short: String = cp.state_hash.chars().take(12).collect();
-                        let actual_short: String = recomputed.chars().take(12).collect();
+            Ok(parsed) => {
+                match serde_json::to_vec(&parsed) {
+                    Ok(canonical) => {
+                        let recomputed = sha256_hex(&canonical);
+                        if recomputed != cp.state_hash {
+                            let stored_short: String = cp.state_hash.chars().take(12).collect();
+                            let actual_short: String = recomputed.chars().take(12).collect();
+                            issues.push(format!(
+                                "Period {period_key} checkpoint hash mismatch (stored {stored_short}..., recomputed {actual_short}...)"
+                            ));
+                        }
+                    }
+                    Err(err) => {
                         issues.push(format!(
-                            "Period {period_key} checkpoint hash mismatch (stored {stored_short}..., recomputed {actual_short}...)"
+                            "Period {period_key} checkpoint could not be canonicalized: {err}"
                         ));
                     }
                 }
-                Err(err) => {
-                    issues.push(format!(
-                        "Period {period_key} checkpoint could not be canonicalized: {err}"
-                    ));
-                }
-            },
+                parsed_state = Some(parsed);
+            }
             Err(err) => {
                 issues.push(format!("Period {period_key} checkpoint JSON is invalid: {err}"));
             }
@@ -412,7 +499,73 @@ fn check_closed_periods(
 
         match uuid::Uuid::parse_str(&cp.cutoff_event_id) {
             Ok(uid) => {
-                if !event_ids.contains(&EventId(uid)) {
+                if let Some(&cutoff_seq) = event_seq_by_id.get(&EventId(uid)) {
+                    // Replay journals through cutoff_seq and period end to detect balanced edits to closed history.
+                    if let Some(state_val) = parsed_state
+                        && let Ok(fp) = FiscalPeriod::new(cp.period_year, cp.period_num)
+                        && let Ok(period_end) = bomcad_finance::period_end_date(fp)
+                    {
+                        let mut replayed_dr = Decimal::ZERO;
+                        let mut replayed_cr = Decimal::ZERO;
+                        let mut replayed_nets: BTreeMap<String, Decimal> = BTreeMap::new();
+                        for ev in events {
+                            if ev.seq.unwrap_or(0) > cutoff_seq {
+                                break;
+                            }
+                            if ev.event_type == "journal.posted"
+                                && let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload.clone())
+                                && je.posting_date <= period_end
+                            {
+                                for line in &je.lines {
+                                    replayed_dr += line.functional_debit;
+                                    replayed_cr += line.functional_credit;
+                                    *replayed_nets
+                                        .entry(line.account.as_str().to_string())
+                                        .or_insert(Decimal::ZERO) +=
+                                        line.functional_debit - line.functional_credit;
+                                }
+                            }
+                        }
+                        if let Some(stored_dr) = state_val
+                            .get("total_debits")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<Decimal>().ok())
+                            && stored_dr != replayed_dr
+                        {
+                            issues.push(format!(
+                                "Period {period_key} checkpoint debits ({stored_dr}) disagree with replayed journal history ({replayed_dr})"
+                            ));
+                        }
+                        if let Some(stored_cr) = state_val
+                            .get("total_credits")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<Decimal>().ok())
+                            && stored_cr != replayed_cr
+                        {
+                            issues.push(format!(
+                                "Period {period_key} checkpoint credits ({stored_cr}) disagree with replayed journal history ({replayed_cr})"
+                            ));
+                        }
+                        if let Some(stored_accts) =
+                            state_val.get("account_balances").and_then(|v| v.as_object())
+                        {
+                            for (code, raw_net) in stored_accts {
+                                if let Some(stored_net) = raw_net
+                                    .as_str()
+                                    .and_then(|s| s.parse::<Decimal>().ok())
+                                {
+                                    let actual_net =
+                                        replayed_nets.get(code).copied().unwrap_or(Decimal::ZERO);
+                                    if stored_net != actual_net {
+                                        issues.push(format!(
+                                            "Period {period_key} checkpoint account '{code}' balance ({stored_net}) disagrees with replayed history ({actual_net})"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
                     issues.push(format!(
                         "Period {period_key} checkpoint references missing cutoff event {}",
                         cp.cutoff_event_id
@@ -544,6 +697,7 @@ fn check_deposits(
     ws: &BooksWorkspace,
     events: &[EventEnvelope],
     currency: &str,
+    as_of: NaiveDate,
 ) -> VerificationCheck {
     let mut issues = Vec::new();
     for ev in events {
@@ -585,6 +739,20 @@ fn check_deposits(
                     ));
                 }
                 remaining_total += dep.remaining_amount;
+            }
+            if let Ok(engine) = build_finance_engine(ws)
+                && let Ok(tb) = engine.trial_balance(ws.store(), ws.company(), as_of)
+            {
+                let gl_deferred =
+                    -tb.account_debit_minus_credit(bomcad_erp_core::accounts::DEFERRED_REVENUE);
+                if gl_deferred != remaining_total {
+                    issues.push(format!(
+                        "Customer deposit subledger ({} {currency}) differs from GL 2400 Deferred Revenue ({} {currency}) by {} {currency}",
+                        fmt_money_grouped(remaining_total),
+                        fmt_money_grouped(gl_deferred),
+                        fmt_money_grouped(remaining_total - gl_deferred)
+                    ));
+                }
             }
             let passed = issues.is_empty();
             let count = deposits.len();
@@ -689,7 +857,9 @@ struct DigestInput<'a> {
     currency: &'a str,
     event_count: u64,
     latest_seq: u64,
+    chain_head: &'a str,
     closed_periods: &'a [String],
+    accounts: &'a BTreeMap<AccountCode, crate::accounts::BooksAccount>,
     events: &'a [EventEnvelope],
     checkpoints: &'a [StoredCheckpointRow],
     checks: &'a [VerificationCheck],
@@ -709,13 +879,42 @@ fn compute_audit_digest(input: &DigestInput<'_>) -> String {
     feed(&mut hasher, "currency", input.currency.as_bytes());
     feed(&mut hasher, "event_count", &input.event_count.to_be_bytes());
     feed(&mut hasher, "latest_seq", &input.latest_seq.to_be_bytes());
+    feed(&mut hasher, "chain_head", input.chain_head.as_bytes());
     for period in input.closed_periods {
         feed(&mut hasher, "closed_period", period.as_bytes());
+    }
+    for (code, acct) in input.accounts {
+        feed(&mut hasher, "acct_code", code.as_str().as_bytes());
+        feed(&mut hasher, "acct_name", acct.name.as_bytes());
+        feed(
+            &mut hasher,
+            "acct_type",
+            format!("{:?}", acct.account_type).as_bytes(),
+        );
+        feed(&mut hasher, "acct_role", format!("{:?}", acct.role).as_bytes());
+        feed(&mut hasher, "acct_active", &[u8::from(acct.active)]);
+        feed(
+            &mut hasher,
+            "acct_parent",
+            acct.parent_code.as_ref().map_or("", AccountCode::as_str).as_bytes(),
+        );
+        feed(
+            &mut hasher,
+            "acct_tax_line",
+            acct.tax_line_hint.as_deref().unwrap_or("").as_bytes(),
+        );
     }
     for ev in input.events {
         let seq = ev.seq.unwrap_or(0);
         feed(&mut hasher, "ev_seq", &seq.to_be_bytes());
         feed(&mut hasher, "ev_id", ev.id.to_string().as_bytes());
+        feed(&mut hasher, "ev_actor", ev.actor_id.as_bytes());
+        feed(&mut hasher, "ev_writer", ev.writer_id.as_bytes());
+        feed(
+            &mut hasher,
+            "ev_occurred_at",
+            ev.occurred_at.to_rfc3339().as_bytes(),
+        );
         feed(&mut hasher, "ev_type", ev.event_type.as_bytes());
         feed(&mut hasher, "ev_agg", ev.aggregate_id.as_bytes());
         if let Ok(payload_bytes) = serde_json::to_vec(&ev.payload) {
@@ -855,7 +1054,7 @@ mod tests {
         assert_eq!(first.company_code, "SHOP");
         assert_eq!(first.company_name, "Maple Bike Shop");
         assert_eq!(first.closed_periods, vec!["2026-01"]);
-        assert_eq!(first.checks.len(), 6);
+        assert_eq!(first.checks.len(), 7);
         assert!(first.checks.iter().all(|c| c.passed));
         assert_eq!(first.audit_digest_sha256.len(), 64);
         assert_eq!(first.audit_digest_sha256, second.audit_digest_sha256);
@@ -1020,5 +1219,53 @@ mod tests {
         let dep = report.checks.iter().find(|c| c.id == "deposits").unwrap();
         assert!(!dep.passed);
         assert!(dep.issues.iter().any(|m| m.contains("exceed original deposit")));
+    }
+
+    #[test]
+    fn detects_balanced_open_period_payload_tamper_via_event_hash_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = testing::books(dir.path(), testing::company("SHOP", "Maple Bike Shop")).unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-1".into(),
+                date: d(2026, 3, 1),
+                memo: "Original opening memo".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: Decimal::new(50000, 2),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: Decimal::new(50000, 2),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        assert!(verify_workspace(&ws).unwrap().passed);
+
+        // Alter only the memo text inside an open unclosed period so every balance still ties.
+        ws.store()
+            .with_writer_tx(|tx| {
+                tx.execute(
+                    "UPDATE events SET payload_json = REPLACE(payload_json, 'Original opening memo', 'Altered memo') WHERE event_type = 'journal.posted'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let report = verify_workspace(&ws).unwrap();
+        assert!(!report.passed);
+        let chain = report.checks.iter().find(|c| c.id == "event_chain").unwrap();
+        assert!(!chain.passed);
+        assert!(chain.issues.iter().any(|m| m.contains("hash mismatch")));
     }
 }

@@ -1575,8 +1575,8 @@ mod tests {
             )
             .unwrap();
 
-            // Record Friday visits: 1..=42 Completed (#1 also gets $25 leaf haul-off add-on!),
-            // #43 SkippedRain, #44 SkippedLockedGate!
+            // Record Friday visits: 1..=42 Completed (#1 also gets $25 leaf haul-off add-on),
+            // #43 SkippedRain, #44 SkippedLockedGate.
             let status = match i {
                 43 => VisitStatus::SkippedRain,
                 44 => VisitStatus::SkippedLockedGate,
@@ -1618,7 +1618,7 @@ mod tests {
         assert_eq!(list_recurring_routes(&ws).unwrap().len(), 44);
         assert_eq!(list_route_visits(&ws).unwrap().len(), 44);
 
-        // ONE-CLICK FRIDAY BATCH INVOICING: ALL 42 completed accounts posted in ONE atomic sign-off!
+        // Friday batch invoicing: all 42 completed accounts posted in one atomic sign-off.
         let batch_req = BatchInvoicingRequest {
             batch_id: "FRI-2026-06-12".into(),
             mode: BatchInvoicingMode::CompletedVisits,
@@ -1646,29 +1646,29 @@ mod tests {
         //   Tax @ 7%: 29 * round(65 * 0.07 = 4.55) + round(90 * 0.07 = 6.30) = 131.95 + 6.30 = 138.25
         // - 12 commercial @ $120 = $1,440.00 subtotal (4310)
         //   Tax @ 5.5%: 12 * round(120 * 0.055 = 6.60) = 79.20
-        // Total subtotal = $3,415.00, Total tax = $217.45, Grand total = $3,632.45!
+        // Total subtotal = $3,415.00, Total tax = $217.45, Grand total = $3,632.45.
         assert_eq!(batch.total_subtotal, dec("3415.00"));
         assert_eq!(batch.total_tax, dec("217.45"));
         assert_eq!(batch.total_grand_total, dec("3632.45"));
 
-        // Verify idempotent replay posts ZERO duplicate invoices!
+        // Verify idempotent replay posts no duplicate invoices.
         let replay = run_batch_invoicing(&ws, batch_req).unwrap();
         assert!(replay.idempotent_replay);
         assert_eq!(replay.invoice_count, 42);
 
-        // Verify ALL 42 invoices appear in canonical `list_customer_invoices` and reconcile 100% to GL 1200!
+        // Verify all 42 invoices appear in canonical `list_customer_invoices` and reconcile 100% to GL 1200.
         let inv_report = list_customer_invoices(&ws, d(2026, 6, 30)).unwrap();
         assert_eq!(inv_report.invoices.len(), 42);
         assert!(inv_report.reconciles_to_gl);
         assert_eq!(inv_report.gl_ar_balance, dec("3632.45"));
 
-        // Verify Revenue split cleanly across 4300 ($1,975) and 4310 ($1,440), plus Tax Payable 2200 ($217.45)!
+        // Verify Revenue split cleanly across 4300 ($1,975) and 4310 ($1,440), plus Tax Payable 2200 ($217.45).
         let accts = list_accounts(&ws, d(2026, 6, 30)).unwrap();
         assert_eq!(accts.iter().find(|a| a.code.as_str() == "4300").unwrap().balance, dec("1975.00"));
         assert_eq!(accts.iter().find(|a| a.code.as_str() == "4310").unwrap().balance, dec("1440.00"));
         assert_eq!(accts.iter().find(|a| a.code.as_str() == "2200").unwrap().balance, dec("217.45"));
 
-        // Record a direct expense ($15.00 dump fee tagged to PROP-001 via write_check!)
+        // Record a direct expense ($15.00 dump fee tagged to PROP-001 via write_check).
         write_check(
             &ws,
             WriteCheckRequest {
@@ -1695,7 +1695,7 @@ mod tests {
         .unwrap();
 
         // Job profitability report: PROP-001 has $90 revenue ($65 + $25), $15 direct dump fee,
-        // $17.50 crew cost (30 min @ $35/hr), $2.80 mileage (4 mi @ $0.70/mi) -> $54.70 gross profit!
+        // $17.50 crew cost (30 min @ $35/hr), $2.80 mileage (4 mi @ $0.70/mi) -> $54.70 gross profit.
         let prof = job_profitability_report(&ws, d(2026, 6, 1), d(2026, 6, 30)).unwrap();
         assert_eq!(prof.total_revenue, dec("3415.00"));
         assert_eq!(prof.total_direct_expenses, dec("15.00"));
@@ -1710,7 +1710,7 @@ mod tests {
         assert_eq!(p1.mileage_cost, dec("2.80"));
         assert_eq!(p1.gross_profit, dec("54.70"));
 
-        // Also test `batch_invoice_recurring_due` advancing next_due_date by +7 days cleanly!
+        // Also test `batch_invoice_recurring_due` advancing next_due_date by +7 days cleanly.
         let rec_batch = batch_invoice_recurring_due(
             &ws,
             BatchInvoicingRequest {

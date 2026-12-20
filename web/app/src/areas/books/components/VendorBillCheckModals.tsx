@@ -110,6 +110,8 @@ export function NewVendorBillModal({
   const [receiptLine, setReceiptLine] = useState<{ account_code: string; amount: string } | null>(null);
   const [receiptVendor, setReceiptVendor] = useState("");
   const [description, setDescription] = useState("");
+  const [billCurrency, setBillCurrency] = useState("USD");
+  const [fxRate, setFxRate] = useState("1");
   const [finalReceiptMatch, setFinalReceiptMatch] = useState(false);
   const [invoiceFile, setInvoiceFile] = useState<File | null>(null);
   const [datesEdited, setDatesEdited] = useState({date: false, due: false});
@@ -151,6 +153,8 @@ export function NewVendorBillModal({
       setReceiptLine(null);
       setReceiptVendor("");
       setDescription("");
+      setBillCurrency("USD");
+      setFxRate("1");
       setFinalReceiptMatch(false);
       setLines([{id: "bl-1", account_code: defaultExpenseAccount, amount: "0.00", memo: "", enterprise: ""}]);
     }
@@ -217,6 +221,9 @@ export function NewVendorBillModal({
       printed_reference: printedRef.trim() || billId.trim(),
       ...(receiptId.trim() ? { receipt_id: receiptId.trim() } : {}),
       description: description.trim() || `Vendor bill from ${vendorName.trim() || "vendor"}`,
+      ...(billCurrency !== "USD"
+        ? { currency: billCurrency, fx_rate_to_functional: fxRate.trim() }
+        : {}),
       lines: cleanedLines,
       final_receipt_match: finalReceiptMatch,
     };
@@ -273,7 +280,7 @@ export function NewVendorBillModal({
             disabled={submitting}
             data-testid="submit-vendor-bill-btn"
           >
-            {submitting ? "Posting Bill…" : `Post Bill (${formatMoney(totalAmount)})`}
+            {submitting ? "Posting Bill…" : `Post Bill (${formatMoney(totalAmount, billCurrency)})`}
           </button>
         </>
       }
@@ -323,6 +330,41 @@ export function NewVendorBillModal({
                 }}
               />
             </div>
+            <div className="field">
+              <label htmlFor="vb-currency">Currency</label>
+              <select
+                id="vb-currency"
+                className="input mono"
+                value={billCurrency}
+                onChange={(e) => {
+                  setBillCurrency(e.target.value);
+                  if (e.target.value === "USD") setFxRate("1");
+                }}
+              >
+                <option value="USD">USD</option>
+                <option value="EUR">EUR</option>
+                <option value="GBP">GBP</option>
+                <option value="CAD">CAD</option>
+                <option value="MXN">MXN</option>
+                <option value="JPY">JPY</option>
+                <option value="CHF">CHF</option>
+              </select>
+            </div>
+            {billCurrency !== "USD" && (
+              <div className="field">
+                <label htmlFor="vb-fx-rate">FX Rate to USD</label>
+                <input
+                  id="vb-fx-rate"
+                  type="text"
+                  inputMode="decimal"
+                  className="input mono"
+                  placeholder="e.g. 1.10"
+                  value={fxRate}
+                  onChange={(e) => setFxRate(e.target.value)}
+                  required
+                />
+              </div>
+            )}
           </div>
 
           <ContactPickerField
@@ -438,7 +480,7 @@ export function NewVendorBillModal({
                     />
                   </div>
                   <div className="field">
-                    <label htmlFor={`vb-amt-${idx}`}>Amount ($)</label>
+                    <label htmlFor={`vb-amt-${idx}`}>Amount ({billCurrency})</label>
                     <input
                       id={`vb-amt-${idx}`}
                       className="input mono num"
@@ -501,7 +543,14 @@ export function NewVendorBillModal({
 export interface PayBillModalProps {
   open: boolean;
   onClose: () => void;
-  bill: { id: string; vendor: string; vendorId?: string; amount: string } | null;
+  bill: {
+    id: string;
+    vendor: string;
+    vendorId?: string;
+    amount: string;
+    currency?: string;
+    fxRateToFunctional?: string;
+  } | null;
 }
 
 export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
@@ -510,16 +559,21 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
   const [paymentId, setPaymentId] = useState("");
   const [date, setDate] = useState(todayIsoDate);
   const [amount, setAmount] = useState("0.00");
+  const [fxRate, setFxRate] = useState("1");
   const accounts = usePostingAccounts(open);
   const [payFromAccount, setPayFromAccount] = useState("1100");
   const [reference, setReference] = useState("");
   const [submitting, setSubmitting] = useState(false);
+
+  const billCurrency = (bill?.currency || "USD").toUpperCase();
+  const isForeignBill = billCurrency !== "USD";
 
   useEffect(() => {
     if (!open || !bill) return;
     setPaymentId(`APPAY-${bill.id}-${Date.now().toString().slice(-4)}`);
     setDate(todayIsoDate());
     setAmount(parseDecimal(bill.amount).toFixed(2));
+    setFxRate(bill.fxRateToFunctional && parseDecimal(bill.fxRateToFunctional) > 0 ? bill.fxRateToFunctional : "1");
     setReference(`Bill payment ${bill.vendor}`);
   }, [open, bill]);
 
@@ -531,6 +585,11 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
     const amtNum = parseDecimal(amount);
     if (amtNum <= 0) {
       pushToast({ tone: "warn", title: "Payment amount must be positive" });
+      return;
+    }
+
+    if (isForeignBill && parseDecimal(fxRate) <= 0) {
+      pushToast({ tone: "warn", title: `FX rate to USD must be positive for ${billCurrency} payments` });
       return;
     }
 
@@ -548,6 +607,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
         ...(bill.vendorId ? { vendor_id: bill.vendorId } : {}),
         date,
         amount: amtNum.toFixed(2),
+        ...(isForeignBill ? { currency: billCurrency, fx_rate_to_functional: fxRate.trim() } : {}),
         pay_from_account: payFromAccount,
         reference: reference.trim(),
       });
@@ -575,7 +635,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
       open={open && Boolean(bill)}
       onClose={onClose}
       title="Pay bill"
-      subtitle={bill ? `${bill.vendor} · ${formatMoney(bill.amount)}` : undefined}
+      subtitle={bill ? `${bill.vendor} · ${formatMoney(bill.amount, billCurrency)}` : undefined}
       width="sm"
       testId="pay-bill-drawer"
       footer={
@@ -589,7 +649,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
             className="btn btn-primary"
             disabled={submitting}
           >
-            {submitting ? "Posting Payment…" : `Pay ${formatMoney(amount)}`}
+            {submitting ? "Posting Payment…" : `Pay ${formatMoney(amount, billCurrency)}`}
           </button>
         </>
       }
@@ -611,7 +671,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
           />
         </div>
         <div className="field">
-          <label htmlFor="pb-amt">Amount ($)</label>
+          <label htmlFor="pb-amt">Amount ({billCurrency})</label>
           <input
             id="pb-amt"
             className="input mono num"
@@ -620,6 +680,21 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
             required
           />
         </div>
+        {isForeignBill && (
+          <div className="field">
+            <label htmlFor="pb-fx-rate">Settlement FX Rate ({billCurrency} → USD)</label>
+            <input
+              id="pb-fx-rate"
+              type="text"
+              inputMode="decimal"
+              className="input mono"
+              placeholder="e.g. 1.12"
+              value={fxRate}
+              onChange={(e) => setFxRate(e.target.value)}
+              required
+            />
+          </div>
+        )}
         <div className="field">
           <label htmlFor="pb-acct">Pay from</label>
           <PostingAccountSelect id="pb-acct" accounts={accounts} roles={paymentRoles}

@@ -1,0 +1,27 @@
+!ACCNT	NAME	ACCNTTYPE	ACCNUM
+ACCNT	Checking	BANK	1100
+ACCNT	Accounts Receivable	AR	1200
+ACCNT	Inventory Asset	OCASSET	1300
+ACCNT	Accounts Payable	AP	2100
+ACCNT	Owner Equity	EQUITY	3000
+ACCNT	Shop Sales	INC	4000
+ACCNT	Parts Expense	EXP	6100
+ACCNT	Shop Rent	EXP	6200
+!TRNS	TRNSID	TRNSTYPE	DATE	ACCNT	NAME	AMOUNT	DOCNUM	MEMO
+!SPL	SPLID	TRNSTYPE	DATE	ACCNT	NAME	AMOUNT	DOCNUM	MEMO
+!ENDTRNS
+TRNS	1001	GENERAL JOURNAL	01/02/2026	Checking		25000.00	OPEN-1	Opening cash balance
+SPL	1002	GENERAL JOURNAL	01/02/2026	Owner Equity		-25000.00	OPEN-1	Opening owner equity
+ENDTRNS
+TRNS	1003	BILL	01/10/2026	Accounts Payable	QBP Distributors	-1240.50	BILL-441	Tubes and chains restock
+SPL	1004	BILL	01/10/2026	Parts Expense	QBP Distributors	1240.50	BILL-441	Tubes and chains restock
+ENDTRNS
+TRNS	1005	CHECK	01/15/2026	Checking	Main Street Properties	-1850.00	1042	January shop rent
+SPL	1006	CHECK	01/15/2026	Shop Rent	Main Street Properties	1850.00	1042	January shop rent
+ENDTRNS
+TRNS	1007	INVOICE	01/18/2026	Accounts Receivable	Riverside Courier Co	640.00	INV-201	Fleet tune-up and brake pads
+SPL	1008	INVOICE	01/18/2026	Shop Sales	Riverside Courier Co	-640.00	INV-201	Fleet tune-up and brake pads
+ENDTRNS
+TRNS	1009	PAYMENT	01/22/2026	Checking	Riverside Courier Co	640.00	PMT-201	Payment on INV-201
+SPL	1010	PAYMENT	01/22/2026	Accounts Receivable	Riverside Courier Co	-640.00	PMT-201	Payment on INV-201
+ENDTRNS

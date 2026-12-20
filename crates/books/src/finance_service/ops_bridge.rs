@@ -52,6 +52,13 @@ pub fn execute_books_op(
             | "books.export.accountant_zip"
     );
     let is_read = is_read_only_books_op(op_trimmed) || is_extra_read_op;
+    let is_counter_receipt_return = matches!(
+        op_trimmed,
+        "books.invoices.credit" | "books.invoice.credit"
+    ) && params
+        .get("source_receipt_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
     let write_perms: Option<&[Permission]> = if is_sensitive_export_op || is_read {
         None
     } else if matches!(
@@ -62,6 +69,13 @@ pub fn execute_books_op(
             | "books.period.lock_year"
     ) {
         Some(&[Permission::ClosePeriod])
+    } else if is_counter_receipt_return {
+        Some(&[
+            Permission::CollectPayment,
+            Permission::PostJournal,
+            Permission::ManageFinanceMaster,
+            Permission::Admin,
+        ])
     } else if matches!(
         op_trimmed,
         "books.invoices.credit" | "books.invoice.credit" | "books.invoices.apply_credit"
@@ -71,6 +85,11 @@ pub fn execute_books_op(
             Permission::ManageFinanceMaster,
             Permission::Admin,
         ])
+    } else if matches!(
+        op_trimmed,
+        "books.counter.sale" | "books.payments.collect"
+    ) {
+        Some(&[Permission::CollectPayment, Permission::PostJournal])
     } else if matches!(
         op_trimmed,
         "books.invoices.create"

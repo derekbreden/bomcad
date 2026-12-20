@@ -113,6 +113,7 @@ pub fn parse_member_role(raw: &str) -> Result<Role, MemberError> {
             Ok(Role::ShopFloorOperator)
         }
         "sales" | "sales_rep" => Ok(Role::SalesRep),
+        "cashier" | "counter_clerk" | "clerk" => Ok(Role::Cashier),
         "accountant" | "finance" | "controller" => Ok(Role::Accountant),
         "quality" | "qa" | "quality_inspector" => Ok(Role::QualityInspector),
         "viewer" | "auditor" | "read_only" => Ok(Role::Auditor),
@@ -158,6 +159,7 @@ pub fn format_friendly_role(role: Role) -> &'static str {
         Role::Buyer => "buyer",
         Role::Accountant => "accountant",
         Role::SalesRep => "sales_rep",
+        Role::Cashier => "cashier",
         Role::ShopFloorOperator => "operator",
         Role::WarehouseOperator => "warehouse_operator",
         Role::Auditor => "viewer",

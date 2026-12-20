@@ -135,7 +135,7 @@ MUTANTS: list[Mutant] = [
     ),
     Mutant(
         name="books_banking_skip_batch_sum_check",
-        rel_path="crates/books/src/banking.rs",
+        rel_path="crates/books/src/banking/matching.rs",
         target="    if receipt_total != expected_deposit {\n        return Err(ErpError::Validation(format!(\n            \"selected {} undeposited receipts total {}",
         replacement="    if false {\n        return Err(ErpError::Validation(format!(\n            \"selected {} undeposited receipts total {}",
         test_cmd=("cargo", "test", "--locked", "-p", "bomcad-books", "--test", "banking_and_period_differential"),
@@ -186,9 +186,18 @@ def main() -> None:
             for reg in set(ROOT.glob("crates/**/*.proptest-regressions")) - before_reg:
                 reg.unlink(missing_ok=True)
 
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        compile_err = (
+            proc.returncode != 0
+            and ("error[E" in combined or "could not compile `" in combined)
+            and "test result: FAILED" not in combined
+        )
         if proc.returncode == 0:
             survived.append(m.name)
             print(f"SURVIVED {m.name} ({m.rel_path})")
+        elif compile_err:
+            unmatched.append(f"{m.name} (compile error, not test kill)")
+            print(f"COMPILE  {m.name} ({m.rel_path})")
         else:
             print(f"KILLED   {m.name}")
 

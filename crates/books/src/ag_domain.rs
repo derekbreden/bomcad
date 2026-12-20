@@ -3134,7 +3134,7 @@ mod tests {
         .unwrap();
         assert_eq!(red.total_cash_received, dec("1500.00"));
 
-        // 3. USDA CCC Commodity Loan (LoanLiability -> zero Schedule F income on origination) + Repayment w/ Marketing Loan Gain!
+        // 3. USDA CCC Commodity Loan (LoanLiability -> zero Schedule F income on origination) + repayment with Marketing Loan Gain.
         let ccc = record_ccc_loan(
             &ws,
             RecordCccLoanRequest {
@@ -3165,7 +3165,7 @@ mod tests {
                 date: d(2026, 12, 20),
                 settlement_kind: CccSettlementKind::CashRepayment,
                 principal_retired: dec("11000.00"),
-                cash_paid_or_received: dec("10200.00"), // PCP < loan rate => $800 Marketing Loan Gain!
+                cash_paid_or_received: dec("10200.00"), // PCP < loan rate => $800 Marketing Loan Gain
                 interest_paid: dec("75.00"),
                 bank_account: "1100".into(),
                 notes: "Repaid at Posted County Price".into(),

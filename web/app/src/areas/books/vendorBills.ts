@@ -5,6 +5,8 @@ export interface RichBillRow extends DemoVendorBill {
   internalId?: string;
   description?: string;
   vendorId?: string;
+  currency?: string;
+  fxRateToFunctional?: string;
   openAmount: string;
   form1099Type?: string;
   lineAccounts?: string[];
@@ -36,6 +38,11 @@ export function extractLiveBills(raw: unknown): RichBillRow[] | null {
       internalId: typeof b.internal_bill_id === "string" ? b.internal_bill_id : undefined,
       description: typeof b.description === "string" ? b.description : undefined,
       vendorId: typeof b.vendor_id === "string" ? b.vendor_id : undefined,
+      currency: typeof b.currency === "string" && b.currency ? b.currency : undefined,
+      fxRateToFunctional:
+        typeof b.fx_rate_to_functional === "string" && b.fx_rate_to_functional
+          ? b.fx_rate_to_functional
+          : undefined,
       vendor: String(b.vendor_name ?? b.vendor_id ?? "Vendor"),
       billDate: String(b.date ?? ""),
       dueDate: String(b.due_date ?? ""),

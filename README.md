@@ -15,7 +15,7 @@ These tools open in your browser without an account. For your stock, books, crew
 | **[BOM](https://bomcad.com/bom/)** | Count inventory, plan purchases and builds, cost an assembly or study the impact of a change. |
 | **[CAD](https://bomcad.com/cad/)** | Open a model, measure a clearance, inspect drawings and review a CNC program. |
 | **[Shop](https://bomcad.com/shop/)** | Run today’s bench across concurrent operations, release transfer batches, log downtime reasons and track live OEE and job margin. |
-| **[Books](https://bomcad.com/books/)** | Record checks and bills, reconcile statements and prepare reports. Bring in QuickBooks or PcMars records. |
+| **[Books](https://bomcad.com/books/)** | Double-entry Cash & Accrual GL, multi-currency AP/AR & FX revaluation, concurrent **Counter Sale** till (`Role::Cashier`, split cash/card/store-credit tender, last-item reservations, receipt PDFs, partial returns), checks and bills, bank CSV/OFX reconciliation, US sales tax, payroll register import (Form 941 & Form 943/H-2A), 1099-NEC/MISC IRIS, MACRS/§179 fixed assets, CPA collaboration (`Role::Auditor`/`Role::Accountant`, Schedule F/C/1120-S `.zip` packages, round-trip adjusting entries), and QuickBooks/PcMars import + `.IIF` export. |
 | **[Tickets](https://bomcad.com/tickets/)** | Dispatch crews, track a software release, review a capital request or follow a support ticket through delivery. |
 | **[Sales](https://bomcad.com/sales/)** | Price a quote, accept an order, check availability, split a delivery and follow it through shipment. |
 
@@ -40,6 +40,28 @@ bomcad serve --workspace ./my-workspace
 - Or create your own company immediately and import **QuickBooks** (`.IIF` / CSV / QBO JSON), a local **CAD project folder**, or a read-only **SAP HANA** sandbox snapshot.
 
 Every company tenant lives in its own isolated open-file SQLite WAL database (`<workspace>/.bomcad/tenants/<slug>/workspace.sqlite`). Zero financial or PII data is ever written into tracked CAD Git repositories.
+
+## Verify & Audit (5-Minute Evaluation)
+
+Bomcad's core accounting, inventory, reservation, settlement, period-lock, shop-floor, and payroll/sales-tax invariants live in a zero-dependency Rust kernel ([`crates/erp-kernel`](crates/erp-kernel/src/lib.rs)) verified under `verus --no-cheating` (249 verification conditions) alongside 6 Lean 4 models (87 theorems), migration-v5 SHA-256 hash-chained SQLite event logs, fail-closed backup verification, and 9 randomized `proptest` fuzzers. Read [`proofs/TRUST.md`](proofs/TRUST.md) for the full guarantee matrix and explicit out-of-scope limits, or run the checks directly:
+
+```sh
+# Print the binary's machine-readable trust-boundary manifest
+bomcad verify --manifest
+
+# Run formal Verus + Lean 4 proofs and anti-theater production wiring audit (~7s)
+python3 scripts/verify_kernel.py
+
+# Dry-run or commit a QuickBooks Desktop (.IIF) import, then run 7-check live verification
+bomcad migrate quickbooks ./company.iif --tenant acme --root ./workspace --commit
+bomcad verify ./workspace/.bomcad/tenants/acme/workspace.sqlite --json
+
+# Import a bank CSV/OFX statement, export a CPA ZIP package, import CPA adjustments, or export portable QuickBooks IIF
+bomcad books import-bank ./statement.csv --tenant acme --root ./workspace
+bomcad books export-cpa ./cpa-2026.zip --tenant acme --root ./workspace --from 2026-01-01 --to 2026-12-31
+bomcad books import-cpa-adjustments ./adjustments.csv --tenant acme --root ./workspace
+bomcad books export-iif ./export.iif --tenant acme --root ./workspace
+```
 
 ### Try the 3D CAD sample
 

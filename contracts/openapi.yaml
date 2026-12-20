@@ -645,6 +645,8 @@ components:
           type: boolean
         can_close_period:
           type: boolean
+        can_collect_payment:
+          type: boolean
         can_configure_quote:
           type: boolean
         can_create_draft_po:
@@ -711,6 +713,7 @@ components:
         - can_write_sales
         - can_configure_quote
         - can_post_invoice
+        - can_collect_payment
         - can_post_journal
         - can_close_period
         - can_export_financials
@@ -5876,6 +5879,7 @@ components:
         - warehouse_operator
         - shop_floor_operator
         - sales_rep
+        - cashier
         - accountant
         - quality_inspector
         - auditor
@@ -7505,6 +7509,10 @@ components:
           format: uint64
           minimum: 0
           type: integer
+        head_chain_hash:
+          anyOf:
+            - type: string
+            - type: "null"
         latest_seq:
           format: uint64
           minimum: 0
@@ -7524,6 +7532,7 @@ components:
         - latest_seq
         - closed_periods
         - audit_digest_sha256
+        - head_chain_hash
         - checks
       type: object
   securitySchemes:

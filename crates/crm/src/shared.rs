@@ -36,6 +36,7 @@ pub(crate) fn format_role_label(role: Role) -> &'static str {
         Role::Buyer => "buyer",
         Role::Accountant => "accountant",
         Role::SalesRep => "sales_rep",
+        Role::Cashier => "cashier",
         Role::ShopFloorOperator => "operator",
         Role::WarehouseOperator => "warehouse_operator",
         Role::Auditor => "viewer",

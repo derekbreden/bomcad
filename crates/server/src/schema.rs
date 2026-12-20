@@ -494,7 +494,7 @@ impl<T: ApiSchema> ApiSchema for BTreeMap<String, T> {
 
 impl_enum_schema!(Role, "Role", [
     "admin", "engineer", "buyer", "planner", "warehouse_operator", "shop_floor_operator",
-    "sales_rep", "accountant", "quality_inspector", "auditor", "agent"
+    "sales_rep", "cashier", "accountant", "quality_inspector", "auditor", "agent"
 ]);
 
 impl_enum_schema!(AuthMethod, "AuthMethod", [
@@ -510,7 +510,8 @@ impl ApiSchema for CapabilityMap {
                 "can_manage_procurement", "can_manage_finance_master", "can_manage_quality",
                 "can_post_stock", "can_release_production", "can_approve_po", "can_approve_eco",
                 "can_review_eco", "can_write_sales", "can_configure_quote", "can_post_invoice",
-                "can_post_journal", "can_close_period", "can_export_financials",
+                "can_collect_payment", "can_post_journal", "can_close_period",
+                "can_export_financials",
                 "can_download_backup", "can_restore_backup", "can_manage_members",
                 "can_manage_agents", "can_manage_credit_and_blocks", "can_create_draft_po",
                 "can_create_requisition",
@@ -758,5 +759,6 @@ impl_object_schema!(WorkspaceVerificationReport, "WorkspaceVerificationReport", 
     "latest_seq": u64,
     "closed_periods": Vec<String>,
     "audit_digest_sha256": String,
+    "head_chain_hash": Option<String>,
     "checks": Vec<VerificationCheck>,
 });

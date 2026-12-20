@@ -274,7 +274,7 @@ impl NormalizedPayrollRun {
         Ok(lines)
     }
 
-    /// Converts into a [`PayrollRegisterImportV2Request`] ready for `bomcad_books::import_payroll_register_v2`,
+    /// Converts into a [`PayrollRegisterImportV2Request`] ready for `bomcad_books::import_payroll_register`,
     /// preserving agricultural Form 943 flags, filing form selection, and H-2A line metadata.
     pub fn to_books_import_request(
         &self,

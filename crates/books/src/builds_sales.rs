@@ -35,7 +35,7 @@ use crate::accounts::{
     small_biz_accounts,
 };
 use crate::purchasing::company_party_info;
-use crate::tax_payroll::{BoundedUsTaxV2Request, calculate_bounded_us_tax_v2};
+use crate::tax_payroll::{BoundedUsTaxV2Request, calculate_bounded_us_tax};
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc,
     de_decimal_flex, de_opt_decimal_flex, round_ccy,
@@ -939,29 +939,13 @@ struct InvoiceMetaPayload {
 
 /// Posts a customer invoice into canonical `bomcad-finance` AR (`1200`), per-line Revenue
 /// (`4000`/`4300`/custom), negative deduction expense accounts (e.g. grain drying/storage/checkoff),
-/// and Sales Tax Payable (`2200`). Accepts v1, v2, v3, or v4 requests (`ship_to_*`, 50-state tax
-/// auto-calculation, marketplace facilitator flag, deposit credit application, and direct payment
-/// link persistence).
+/// and Sales Tax Payable (`2200`), supporting destination tax auto-calculation, marketplace
+/// facilitator flags, deposit credit application, and direct payment links.
 pub fn create_customer_invoice(
     ws: &BooksWorkspace,
     req: impl Into<CreateInvoiceV4Request>,
 ) -> ErpResult<BooksInvoice> {
-    create_customer_invoice_v4(ws, req.into())
-}
-
-/// Backwards-compatible v3 entry point delegating to [`create_customer_invoice_v4`].
-pub fn create_customer_invoice_v3(
-    ws: &BooksWorkspace,
-    req: CreateInvoiceV3Request,
-) -> ErpResult<BooksInvoice> {
-    create_customer_invoice_v4(ws, req.into())
-}
-
-/// Concrete v4 entry point for JSON/FFI dispatchers supporting `deposit_credit_applied`.
-pub fn create_customer_invoice_v4(
-    ws: &BooksWorkspace,
-    req: CreateInvoiceV4Request,
-) -> ErpResult<BooksInvoice> {
+    let req: CreateInvoiceV4Request = req.into();
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.invoices.create")?;
@@ -1344,7 +1328,7 @@ fn prepare_invoice(
         && let Some(ref st) = ship_to_state
         && subtotal > Decimal::ZERO
     {
-        let quote = calculate_bounded_us_tax_v2(
+        let quote = calculate_bounded_us_tax(
             ws,
             BoundedUsTaxV2Request {
                 date: req.date,
@@ -2750,7 +2734,7 @@ pub fn record_processor_payout(
         }
     }
 
-    // All validation passed. Stage clearing journal (if any) + payout journal in memory — ZERO writes yet!
+    // Validation passed; stage clearing journal (if any) and payout journal in memory before writing.
     let engine = build_finance_engine(ws)?;
     let mut je_ids: Vec<String> = Vec::new();
     let mut batch: Vec<EventEnvelope> = Vec::new();
@@ -3192,8 +3176,8 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Invoice V3 with ship-to NE (auto 50-state tax) + persisted live HTTPS payment link!
-        let inv_ne = create_customer_invoice_v3(
+        // 1. Invoice with ship-to NE (auto 50-state tax) and persisted live HTTPS payment link.
+        let inv_ne = create_customer_invoice(
             &ws,
             CreateInvoiceV3Request {
                 invoice_id: "INV-NE-001".into(),
@@ -3240,8 +3224,8 @@ mod tests {
             Some("https://checkout.stripe.com/c/pay/cs_live_123456")
         );
 
-        // Marketplace facilitator invoice -> $0.00 seller sales tax payable!
-        let inv_mkt = create_customer_invoice_v3(
+        // Marketplace facilitator invoice -> $0.00 seller sales tax payable.
+        let inv_mkt = create_customer_invoice(
             &ws,
             CreateInvoiceV3Request {
                 invoice_id: "INV-AMZ-001".into(),
@@ -3354,14 +3338,14 @@ mod tests {
         assert_eq!(rma.status, "warranty_exchange");
         assert_eq!(rma.grand_total, Decimal::ZERO);
 
-        // Verify 5620 Warranty & RMA Expense absorbed $80 replacement cost AND StockLedger reconciles 0.00!
+        // Verify 5620 Warranty & RMA Expense absorbed $80 replacement cost and StockLedger reconciles 0.00.
         let stock = list_stock(&ws, d(2026, 6, 30)).unwrap();
         assert!(stock.reconciles_to_gl, "StockLedger must reconcile to GL 0.00 after warranty RMA exchange");
         let engine = build_finance_engine(&ws).unwrap();
         let tb = engine.trial_balance(ws.store(), ws.company(), d(2026, 6, 30)).unwrap();
         assert_eq!(tb.account_debit_minus_credit("5620"), dec("80.00"));
 
-        // 3. 2400 Deferred Revenue: record $600 customer deposit -> recognize $200 to revenue -> apply $400 to invoice -> guard over-application!
+        // 3. 2400 Deferred Revenue: record $600 customer deposit -> recognize $200 to revenue -> apply $400 to invoice -> guard over-application.
         let dep = record_customer_deposit(
             &ws,
             RecordCustomerDepositRequest {
@@ -3400,7 +3384,7 @@ mod tests {
         assert_eq!(dep2.remaining_amount, dec("400.00"));
         assert_eq!(dep2.status, "partially_recognized");
 
-        // Over-application guard MUST reject $450 when only $400 remains!
+        // Over-application guard rejects $450 when only $400 remains.
         assert!(
             recognize_customer_deposit(
                 &ws,
@@ -3524,7 +3508,7 @@ mod tests {
         .into();
         req.deposit_credit_applied = Some(dec("250.00"));
 
-        let inv = create_customer_invoice_v4(&ws, req).unwrap();
+        let inv = create_customer_invoice(&ws, req).unwrap();
         assert_eq!(inv.grand_total, dec("1000.00"));
         assert_eq!(inv.deposit_credit_applied, dec("250.00"));
         assert_eq!(inv.amount_paid, dec("250.00"));

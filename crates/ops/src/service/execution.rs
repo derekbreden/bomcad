@@ -533,7 +533,7 @@ fn collect_remaining_wo_issue_targets(
 
 #[allow(clippy::too_many_arguments)]
 fn post_wo_issue_movements(
-    db: &TenantDb,
+    store: &dyn bomcad_erp_core::EventStore,
     ops: &crate::engine::OpsEngine,
     caller: OpsCaller<'_>,
     policy: &LedgerPolicy,
@@ -544,7 +544,7 @@ fn post_wo_issue_movements(
     reason: &str,
     targets: &[PlannedIssueTarget],
 ) -> OpsServiceResult<PostedIssueBatch> {
-    let ledger = StockLedger::project(db, &order.company)?;
+    let ledger = StockLedger::project(store, &order.company)?;
     let materials = MaterialPlan::new(Some(ops), &ledger, policy);
     let mut budgets = BTreeMap::new();
     let mut shelves = plant_shelves(&ledger, &order.plant);
@@ -630,7 +630,7 @@ fn post_wo_issue_movements(
                 dest_inventory_class: None,
                 target_layer_id: None,
             };
-            let posted = LedgerService::post_movement(db, caller.actor, policy, mvt)?;
+            let posted = LedgerService::post_movement(store, caller.actor, policy, mvt)?;
             stock_event_ids.push(posted.stock_event_id);
             total_line_amt += posted.total_value.amount;
             if let Some(je) = posted.journal_entry {
@@ -801,8 +801,17 @@ pub fn kit_work_order(
         .require_released("issuing components")
         .map_err(OpsServiceError::Validation)?;
 
+    let wo_version = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("wo".to_string()),
+            aggregate_id: Some(wo_id_str.to_string()),
+            ..Default::default()
+        })?
+        .len() as u64;
+    let staging = bomcad_erp_core::StagingEventStore::new(db);
     let batch = post_wo_issue_movements(
-        db,
+        &staging,
         &ops,
         caller,
         &policy,
@@ -816,16 +825,20 @@ pub fn kit_work_order(
 
     let final_order = if !batch.kit_lines_for_ops.is_empty() {
         let out = ops.issue_kit(
-            db,
+            &staging,
             caller.actor,
             &wo_id,
             issue_date,
             Some(batch.kit_lines_for_ops),
         )?;
+        staging.record_expected("wo", wo_id_str, wo_version)?;
+        staging.commit()?;
         sync_wo_to_master(db, &ops, &out.order);
         sync_master_wo_issued(db, wo_id_str, &pre_master_issued, &batch.issued_by_part)?;
         out.order
     } else {
+        staging.record_expected("wo", wo_id_str, wo_version)?;
+        staging.commit()?;
         let issued_val: Decimal = batch
             .ledger_jes
             .iter()
@@ -1265,8 +1278,17 @@ pub fn confirm_work_order(
     let confirmed_at = parse_date_opt(req.confirmed_at.as_deref(), "confirmed_at")?
         .unwrap_or_else(|| Utc::now().date_naive());
 
+    let wo_version = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("wo".to_string()),
+            aggregate_id: Some(wo_id_str.to_string()),
+            ..Default::default()
+        })?
+        .len() as u64;
+    let staging = bomcad_erp_core::StagingEventStore::new(db);
     let out = ops.confirm_operation(
-        db,
+        &staging,
         caller.actor,
         &wo_id,
         OperationConfirmationInput {
@@ -1285,12 +1307,14 @@ pub fn confirm_work_order(
     )?;
 
     append_journal_entries_to_db(
-        db,
+        &staging,
         &caller.actor.id,
         "ops-confirm",
         Some(&out.order.plant),
         &out.journal_entries,
     )?;
+    staging.record_expected("wo", &wo_id_str, wo_version)?;
+    staging.commit()?;
     sync_wo_to_master(db, &ops, &out.order);
 
     Ok(OpsOutcome::with_event(

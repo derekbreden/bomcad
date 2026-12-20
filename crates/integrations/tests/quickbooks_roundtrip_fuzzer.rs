@@ -1,0 +1,1140 @@
+//! Messy QuickBooks migration, CPA exit round-trip, multi-currency FX, payroll atomicity,
+//! month-end close, and backup-restore verification tests plus randomized proptest fuzzer.
+
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+
+use bomcad_books::assets_loans::{
+    DepreciationMethod, DepreciationTaxRegime, LoanKind, LoanRecord, PaymentFrequency,
+    PostDepreciationRunV2Request, RegisterFixedAssetV2Request, amortization_schedule,
+    preview_depreciation, register_fixed_asset,
+};
+use bomcad_books::builds_sales::list_customer_invoices;
+use bomcad_books::export_zip::build_accountant_zip_bytes_extended;
+use bomcad_books::purchasing::{
+    PayBillV2Request, RecordBillV2Request, list_vendor_bills, pay_vendor_bill, record_vendor_bill,
+};
+use bomcad_books::reports::{CloseMonthRequest, close_month, financial_statements};
+use bomcad_books::tax_payroll::{
+    PayrollLineV2Input, PayrollRegisterImportV2Request, import_payroll_register,
+};
+use bomcad_books::types::{AccountingBasis, ActionSignOff};
+use bomcad_books::verify::verify_tenant_db;
+use bomcad_books::workspace::BooksWorkspace;
+use bomcad_erp_core::{CompanyCode, Currency, EventFilter, EventStore, Role};
+use bomcad_integrations::migrate::{
+    QuickBooksFormat, QuickBooksImportOptions, QuickBooksImporter,
+};
+use bomcad_master::{BusinessProfile, MasterStore};
+use bomcad_platform_db::{TenantDb, TenantRegistry};
+use chrono::NaiveDate;
+use proptest::prelude::*;
+use rust_decimal::Decimal;
+use sha2::{Digest, Sha256};
+
+fn dec(s: &str) -> Decimal {
+    s.parse().expect("valid decimal")
+}
+
+fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(y, m, day).expect("valid date")
+}
+
+fn owner() -> ActionSignOff {
+    ActionSignOff {
+        confirmed: true,
+        actor_id: Some("owner-1".to_string()),
+        display_name: Some("Shop Owner".to_string()),
+        role: Some("admin".to_string()),
+    }
+}
+
+fn sample_iif() -> &'static str {
+    concat!(
+        "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n",
+        "ACCNT\tChecking\tBANK\t1100\n",
+        "ACCNT\tAccounts Receivable\tAR\t1200\n",
+        "ACCNT\tInventory Asset\tOCASSET\t1300\n",
+        "ACCNT\tAccounts Payable\tAP\t2100\n",
+        "ACCNT\tOwner Equity\tEQUITY\t3000\n",
+        "ACCNT\tShop Sales\tINC\t4000\n",
+        "ACCNT\tParts Expense\tEXP\t6100\n",
+        "ACCNT\tShop Rent\tEXP\t6200\n",
+        "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!ENDTRNS\n",
+        "TRNS\t1001\tGENERAL JOURNAL\t01/02/2026\tChecking\t\t25000.00\tOPEN-1\tOpening cash balance\n",
+        "SPL\t1002\tGENERAL JOURNAL\t01/02/2026\tOwner Equity\t\t-25000.00\tOPEN-1\tOpening owner equity\n",
+        "ENDTRNS\n",
+        "TRNS\t1003\tBILL\t01/10/2026\tAccounts Payable\tQBP Distributors\t-1240.50\tBILL-441\tTubes and chains restock\n",
+        "SPL\t1004\tBILL\t01/10/2026\tParts Expense\tQBP Distributors\t1240.50\tBILL-441\tTubes and chains restock\n",
+        "ENDTRNS\n",
+        "TRNS\t1005\tCHECK\t01/15/2026\tChecking\tMain Street Properties\t-1850.00\t1042\tJanuary shop rent\n",
+        "SPL\t1006\tCHECK\t01/15/2026\tShop Rent\tMain Street Properties\t1850.00\t1042\tJanuary shop rent\n",
+        "ENDTRNS\n",
+        "TRNS\t1007\tINVOICE\t01/18/2026\tAccounts Receivable\tRiverside Courier Co\t640.00\tINV-201\tFleet tune-up and brake pads\n",
+        "SPL\t1008\tINVOICE\t01/18/2026\tShop Sales\tRiverside Courier Co\t-640.00\tINV-201\tFleet tune-up and brake pads\n",
+        "ENDTRNS\n",
+        "TRNS\t1009\tPAYMENT\t01/22/2026\tChecking\tRiverside Courier Co\t640.00\tPMT-201\tPayment on INV-201\n",
+        "SPL\t1010\tPAYMENT\t01/22/2026\tAccounts Receivable\tRiverside Courier Co\t-640.00\tPMT-201\tPayment on INV-201\n",
+        "ENDTRNS\n",
+    )
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+fn unzip_all(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("valid zip");
+    let mut out = BTreeMap::new();
+    for i in 0..archive.len() {
+        let mut f = archive.by_index(i).expect("zip entry");
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).expect("read entry");
+        out.insert(f.name().to_string(), buf);
+    }
+    out
+}
+
+fn assert_cpa_zip_manifest_valid(zip_bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let files = unzip_all(zip_bytes);
+    let manifest_bytes = files
+        .get("manifest.json")
+        .expect("CPA ZIP must contain manifest.json");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(manifest_bytes).expect("valid manifest.json");
+    let entries = manifest["files_sha256"]
+        .as_object()
+        .expect("manifest files_sha256 object");
+    assert!(!entries.is_empty());
+    for (name, expected_val) in entries {
+        let expected_sha = expected_val.as_str().expect("sha256");
+        let content = files
+            .get(name)
+            .unwrap_or_else(|| panic!("missing manifest file {name}"));
+        assert_eq!(
+            sha256_hex(content),
+            expected_sha,
+            "manifest hash mismatch for {name}"
+        );
+    }
+    files
+}
+
+#[test]
+fn quickbooks_sample_iif_roundtrip_verifies_cash_pnl_tax_hints_conflict_guard_and_atomicity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).expect("open db"));
+    let company = CompanyCode::new("US01");
+    let opts = QuickBooksImportOptions {
+        company: company.clone(),
+        currency: Currency::USD,
+        as_of_date: d(2026, 1, 31),
+        actor_id: "owner-1".to_string(),
+        format: QuickBooksFormat::Iif,
+        commit: true,
+        expected_tb: None,
+    };
+
+    // 1. Commit sample IIF: balanced, tied out, INV-201 settled by PMT-201.
+    let report =
+        QuickBooksImporter::import_payload(sample_iif(), &db, &opts).expect("import iif");
+    assert!(report.committed, "{report:?}");
+    assert!(report.balanced, "{report:?}");
+    assert!(report.tied_out_to_source, "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.trial_balance_debits, dec("29370.50"));
+    assert_eq!(report.trial_balance_credits, dec("29370.50"));
+
+    // 2. Live verifier passes 7/7 checks AND reports matching $29,370.50 trial balance.
+    let v1 = verify_tenant_db(&db, Some(&company)).expect("verify");
+    assert!(v1.passed, "verify failed: {v1:?}");
+    assert_eq!(v1.checks.len(), 7);
+    let tb_check = v1.checks.iter().find(|c| c.id == "trial_balance").unwrap();
+    assert!(
+        tb_check.summary.contains("29,370.50"),
+        "verify trial balance summary should match migrate: {}",
+        tb_check.summary
+    );
+
+    // 3. INV-201 is paid ($0 open), BILL-441 is open ($1,240.50), Cash P&L includes $640 revenue.
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        company.clone(),
+        dir.path().join("attachments"),
+        Some(BusinessProfile::SmbGeneral),
+    )
+    .expect("ws");
+    let ar = list_customer_invoices(&ws, d(2026, 1, 31)).expect("ar");
+    assert!(ar.reconciles_to_gl);
+    assert_eq!(ar.total_open_invoices, Decimal::ZERO);
+    let inv201 = ar
+        .invoices
+        .iter()
+        .find(|i| i.invoice_id == "INV-201")
+        .unwrap();
+    assert_eq!(inv201.status, "paid");
+    assert_eq!(inv201.amount_paid, dec("640.00"));
+    assert_eq!(inv201.open_amount, Decimal::ZERO);
+
+    let ap = list_vendor_bills(&ws, d(2026, 1, 31)).expect("ap");
+    assert!(ap.reconciles_to_gl);
+    assert_eq!(ap.total_open_bills, dec("1240.50"));
+
+    let cash_stmts =
+        financial_statements(&ws, d(2026, 1, 1), d(2026, 1, 31), AccountingBasis::Cash)
+            .expect("cash stmts");
+    assert_eq!(cash_stmts.income_statement.total_revenue, dec("640.00"));
+    assert_eq!(cash_stmts.income_statement.net_income, dec("-1210.00"));
+
+    let accrual_stmts =
+        financial_statements(&ws, d(2026, 1, 1), d(2026, 1, 31), AccountingBasis::Accrual)
+            .expect("accrual stmts");
+    assert_eq!(accrual_stmts.income_statement.net_income, dec("-2450.50"));
+
+    // 4. CPA ZIP manifest valid AND 6200 Shop Rent mapped to Schedule C Line 20b (Rent), never Line 10.
+    let cpa = build_accountant_zip_bytes_extended(
+        &ws,
+        d(2026, 1, 1),
+        d(2026, 1, 31),
+        "smb_general",
+        true,
+    )
+    .expect("cpa zip");
+    let files = assert_cpa_zip_manifest_valid(&cpa.zip_bytes);
+    let pnl_cash = String::from_utf8(files["01_profit_and_loss_cash.csv"].clone()).unwrap();
+    assert!(
+        pnl_cash.contains("Schedule C Line 20b (Rent — Business Property)"),
+        "Shop Rent (6200) must map to Rent, not Commissions:\n{pnl_cash}"
+    );
+    assert!(!pnl_cash.contains("Commissions & Fees"));
+    assert!(pnl_cash.contains("640.00"));
+
+    // 5. Idempotent replay keeps audit digest identical, while modified Check 1042 fails closed.
+    let replay =
+        QuickBooksImporter::import_payload(sample_iif(), &db, &opts).expect("replay");
+    assert!(replay.committed);
+    assert_eq!(replay.journals_persisted, 0);
+    let v2 = verify_tenant_db(&db, Some(&company)).expect("verify replay");
+    assert_eq!(v1.audit_digest_sha256, v2.audit_digest_sha256);
+
+    let modified_iif = sample_iif().replace("1850.00", "1950.00");
+    let conflict =
+        QuickBooksImporter::import_payload(&modified_iif, &db, &opts).expect("conflict");
+    assert!(!conflict.committed, "modified re-import must fail closed");
+    assert!(!conflict.tied_out_to_source);
+    assert!(
+        conflict
+            .errors
+            .iter()
+            .any(|e| e.contains("Re-import conflict")),
+        "expected conflict error: {:?}",
+        conflict.errors
+    );
+
+    // 6. Actor-id edit changes audit digest AND fails event hash chain.
+    db.with_writer_tx(|tx| {
+        tx.execute("UPDATE events SET actor_id = 'mallory' WHERE seq = 1", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let v_tampered = verify_tenant_db(&db, Some(&company)).expect("verify tampered");
+    assert!(!v_tampered.passed, "actor_id tamper must fail verify");
+    assert_ne!(v1.audit_digest_sha256, v_tampered.audit_digest_sha256);
+
+    // 7. Simulated mid-import fault rolls back ALL accounts and journals atomically.
+    let fault_dir = tempfile::tempdir().expect("fault dir");
+    let fault_db =
+        Arc::new(TenantDb::open(fault_dir.path().join("workspace.sqlite")).expect("open fault"));
+    fault_db
+        .with_writer_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_ar_inv BEFORE INSERT ON events
+                 WHEN NEW.event_type = 'ar.invoice_posted'
+                 BEGIN SELECT RAISE(ABORT, 'simulated write fault'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let fault_err = QuickBooksImporter::import_payload(sample_iif(), &fault_db, &opts)
+        .expect_err("simulated fault must abort commit");
+    assert!(fault_err.to_string().contains("simulated write fault"));
+    let remaining_events = fault_db.query(&EventFilter::default()).unwrap();
+    assert_eq!(
+        remaining_events.len(),
+        0,
+        "atomic rollback must leave zero partial events"
+    );
+    let remaining_accounts = fault_db
+        .with_reader(|conn| {
+            let exists: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='master_accounts')",
+                [],
+                |r| r.get(0),
+            )?;
+            if exists == 0 {
+                return Ok(0i64);
+            }
+            MasterStore::list_accounts(conn, "US01", true).map(|a| a.len() as i64)
+        })
+        .unwrap();
+    assert_eq!(
+        remaining_accounts, 0,
+        "atomic rollback must leave zero partial accounts"
+    );
+}
+
+#[test]
+fn multi_file_gl_plus_trial_balance_csv_ties_out_without_double_counting() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).expect("open"));
+    let co = CompanyCode::new("US01");
+    let opts = QuickBooksImportOptions {
+        company: co,
+        currency: Currency::USD,
+        as_of_date: d(2026, 1, 31),
+        actor_id: "owner-1".to_string(),
+        format: QuickBooksFormat::Auto,
+        commit: true,
+        expected_tb: None,
+    };
+
+    let coa_csv =
+        "Account,Type,AccNum\nChecking,Bank,1100\nOwner Equity,Equity,3000\nShop Rent,Expense,6200\n";
+    let gl_csv = "Date,Transaction Type,Num,Name,Memo/Description,Account,Debit,Credit\n\
+01/02/2026,Journal Entry,OPEN-1,,Opening cash,Checking,25000.00,\n\
+01/02/2026,Journal Entry,OPEN-1,,Opening equity,Owner Equity,,25000.00\n\
+01/15/2026,Check,1042,Landlord,Jan rent,Shop Rent,1850.00,\n\
+01/15/2026,Check,1042,Landlord,Jan rent,Checking,,1850.00\n";
+    let tb_csv = "Account,Debit,Credit\n\
+Checking,23150.00,\n\
+Shop Rent,1850.00,\n\
+Owner Equity,,25000.00\n\
+TOTAL,25000.00,25000.00\n";
+
+    let mut files = BTreeMap::new();
+    files.insert("coa.csv".to_string(), coa_csv.to_string());
+    files.insert("gl.csv".to_string(), gl_csv.to_string());
+    files.insert("trial_balance.csv".to_string(), tb_csv.to_string());
+
+    let report = QuickBooksImporter::import_files_map(&files, &db, &opts).expect("bundle");
+    assert!(report.committed, "{report:?}");
+    assert!(report.tied_out_to_source, "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    let checking = report
+        .trial_balance_lines
+        .iter()
+        .find(|l| l.account_code == "1100")
+        .unwrap();
+    assert_eq!(
+        checking.net_debit_minus_credit,
+        dec("23150.00"),
+        "trial_balance.csv must not double-count GL checking"
+    );
+}
+
+#[test]
+fn eur_vendor_bill_revalues_settles_with_exact_fx_loss_and_passes_verify() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).expect("open"));
+    let company = CompanyCode::new("US01");
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        company.clone(),
+        dir.path().join("attachments"),
+        Some(BusinessProfile::EnterpriseMfg),
+    )
+    .expect("ws");
+
+    // Reject EUR bill missing fx_rate_to_functional.
+    let missing_fx = record_vendor_bill(
+        &ws,
+        RecordBillV2Request {
+            bill_id: "EUR-NO-FX".into(),
+            date: d(2026, 1, 10),
+            due_date: Some(d(2026, 2, 10)),
+            vendor_id: "V-EURO".into(),
+            vendor_name: "Munich Valve GmbH".into(),
+            printed_reference: "MV-001".into(),
+            receipt_id: None,
+            offset_account: None,
+            description: "Precision brass valves".into(),
+            amount: Some(dec("100.00")),
+            currency: Some(Currency::EUR),
+            fx_rate_to_functional: None,
+            lines: Vec::new(),
+            dimensions: None,
+            final_receipt_match: false,
+            attachment_id: None,
+            sign_off: owner(),
+        },
+    );
+    assert!(
+        missing_fx.is_err(),
+        "foreign currency without FX rate must fail closed"
+    );
+
+    // Record €100 bill at 1.10 -> $110.00 functional AP.
+    let bill = record_vendor_bill(
+        &ws,
+        RecordBillV2Request {
+            bill_id: "EUR-100".into(),
+            date: d(2026, 1, 10),
+            due_date: Some(d(2026, 2, 10)),
+            vendor_id: "V-EURO".into(),
+            vendor_name: "Munich Valve GmbH".into(),
+            printed_reference: "MV-100".into(),
+            receipt_id: None,
+            offset_account: None,
+            description: "Precision brass valves".into(),
+            amount: Some(dec("100.00")),
+            currency: Some(Currency::EUR),
+            fx_rate_to_functional: Some(dec("1.10")),
+            lines: Vec::new(),
+            dimensions: None,
+            final_receipt_match: false,
+            attachment_id: None,
+            sign_off: owner(),
+        },
+    )
+    .expect("record EUR bill");
+    assert_eq!(bill.currency, Some(Currency::EUR));
+    assert_eq!(bill.functional_amount, Some(dec("110.00")));
+
+    let ap_open = list_vendor_bills(&ws, d(2026, 1, 31)).expect("ap open");
+    assert!(ap_open.reconciles_to_gl, "AP subledger must tie to GL $110.00");
+    assert_eq!(ap_open.total_open_bills, dec("110.00"));
+    assert_eq!(ap_open.gl_ap_balance, dec("110.00"));
+
+    // Month-end revaluation at 1.12 -> $2.00 unrealized loss, AP carrying balance $112.00.
+    let engine = bomcad_books::accounts::build_finance_engine(&ws).expect("engine");
+    let admin = bomcad_erp_core::Actor {
+        id: "owner-1".into(),
+        display_name: "Owner".into(),
+        roles: vec![Role::Admin],
+        allowed_companies: vec![],
+        allowed_plants: vec![],
+    };
+    let mut fx_table = bomcad_erp_core::FxTable::new();
+    fx_table
+        .add_rate(Currency::EUR, Currency::USD, dec("1.12"), d(2026, 1, 31), "ECB")
+        .unwrap();
+    let reval = engine
+        .revalue_foreign_balances(&*db, &admin, &company, d(2026, 1, 31), &fx_table, false)
+        .expect("reval");
+    assert_eq!(reval.net_unrealized_gain_loss, dec("-2.00"));
+
+    let ap_reval = list_vendor_bills(&ws, d(2026, 1, 31)).expect("ap reval");
+    assert!(
+        ap_reval.reconciles_to_gl,
+        "revalued AP ({}) must still tie to GL ({})",
+        ap_reval.total_open_bills,
+        ap_reval.gl_ap_balance
+    );
+    assert_eq!(ap_reval.gl_ap_balance, dec("112.00"));
+
+    // Settle €100 at 1.12 -> clears AP to $0.00 and leaves exact cumulative $2.00 FX loss.
+    let paid = pay_vendor_bill(
+        &ws,
+        PayBillV2Request {
+            payment_id: "PAY-EUR-100".into(),
+            bill_id: "EUR-100".into(),
+            vendor_id: Some("V-EURO".into()),
+            date: d(2026, 2, 5),
+            amount: dec("100.00"),
+            currency: Some(Currency::EUR),
+            fx_rate_to_functional: Some(dec("1.12")),
+            pay_from_account: "1100".into(),
+            reference: "WIRE-EUR-100".into(),
+            payment_method: Some("wire".into()),
+            issue_check: false,
+            check_number: None,
+            sign_off: owner(),
+        },
+    )
+    .expect("pay EUR bill");
+    assert_eq!(paid.remaining_open_amount, Decimal::ZERO);
+    assert_eq!(paid.remaining_open_functional_amount, Decimal::ZERO);
+    assert_eq!(paid.realized_fx_gain_loss, dec("-2.00"));
+
+    let v = verify_tenant_db(&db, Some(&company)).expect("verify");
+    assert!(v.passed, "verify failed after EUR cycle: {v:?}");
+}
+
+#[test]
+fn payroll_closed_remittance_is_atomic_loan_month_end_keeps_5_payments_and_restore_checks_attachments()
+{
+    // 1. Atomic payroll import + modified batch rejection.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).expect("open"));
+    let co = CompanyCode::new("US01");
+    let ws = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db),
+        co,
+        dir.path().join("attachments"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .expect("ws");
+
+    // Close February 2026 first.
+    close_month(
+        &ws,
+        CloseMonthRequest {
+            year: 2026,
+            month: 2,
+            require_bank_reconciliation: false,
+            sign_off: owner(),
+        },
+    )
+    .expect("close Feb");
+
+    let closed_err = import_payroll_register(
+        &ws,
+        PayrollRegisterImportV2Request {
+            batch_id: "PR-2026-01".into(),
+            provider_name: "Gusto".into(),
+            pay_period_start: d(2026, 1, 1),
+            pay_period_end: d(2026, 1, 31),
+            posting_date: d(2026, 1, 31),
+            bank_account: "1100".into(),
+            tax_remittance_date: Some(d(2026, 2, 2)),
+            payroll_form: "943".into(),
+            is_agricultural_form_943: true,
+            lines: vec![PayrollLineV2Input {
+                cost_center: "ORCHARD".into(),
+                gross_wages: dec("1000.00"),
+                employer_taxes: dec("76.50"),
+                employee_withholdings: dec("150.00"),
+                net_pay: dec("850.00"),
+                is_h2a_exempt: false,
+                h2a_exempt_wages: None,
+                enterprise_tag: Some("Orchard".into()),
+            }],
+            sign_off: owner(),
+        },
+    )
+    .expect_err("closed remittance date must fail whole batch");
+    assert!(
+        closed_err.to_string().to_ascii_lowercase().contains("closed"),
+        "expected closed period error: {closed_err}"
+    );
+    let payroll_journals = db
+        .query(&EventFilter {
+            event_type: Some("journal.posted".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        payroll_journals.is_empty(),
+        "failed payroll import must leave zero wage journals"
+    );
+
+    // Valid January payroll with Jan 31 remittance succeeds, then modified batch fails closed.
+    let ok_pr = import_payroll_register(
+        &ws,
+        PayrollRegisterImportV2Request {
+            batch_id: "PR-2026-01-OK".into(),
+            provider_name: "Gusto".into(),
+            pay_period_start: d(2026, 1, 1),
+            pay_period_end: d(2026, 1, 31),
+            posting_date: d(2026, 1, 31),
+            bank_account: "1100".into(),
+            tax_remittance_date: Some(d(2026, 1, 31)),
+            payroll_form: "943".into(),
+            is_agricultural_form_943: true,
+            lines: vec![PayrollLineV2Input {
+                cost_center: "ORCHARD".into(),
+                gross_wages: dec("1000.00"),
+                employer_taxes: dec("76.50"),
+                employee_withholdings: dec("150.00"),
+                net_pay: dec("850.00"),
+                is_h2a_exempt: false,
+                h2a_exempt_wages: None,
+                enterprise_tag: Some("Orchard".into()),
+            }],
+            sign_off: owner(),
+        },
+    )
+    .expect("valid payroll");
+    assert_eq!(ok_pr.total_gross_wages, dec("1000.00"));
+
+    let modified_pr = import_payroll_register(
+        &ws,
+        PayrollRegisterImportV2Request {
+            batch_id: "PR-2026-01-OK".into(),
+            provider_name: "Gusto".into(),
+            pay_period_start: d(2026, 1, 1),
+            pay_period_end: d(2026, 1, 31),
+            posting_date: d(2026, 1, 31),
+            bank_account: "1100".into(),
+            tax_remittance_date: Some(d(2026, 1, 31)),
+            payroll_form: "943".into(),
+            is_agricultural_form_943: true,
+            lines: vec![PayrollLineV2Input {
+                cost_center: "ORCHARD".into(),
+                gross_wages: dec("1100.00"),
+                employer_taxes: dec("84.15"),
+                employee_withholdings: dec("165.00"),
+                net_pay: dec("935.00"),
+                is_h2a_exempt: false,
+                h2a_exempt_wages: None,
+                enterprise_tag: Some("Orchard".into()),
+            }],
+            sign_off: owner(),
+        },
+    );
+    assert!(
+        modified_pr.is_err(),
+        "modified payroll batch_id must fail closed"
+    );
+
+    // 2. Month-end loan maturity Jan 31 -> Jun 30 produces 5 monthly payments, not 4.
+    let loan = LoanRecord {
+        loan_id: "LOAN-SPRAYER".into(),
+        loan_kind: LoanKind::TermLoan,
+        lender_name: "AgCredit".into(),
+        liability_account: bomcad_erp_core::AccountCode::new("2500"),
+        original_principal: dec("40000.00"),
+        credit_limit: None,
+        apr_percent: dec("7.25"),
+        origination_date: d(2026, 1, 31),
+        maturity_date: d(2026, 6, 30),
+        payment_frequency: PaymentFrequency::Monthly,
+        term_periods: None,
+        current_principal_balance: dec("40000.00"),
+        total_drawn: Decimal::ZERO,
+        total_principal_paid: Decimal::ZERO,
+        total_interest_paid: Decimal::ZERO,
+        last_activity_date: None,
+        origination_journal_id: None,
+        enterprise_tag: None,
+        is_mortgage: Some(false),
+        notes: String::new(),
+        status: "active".into(),
+    };
+    let rows = amortization_schedule(&loan).expect("amort");
+    assert_eq!(
+        rows.len(),
+        5,
+        "Jan 31 -> Jun 30 monthly loan must have 5 payments"
+    );
+    assert_eq!(rows.last().unwrap().due_date, d(2026, 6, 30));
+    assert_eq!(rows.last().unwrap().ending_balance, Decimal::ZERO);
+
+    // 3. Bonus depreciation uses acquisition_date when distinct from in_service_date.
+    register_fixed_asset(
+        &ws,
+        RegisterFixedAssetV2Request {
+            asset_id: "FA-SPRAYER-PRE".into(),
+            name: "Orchard Sprayer (Acquired 2024)".into(),
+            category: "equipment".into(),
+            in_service_date: d(2026, 2, 1),
+            acquisition_date: Some(d(2024, 12, 15)),
+            cost_basis: dec("40000.00"),
+            salvage_value: Decimal::ZERO,
+            method: DepreciationMethod::Macrs5,
+            useful_life_months: None,
+            section_179_election: None,
+            bonus_depreciation_elected: true,
+            bonus_depreciation_rate_override: None,
+            is_real_property: false,
+            head_count: None,
+            livestock_class: bomcad_books::assets_loans::LivestockClass::None,
+            asset_account: "1500".into(),
+            funding_account: None,
+            enterprise_tag: None,
+            serial_or_vin: None,
+            declining_balance_pct: None,
+            tax_regime: Some(DepreciationTaxRegime::Obbba2025),
+            notes: String::new(),
+            sign_off: owner(),
+        },
+    )
+    .expect("register asset");
+    let sched = preview_depreciation(
+        &ws,
+        &PostDepreciationRunV2Request {
+            run_id: "DEP-2026".into(),
+            tax_year: 2026,
+            posting_date: d(2026, 12, 31),
+            asset_ids: vec!["FA-SPRAYER-PRE".into()],
+            business_income_limit: None,
+            tax_regime: Some(DepreciationTaxRegime::Obbba2025),
+            sign_off: owner(),
+        },
+    )
+    .expect("preview");
+    // Acquired in Dec 2024 -> 60% TCJA rate ($24,000 bonus), not 100% OBBBA ($40,000)!
+    assert_eq!(sched.lines[0].bonus_depreciation_amount, dec("24000.00"));
+
+    // 4. Read-only attachments directory causes in-place restore to fail closed without touching DB.
+    let reg_dir = tempfile::tempdir().expect("reg dir");
+    let reg = TenantRegistry::open(reg_dir.path()).expect("registry");
+    let _tdb = reg.create_tenant("orchard", Some("ag_farm")).expect("create");
+    let att_dir = reg.tenant_dir("orchard").unwrap().join("attachments");
+    std::fs::create_dir_all(&att_dir).unwrap();
+    std::fs::write(
+        att_dir.join("statement.csv"),
+        b"Date,Amount\n2026-01-01,100.00\n",
+    )
+    .unwrap();
+    let backup_path = reg_dir.path().join("orchard.tar.gz");
+    reg.backup_tenant("orchard", &backup_path).expect("backup");
+    let archive_bytes = std::fs::read(&backup_path).unwrap();
+
+    std::fs::set_permissions(&att_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let restore_res = reg.restore_tenant_in_place("orchard", &archive_bytes);
+    std::fs::set_permissions(&att_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        restore_res.is_err(),
+        "in-place restore must fail closed when attachments cannot be written"
+    );
+}
+
+#[derive(Debug, Clone)]
+struct FuzzDoc {
+    is_invoice: bool,
+    cents: u32,
+    pay_pct: u8,
+}
+
+fn fuzz_doc_strategy() -> impl Strategy<Value = FuzzDoc> {
+    (
+        any::<bool>(),
+        500u32..=250_000u32,
+        prop_oneof![Just(0u8), Just(50u8), Just(100u8)],
+    )
+        .prop_map(|(is_invoice, cents, pay_pct)| FuzzDoc {
+            is_invoice,
+            cents,
+            pay_pct,
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn random_quickbooks_iif_books_roundtrip_and_cpa_exit_always_tie_out(
+        docs in prop::collection::vec(fuzz_doc_strategy(), 1..=8),
+        corrupt_penny in any::<bool>(),
+    ) {
+        let mut iif = String::from(
+            "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n\
+             ACCNT\tChecking\tBANK\t1100\n\
+             ACCNT\tAccounts Receivable\tAR\t1200\n\
+             ACCNT\tAccounts Payable\tAP\t2100\n\
+             ACCNT\tOwner Equity\tEQUITY\t3000\n\
+             ACCNT\tShop Sales\tINC\t4000\n\
+             ACCNT\tParts Expense\tEXP\t6100\n\
+             !TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n\
+             !SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO\n\
+             !ENDTRNS\n\
+             TRNS\t1\tGENERAL JOURNAL\t01/02/2026\tChecking\t\t50000.00\tOPEN-1\tOpening\n\
+             SPL\t2\tGENERAL JOURNAL\t01/02/2026\tOwner Equity\t\t-50000.00\tOPEN-1\tOpening\n\
+             ENDTRNS\n"
+        );
+
+        let mut next_id = 10u32;
+        let mut expected_open_ar = Decimal::ZERO;
+        let mut expected_open_ap = Decimal::ZERO;
+
+        for (idx, doc) in docs.iter().enumerate() {
+            let amt = Decimal::new(i64::from(doc.cents), 2);
+            let pay_cents = match doc.pay_pct {
+                0 => 0,
+                50 => doc.cents / 2,
+                _ => doc.cents,
+            };
+            let pay_amt = Decimal::new(i64::from(pay_cents), 2);
+            let day = 3 + (idx as u32 % 20);
+
+            if doc.is_invoice {
+                let doc_num = format!("INV-{}", 100 + idx);
+                let party = format!("Customer {}", idx + 1);
+                let split_amt = if corrupt_penny && idx == 0 {
+                    amt + dec("0.01")
+                } else {
+                    amt
+                };
+                iif.push_str(&format!(
+                    "TRNS\t{}\tINVOICE\t01/{:02}/2026\tAccounts Receivable\t{party}\t{amt}\t{doc_num}\tSale {doc_num}\n\
+                     SPL\t{}\tINVOICE\t01/{:02}/2026\tShop Sales\t{party}\t-{split_amt}\t{doc_num}\tSale {doc_num}\n\
+                     ENDTRNS\n",
+                    next_id, day, next_id + 1, day
+                ));
+                next_id += 2;
+                expected_open_ar += amt;
+
+                if pay_cents > 0 {
+                    let pmt_num = format!("PMT-{}", 100 + idx);
+                    iif.push_str(&format!(
+                        "TRNS\t{}\tPAYMENT\t01/{:02}/2026\tChecking\t{party}\t{pay_amt}\t{pmt_num}\tPayment for {doc_num}\n\
+                         SPL\t{}\tPAYMENT\t01/{:02}/2026\tAccounts Receivable\t{party}\t-{pay_amt}\t{pmt_num}\tPayment for {doc_num}\n\
+                         ENDTRNS\n",
+                        next_id, day + 1, next_id + 1, day + 1
+                    ));
+                    next_id += 2;
+                    expected_open_ar -= pay_amt;
+                }
+            } else {
+                let doc_num = format!("BILL-{}", 100 + idx);
+                let party = format!("Vendor {}", idx + 1);
+                let split_amt = if corrupt_penny && idx == 0 {
+                    amt + dec("0.01")
+                } else {
+                    amt
+                };
+                iif.push_str(&format!(
+                    "TRNS\t{}\tBILL\t01/{:02}/2026\tAccounts Payable\t{party}\t-{amt}\t{doc_num}\tBill {doc_num}\n\
+                     SPL\t{}\tBILL\t01/{:02}/2026\tParts Expense\t{party}\t{split_amt}\t{doc_num}\tBill {doc_num}\n\
+                     ENDTRNS\n",
+                    next_id, day, next_id + 1, day
+                ));
+                next_id += 2;
+                expected_open_ap += amt;
+
+                if pay_cents > 0 {
+                    let pmt_num = format!("BCHK-{}", 100 + idx);
+                    iif.push_str(&format!(
+                        "TRNS\t{}\tBILLPMT\t01/{:02}/2026\tChecking\t{party}\t-{pay_amt}\t{pmt_num}\tPay {doc_num}\n\
+                         SPL\t{}\tBILLPMT\t01/{:02}/2026\tAccounts Payable\t{party}\t{pay_amt}\t{pmt_num}\tPay {doc_num}\n\
+                         ENDTRNS\n",
+                        next_id, day + 1, next_id + 1, day + 1
+                    ));
+                    next_id += 2;
+                    expected_open_ap -= pay_amt;
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("US01");
+        let opts = QuickBooksImportOptions {
+            company: company.clone(),
+            currency: Currency::USD,
+            as_of_date: d(2026, 1, 31),
+            actor_id: "fuzzer".to_string(),
+            format: QuickBooksFormat::Iif,
+            commit: true,
+            expected_tb: None,
+        };
+
+        let report = QuickBooksImporter::import_payload(&iif, &db, &opts).unwrap();
+        if corrupt_penny {
+            prop_assert!(!report.committed);
+            prop_assert!(!report.balanced);
+            prop_assert_eq!(db.query(&EventFilter::default()).unwrap().len(), 0);
+        } else {
+            prop_assert!(report.committed, "report={:?}", report);
+            prop_assert!(report.balanced);
+            prop_assert!(report.tied_out_to_source);
+            let verified = verify_tenant_db(&db, Some(&company)).unwrap();
+            prop_assert!(verified.passed, "verify={:?}", verified);
+
+            let ws = BooksWorkspace::open_on_tenant_db(
+                Arc::clone(&db),
+                company,
+                dir.path().join("attachments"),
+                Some(BusinessProfile::SmbGeneral),
+            )
+            .unwrap();
+            let ar = list_customer_invoices(&ws, d(2026, 1, 31)).unwrap();
+            prop_assert!(ar.reconciles_to_gl);
+            prop_assert_eq!(ar.total_open_invoices, expected_open_ar);
+            let ap = list_vendor_bills(&ws, d(2026, 1, 31)).unwrap();
+            prop_assert!(ap.reconciles_to_gl);
+            prop_assert_eq!(ap.total_open_bills, expected_open_ap);
+
+            let cpa = build_accountant_zip_bytes_extended(
+                &ws,
+                d(2026, 1, 1),
+                d(2026, 1, 31),
+                "smb_general",
+                false,
+            )
+            .unwrap();
+            let _ = assert_cpa_zip_manifest_valid(&cpa.zip_bytes);
+        }
+    }
+}
+
+#[test]
+fn advisor_hardening_cpa_gate_dates_qbo_eur_readonly_idem_banking_and_tax() {
+    use bomcad_books::banking::{ImportStatementRequest, StatementFormat, import_statement};
+    use bomcad_books::export_zip::export_quickbooks_iif;
+    use bomcad_books::tax_payroll::{BoundedUsTaxV2Request, calculate_bounded_us_tax};
+    use bomcad_platform_db::{HttpIdempotencyClaim, HttpIdempotencyScope};
+
+    let dir = tempfile::tempdir().unwrap();
+    let company = CompanyCode::new("US01");
+
+    // 1. Two-digit year `1/15/26` parses to 2026-01-15 (never 0026-01-15) and preserves 2026 rent.
+    let short_date_iif = sample_iif().replace("01/15/2026", "1/15/26");
+    let db_dates = Arc::new(TenantDb::open(dir.path().join("dates.sqlite")).unwrap());
+    let rep_dates = QuickBooksImporter::import_payload(
+        &short_date_iif,
+        &db_dates,
+        &QuickBooksImportOptions {
+            company: company.clone(),
+            currency: Currency::USD,
+            format: QuickBooksFormat::Iif,
+            commit: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_dates.committed && rep_dates.balanced);
+    let ws_dates = BooksWorkspace::open_read_only(Arc::clone(&db_dates), company.clone()).unwrap();
+    let stmts = financial_statements(&ws_dates, d(2026, 1, 1), d(2026, 12, 31), AccountingBasis::Cash)
+        .unwrap();
+    assert_eq!(stmts.income_statement.net_income, dec("-1210.00"));
+
+    // 2. Read-only open preserves an active HTTP idempotency claim; tampered DB blocks CPA & IIF export.
+    let scope = HttpIdempotencyScope {
+        actor_id: "owner-1".into(),
+        method: "POST".into(),
+        path_query: "/api/tenants/dates/books".into(),
+        key: "idem-live-1".into(),
+    };
+    assert_eq!(
+        db_dates.begin_http_idempotency(&scope, "req-hash-1").unwrap(),
+        HttpIdempotencyClaim::Acquired
+    );
+    let db_ro = Arc::new(TenantDb::open_read_only(dir.path().join("dates.sqlite")).unwrap());
+    assert!(verify_tenant_db(&db_ro, Some(&company)).unwrap().passed);
+    assert_eq!(
+        db_dates.begin_http_idempotency(&scope, "req-hash-1").unwrap(),
+        HttpIdempotencyClaim::InFlight
+    );
+
+    db_dates
+        .with_writer_tx(|tx| {
+            tx.execute(
+                "UPDATE events SET payload_json = REPLACE(payload_json, '1850.00', '1950.00') WHERE seq = 3",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!verify_tenant_db(&db_dates, Some(&company)).unwrap().passed);
+    assert!(
+        build_accountant_zip_bytes_extended(
+            &ws_dates,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            "smb_general",
+            false,
+        )
+        .is_err()
+    );
+    assert!(export_quickbooks_iif(&ws_dates, None, None).is_err());
+
+    // 3. QBO JSON mixed-currency EUR 1,000 @ 1.10 + USD 500 books $1,600 AP and preserves EUR exposure.
+    let mixed_qbo = r#"{
+      "Account": [
+        {"Id":"1","Name":"Accounts Payable","AccountType":"Accounts Payable","AcctNum":"2100"},
+        {"Id":"2","Name":"Parts Expense","AccountType":"Expense","AcctNum":"6100"}
+      ],
+      "Vendor": [
+        {"Id":"V1","DisplayName":"Bosch GmbH"},
+        {"Id":"V2","DisplayName":"Midwest Seals"}
+      ],
+      "Bill": [
+        {
+          "Id":"B1","DocNumber":"DE-1","TxnDate":"2026-01-10","TotalAmt":1000.00,
+          "CurrencyRef":{"value":"EUR"},"ExchangeRate":1.10,
+          "VendorRef":{"value":"V1","name":"Bosch GmbH"},
+          "APAccountRef":{"value":"1","name":"Accounts Payable"},
+          "Line":[{"Amount":1000.00,"AccountBasedExpenseLineDetail":{"AccountRef":{"value":"2","name":"Parts Expense"}}}]
+        },
+        {
+          "Id":"B2","DocNumber":"US-2","TxnDate":"2026-01-12","TotalAmt":500.00,
+          "CurrencyRef":{"value":"USD"},
+          "VendorRef":{"value":"V2","name":"Midwest Seals"},
+          "APAccountRef":{"value":"1","name":"Accounts Payable"},
+          "Line":[{"Amount":500.00,"AccountBasedExpenseLineDetail":{"AccountRef":{"value":"2","name":"Parts Expense"}}}]
+        }
+      ]
+    }"#;
+    let db_fx = Arc::new(TenantDb::open(dir.path().join("fx.sqlite")).unwrap());
+    let rep_fx = QuickBooksImporter::import_payload(
+        mixed_qbo,
+        &db_fx,
+        &QuickBooksImportOptions {
+            company: company.clone(),
+            currency: Currency::USD,
+            format: QuickBooksFormat::QboJson,
+            commit: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_fx.committed && rep_fx.balanced, "rep_fx={rep_fx:#?}");
+    assert_eq!(rep_fx.trial_balance_credits, dec("1600.00"));
+    assert!(verify_tenant_db(&db_fx, Some(&company)).unwrap().passed);
+    let ws_fx = BooksWorkspace::open_read_only(Arc::clone(&db_fx), company.clone()).unwrap();
+    let ap_fx = list_vendor_bills(&ws_fx, d(2026, 1, 31)).unwrap();
+    assert!(ap_fx.reconciles_to_gl);
+    assert_eq!(ap_fx.total_open_bills, dec("1600.00"));
+    assert_eq!(
+        ap_fx.bills.iter().find(|b| b.bill_id == "DE-1").unwrap().currency,
+        Some(Currency::EUR)
+    );
+
+    // 4. Recurring bank reference `UTIL-01` across two months keeps both payments; blank date fails closed.
+    let db_bank = Arc::new(TenantDb::open(dir.path().join("bank.sqlite")).unwrap());
+    let ws_bank = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_bank),
+        company.clone(),
+        dir.path().join("bank-att"),
+        Some(BusinessProfile::SmbGeneral),
+    )
+    .unwrap();
+    let csv_refs = concat!(
+        "Date,Description,Amount,Reference\n",
+        "2026-01-25,City Utilities,-218.40,UTIL-01\n",
+        "2026-02-28,City Utilities,-319.70,UTIL-01\n",
+    );
+    let imp = import_statement(
+        &ws_bank,
+        ImportStatementRequest {
+            account_code: "1100".into(),
+            format: StatementFormat::Csv,
+            source_label: "refs.csv".into(),
+            sign_convention: None,
+            statement_id: None,
+            period_start: None,
+            period_end: None,
+            opening_balance: None,
+            closing_balance: None,
+            raw_content: Some(csv_refs.into()),
+            lines: Vec::new(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(imp.imported_count, 2);
+    assert_eq!(imp.duplicate_skipped_count, 0);
+
+    let csv_blank_date = "Date,Description,Amount\n,Missing Date Utility,-218.40\n";
+    assert!(
+        import_statement(
+            &ws_bank,
+            ImportStatementRequest {
+                account_code: "1100".into(),
+                format: StatementFormat::Csv,
+                source_label: "bad.csv".into(),
+                sign_convention: None,
+                statement_id: None,
+                period_start: None,
+                period_end: None,
+                opening_balance: None,
+                closing_balance: None,
+                raw_content: Some(csv_blank_date.into()),
+                lines: Vec::new(),
+                sign_off: owner(),
+            },
+        )
+        .is_err()
+    );
+
+    // 5. Unknown sales-tax exemption certificate fails closed instead of synthesizing an exemption.
+    let unk_cert = calculate_bounded_us_tax(
+        &ws_bank,
+        BoundedUsTaxV2Request {
+            date: d(2026, 6, 1),
+            ship_to_state: "NE".into(),
+            ship_to_city: "Omaha".into(),
+            ship_to_postal_code: "68102".into(),
+            ship_to_country: "US".into(),
+            subtotal: dec("100.00"),
+            exemption_certificate_id: Some("BOGUS-CERT-999".into()),
+            nexus_states: vec!["NE".into()],
+            ..Default::default()
+        },
+    );
+    assert!(unk_cert.is_err());
+
+    // 6. Export-IIF preserves CLASS and original DOCNUM (`INV-10A`, `INV-10B`) cleanly across round trip,
+    //    and "March Orchard Sales" maps to Schedule F Line 2 rather than Line 4b ARC payments.
+    let class_iif = concat!(
+        "!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n",
+        "ACCNT\tChecking\tBANK\t1100\n",
+        "ACCNT\tAccounts Receivable\tAR\t1200\n",
+        "ACCNT\tAccounts Payable\tAP\t2100\n",
+        "ACCNT\tOwner Equity\tEQUITY\t3000\n",
+        "ACCNT\tMarch Orchard Sales\tINC\t4000\n",
+        "ACCNT\tParts Expense\tEXP\t6100\n",
+        "!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\n",
+        "!ENDTRNS\n",
+        "TRNS\t1\tINVOICE\t03/10/2026\tAccounts Receivable\tWalk-in\tOrchard\t10.00\tINV-10A\tTube A\n",
+        "SPL\t2\tINVOICE\t03/10/2026\tMarch Orchard Sales\tWalk-in\tOrchard\t-10.00\tINV-10A\tTube A\n",
+        "ENDTRNS\n",
+        "TRNS\t3\tPAYMENT\t03/10/2026\tChecking\tWalk-in\tOrchard\t10.00\tPMT-10A\tPaid INV-10A\n",
+        "SPL\t4\tPAYMENT\t03/10/2026\tAccounts Receivable\tWalk-in\tOrchard\t-10.00\tPMT-10A\tPaid INV-10A\n",
+        "ENDTRNS\n",
+        "TRNS\t5\tINVOICE\t03/10/2026\tAccounts Receivable\tWalk-in\tOrchard\t10.00\tINV-10B\tTube B\n",
+        "SPL\t6\tINVOICE\t03/10/2026\tMarch Orchard Sales\tWalk-in\tOrchard\t-10.00\tINV-10B\tTube B\n",
+        "ENDTRNS\n",
+        "TRNS\t7\tPAYMENT\t03/10/2026\tChecking\tWalk-in\tOrchard\t10.00\tPMT-10B\tPaid INV-10B\n",
+        "SPL\t8\tPAYMENT\t03/10/2026\tAccounts Receivable\tWalk-in\tOrchard\t-10.00\tPMT-10B\tPaid INV-10B\n",
+        "ENDTRNS\n",
+    );
+    let db_rt1 = Arc::new(TenantDb::open(dir.path().join("rt1.sqlite")).unwrap());
+    let rep_rt1 = QuickBooksImporter::import_payload(
+        class_iif,
+        &db_rt1,
+        &QuickBooksImportOptions {
+            company: company.clone(),
+            currency: Currency::USD,
+            format: QuickBooksFormat::Iif,
+            commit: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_rt1.committed, "rep_rt1={rep_rt1:#?}");
+    let ws_rt1 = BooksWorkspace::open_read_only(Arc::clone(&db_rt1), company.clone()).unwrap();
+    let farm_cpa = build_accountant_zip_bytes_extended(
+        &ws_rt1,
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+        "ag_farm",
+        false,
+    )
+    .unwrap();
+    let farm_files = assert_cpa_zip_manifest_valid(&farm_cpa.zip_bytes);
+    let sf_csv = String::from_utf8(farm_files["06_schedule_f_form_1040.csv"].clone()).unwrap();
+    assert!(
+        sf_csv.contains("Line 2") && !sf_csv.contains("Line 4b,20.00"),
+        "March Orchard Sales misclassified on Schedule F:\n{sf_csv}"
+    );
+    let exported = export_quickbooks_iif(&ws_rt1, None, None).unwrap();
+    assert!(exported.content.contains("\tOrchard\t"), "CLASS missing in exported IIF");
+    assert!(exported.content.contains("\tINV-10A\t"), "DOCNUM INV-10A missing");
+    assert!(exported.content.contains("\tINV-10B\t"), "DOCNUM INV-10B missing");
+
+    let db_rt2 = Arc::new(TenantDb::open(dir.path().join("rt2.sqlite")).unwrap());
+    let rep_rt2 = QuickBooksImporter::import_payload(
+        &exported.content,
+        &db_rt2,
+        &QuickBooksImportOptions {
+            company: company.clone(),
+            currency: Currency::USD,
+            format: QuickBooksFormat::Iif,
+            commit: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_rt2.committed, "round-trip identical $10 Walk-in IIF failed: {rep_rt2:#?}");
+    assert!(verify_tenant_db(&db_rt2, Some(&company)).unwrap().passed);
+}

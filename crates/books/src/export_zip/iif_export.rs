@@ -1,0 +1,337 @@
+//! QuickBooks Desktop `.IIF` exporter for bidirectional zero-lock-in portability.
+//!
+//! Exports a company's Chart of Accounts (`!ACCNT`) and balanced General Ledger entries
+//! (`!TRNS` / `!SPL` / `ENDTRNS`) using exact `Decimal` amounts. Entries touching AP (`2100`)
+//! or AR (`1200`) control accounts carry QuickBooks `BILL`, `BILLPMT`, `INVOICE`, or `PAYMENT`
+//! transaction types with their counterparty name so re-importing into QuickBooks or Bomcad
+//! preserves both General Ledger balances and open AR/AP subledger items.
+
+use std::collections::BTreeMap;
+
+use bomcad_erp_core::{
+    AccountCode, AccountType, ErpError, ErpResult, JournalEntry, JournalLine, accounts,
+};
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+use crate::accounts::{AccountRole, BooksAccount, build_finance_engine};
+use super::{build_gl_enrichment, export_accounts};
+use crate::types::fmt_money_2;
+use crate::workspace::{BooksWorkspace, sha256_hex};
+
+/// Exported QuickBooks Desktop `.IIF` artifact with summary counts and SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickBooksIifExport {
+    pub company_code: String,
+    pub legal_name: String,
+    pub currency: String,
+    pub account_count: usize,
+    pub transaction_count: usize,
+    pub sha256: String,
+    #[serde(skip_serializing, default)]
+    pub content: String,
+}
+
+/// Exports the company's Chart of Accounts and balanced journals in `[from, to]` (or all dates
+/// when omitted) as QuickBooks Desktop `.IIF` tab-separated text.
+pub fn export_quickbooks_iif(
+    ws: &BooksWorkspace,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+) -> ErpResult<QuickBooksIifExport> {
+    if let (Some(f), Some(t)) = (from, to)
+        && t < f
+    {
+        return Err(ErpError::Validation(format!(
+            "IIF export end date ({t}) cannot precede start date ({f})"
+        )));
+    }
+
+    let verification = crate::verify::verify_workspace(ws)?;
+    let blocking_failures: Vec<String> = verification
+        .checks
+        .iter()
+        .filter(|c| {
+            !c.passed && (!(c.id == "inventory" || c.id == "subledgers") || c.count > 0)
+        })
+        .map(|c| {
+            let first = c.issues.first().map(String::as_str).unwrap_or(&c.summary);
+            format!("{}: {}", c.label, first)
+        })
+        .collect();
+    if !blocking_failures.is_empty() {
+        return Err(ErpError::Validation(format!(
+            "refusing IIF export because workspace verification failed ({})",
+            blocking_failures.join("; ")
+        )));
+    }
+
+    let engine = build_finance_engine(ws)?;
+    let mut entries = engine.load_journal_entries(ws.store(), ws.company())?;
+    entries.sort_by(|a, b| a.posting_date.cmp(&b.posting_date).then_with(|| a.id.cmp(&b.id)));
+
+    let filtered: Vec<JournalEntry> = entries
+        .into_iter()
+        .filter(|e| from.is_none_or(|f| e.posting_date >= f) && to.is_none_or(|t| e.posting_date <= t))
+        .collect();
+
+    let as_of = to
+        .or_else(|| filtered.last().map(|e| e.posting_date))
+        .unwrap_or_else(|| chrono::Utc::now().date_naive());
+    let catalog = export_accounts(ws, engine.coa(), &filtered, as_of)?;
+    let enrich = build_gl_enrichment(ws, &filtered)?;
+
+    // Ensure every account referenced in exported entries has a unique, clean QuickBooks name.
+    let mut name_by_code: BTreeMap<AccountCode, String> = BTreeMap::new();
+    let mut used_names: BTreeMap<String, usize> = BTreeMap::new();
+    for acct in catalog.values() {
+        let base = sanitize_iif_field(&acct.name);
+        let base = if base.is_empty() {
+            acct.code.as_str().to_string()
+        } else {
+            base
+        };
+        let key = base.to_ascii_lowercase();
+        let count = used_names.entry(key).or_insert(0);
+        *count += 1;
+        let unique = if *count == 1 {
+            base
+        } else {
+            format!("{base} ({})", acct.code.as_str())
+        };
+        name_by_code.insert(acct.code.clone(), unique);
+    }
+
+    let mut out = String::new();
+    out.push_str("!ACCNT\tNAME\tACCNTTYPE\tACCNUM\n");
+    for acct in catalog.values() {
+        let name = name_by_code
+            .get(&acct.code)
+            .map(String::as_str)
+            .unwrap_or(acct.code.as_str());
+        let accnt_type = iif_account_type(acct);
+        out.push_str(&format!(
+            "ACCNT\t{name}\t{accnt_type}\t{}\n",
+            sanitize_iif_field(acct.code.as_str())
+        ));
+    }
+
+    out.push_str("!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\n");
+    out.push_str("!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tCLASS\tAMOUNT\tDOCNUM\tMEMO\n");
+    out.push_str("!ENDTRNS\n");
+
+    let mut next_row_id: u64 = 1;
+    let mut transaction_count: usize = 0;
+
+    for entry in &filtered {
+        if entry.lines.is_empty() {
+            continue;
+        }
+        let payee = sanitize_iif_field(
+            enrich
+                .payee_by_je
+                .get(&entry.id)
+                .map(String::as_str)
+                .unwrap_or(""),
+        );
+        let check_no = enrich
+            .check_no_by_je
+            .get(&entry.id)
+            .map(|s| sanitize_iif_field(s))
+            .filter(|s| !s.is_empty());
+        let doc_from_enrich = enrich
+            .doc_num_by_je
+            .get(&entry.id)
+            .map(|s| sanitize_iif_field(s))
+            .filter(|s| !s.is_empty());
+        let settled_doc = enrich
+            .settled_doc_by_je
+            .get(&entry.id)
+            .map(|s| sanitize_iif_field(s))
+            .filter(|s| !s.is_empty());
+
+        let (trns_type, ordered_lines) = classify_and_order_lines(entry, &catalog, check_no.is_some());
+        let date_str = entry.posting_date.format("%m/%d/%Y").to_string();
+        let doc_num = check_no
+            .or(doc_from_enrich)
+            .unwrap_or_else(|| sanitize_iif_field(&entry.id));
+
+        for (idx, line) in ordered_lines.iter().enumerate() {
+            let tag = if idx == 0 { "TRNS" } else { "SPL" };
+            let row_id = next_row_id;
+            next_row_id += 1;
+            let acct_name = name_by_code
+                .get(&line.account)
+                .map(String::as_str)
+                .unwrap_or(line.account.as_str());
+            let class_name = line
+                .dimensions
+                .as_ref()
+                .and_then(|d| d.enterprise.as_deref().or(d.class.as_deref()))
+                .map(sanitize_iif_field)
+                .unwrap_or_default();
+            let signed_amount = line.functional_debit - line.functional_credit;
+            let amt_str = fmt_money_2(signed_amount);
+            let mut memo = sanitize_iif_field(if line.memo.trim().is_empty() {
+                &entry.reference
+            } else {
+                &line.memo
+            });
+            if idx == 0
+                && matches!(trns_type, "PAYMENT" | "BILLPMT")
+                && let Some(ref target_doc) = settled_doc
+                && !memo.contains(target_doc.as_str())
+                && !doc_num.contains(target_doc.as_str())
+            {
+                if memo.is_empty() {
+                    memo = format!("Payment for {target_doc}");
+                } else {
+                    memo = format!("{memo} [ref:{target_doc}]");
+                }
+            }
+            out.push_str(&format!(
+                "{tag}\t{row_id}\t{trns_type}\t{date_str}\t{acct_name}\t{payee}\t{class_name}\t{amt_str}\t{doc_num}\t{memo}\n"
+            ));
+        }
+        out.push_str("ENDTRNS\n");
+        transaction_count += 1;
+    }
+
+    let sha256 = sha256_hex(out.as_bytes());
+    let details = ws.company_details();
+    Ok(QuickBooksIifExport {
+        company_code: details.company_code.as_str().to_string(),
+        legal_name: details.legal_name.clone(),
+        currency: details.currency.as_str().to_string(),
+        account_count: catalog.len(),
+        transaction_count,
+        sha256,
+        content: out,
+    })
+}
+
+fn sanitize_iif_field(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\t' | '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn iif_account_type(acct: &BooksAccount) -> &'static str {
+    match (acct.account_type, acct.role) {
+        (AccountType::Asset, AccountRole::Bank) => "BANK",
+        (AccountType::Asset, AccountRole::Receivable) => "AR",
+        (AccountType::Asset, AccountRole::FixedAsset) => "FIXASSET",
+        (AccountType::Asset, _) => "OCASSET",
+        (AccountType::ContraAsset, _) => "FIXASSET",
+        (AccountType::Liability, AccountRole::Payable) => "AP",
+        (AccountType::Liability, AccountRole::CreditCard) => "CCARD",
+        (AccountType::Liability, AccountRole::LoanPayable) => "LTLIAB",
+        (AccountType::Liability, _) => "OCLIAB",
+        (AccountType::Clearing, _) => "OCLIAB",
+        (AccountType::Equity, _) => "EQUITY",
+        (AccountType::Revenue, _) => "INC",
+        (AccountType::Expense, AccountRole::Cogs) => "COGS",
+        (AccountType::Expense, _) => "EXP",
+    }
+}
+
+fn is_ap_account(code: &AccountCode, catalog: &BTreeMap<AccountCode, BooksAccount>) -> bool {
+    code.as_str() == accounts::ACCOUNTS_PAYABLE
+        || catalog
+            .get(code)
+            .is_some_and(|a| a.role == AccountRole::Payable)
+}
+
+fn is_ar_account(code: &AccountCode, catalog: &BTreeMap<AccountCode, BooksAccount>) -> bool {
+    code.as_str() == accounts::ACCOUNTS_RECEIVABLE
+        || catalog
+            .get(code)
+            .is_some_and(|a| a.role == AccountRole::Receivable)
+}
+
+fn is_bank_or_cash_account(code: &AccountCode, catalog: &BTreeMap<AccountCode, BooksAccount>) -> bool {
+    code.as_str() == accounts::CASH
+        || code.as_str() == accounts::UNDEPOSITED_FUNDS
+        || catalog
+            .get(code)
+            .is_some_and(|a| matches!(a.role, AccountRole::Bank | AccountRole::UndepositedFunds))
+}
+
+fn classify_and_order_lines<'a>(
+    entry: &'a JournalEntry,
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+    has_check_number: bool,
+) -> (&'static str, Vec<&'a JournalLine>) {
+    let mut lines: Vec<&'a JournalLine> = entry.lines.iter().collect();
+
+    if let Some(idx) = lines
+        .iter()
+        .position(|l| l.credit > Decimal::ZERO && is_ap_account(&l.account, catalog))
+    {
+        if idx > 0 {
+            let primary = lines.remove(idx);
+            lines.insert(0, primary);
+        }
+        return ("BILL", lines);
+    }
+    if let Some(idx) = lines
+        .iter()
+        .position(|l| l.debit > Decimal::ZERO && is_ap_account(&l.account, catalog))
+    {
+        if let Some(bank_idx) = lines
+            .iter()
+            .position(|l| l.credit > Decimal::ZERO && is_bank_or_cash_account(&l.account, catalog))
+        {
+            if bank_idx > 0 {
+                let primary = lines.remove(bank_idx);
+                lines.insert(0, primary);
+            }
+        } else if idx > 0 {
+            let primary = lines.remove(idx);
+            lines.insert(0, primary);
+        }
+        return ("BILLPMT", lines);
+    }
+    if let Some(idx) = lines
+        .iter()
+        .position(|l| l.debit > Decimal::ZERO && is_ar_account(&l.account, catalog))
+    {
+        if idx > 0 {
+            let primary = lines.remove(idx);
+            lines.insert(0, primary);
+        }
+        return ("INVOICE", lines);
+    }
+    if lines
+        .iter()
+        .any(|l| l.credit > Decimal::ZERO && is_ar_account(&l.account, catalog))
+    {
+        if let Some(bank_idx) = lines
+            .iter()
+            .position(|l| l.debit > Decimal::ZERO && is_bank_or_cash_account(&l.account, catalog))
+            && bank_idx > 0
+        {
+            let primary = lines.remove(bank_idx);
+            lines.insert(0, primary);
+        }
+        return ("PAYMENT", lines);
+    }
+    if has_check_number {
+        if let Some(bank_idx) = lines
+            .iter()
+            .position(|l| is_bank_or_cash_account(&l.account, catalog))
+            && bank_idx > 0
+        {
+            let primary = lines.remove(bank_idx);
+            lines.insert(0, primary);
+        }
+        return ("CHECK", lines);
+    }
+    ("GENERAL JOURNAL", lines)
+}

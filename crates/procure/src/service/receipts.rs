@@ -184,7 +184,17 @@ pub fn receive_po(
         });
     }
 
-    // Validate and record `po.received` in the event store first to enforce open qty and idempotency.
+    // Stage `po.received`, every non-stock expense journal, and every stock/GR-IR movement
+    // together against the current PO aggregate version so the entire receipt commits atomically.
+    let po_version = db
+        .query(&bomcad_erp_core::EventFilter {
+            company: Some(po.company.clone()),
+            aggregate_type: Some("po".to_string()),
+            aggregate_id: Some(po.id.clone()),
+            ..Default::default()
+        })?
+        .len() as u64;
+    let staging = bomcad_erp_core::StagingEventStore::new(db);
     let (receipt, po_je) = po.receive_goods(
         GoodsReceiptRequest {
             gr_id: gr_id.clone(),
@@ -194,7 +204,7 @@ pub fn receive_po(
             lines: gr_lines,
         },
         caller.actor,
-        db,
+        &staging,
         "procure",
     )?;
 
@@ -312,7 +322,7 @@ pub fn receive_po(
                     posted_by: caller.actor.id.clone(),
                 };
                 append_journal_entries_to_db(
-                    db,
+                    &staging,
                     &caller.actor.id,
                     "procure",
                     Some(&po.plant),
@@ -357,7 +367,7 @@ pub fn receive_po(
                 "procure.non_stock_received",
                 ns_receipt_payload.clone(),
             );
-            db.append(&[ns_ev])?;
+            staging.append(&[ns_ev])?;
             non_stock_receipts.push(ns_receipt_payload);
             continue;
         }
@@ -405,12 +415,15 @@ pub fn receive_po(
             dest_inventory_class: None,
             target_layer_id: None,
         };
-        let res = LedgerService::post_movement(db, caller.actor, &policy, mvt)?;
+        let res = LedgerService::post_movement(&staging, caller.actor, &policy, mvt)?;
         stock_event_ids.push(res.stock_event_id);
         if let Some(je) = res.journal_entry {
             journal_entries.push(je);
         }
     }
+
+    staging.record_expected("po", &po.id, po_version)?;
+    staging.commit()?;
 
     // Mirror updated qty_received, status, and WO outside costs into MasterStore.
     let master_status = match po.status {

@@ -2,8 +2,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
-    CompanyCode, EventId, JournalEntry, LotId, PartId, Permission, Qty, SerialNo, StorageLocation,
-    accounts,
+    CompanyCode, EventFilter, EventId, EventStore, JournalEntry, LotId, PartId, Permission, Qty,
+    SerialNo, StagingEventStore, StorageLocation, accounts,
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, append_journal_entries_to_db, build_tenant_ledger_policy, enforce_write,
@@ -233,6 +233,16 @@ pub fn complete_work_order(
         ));
     }
 
+    let wo_version = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("wo".to_string()),
+            aggregate_id: Some(wo_id_str.to_string()),
+            ..Default::default()
+        })?
+        .len() as u64;
+    let staging = StagingEventStore::new(db);
+
     let mut backflush_stock_event_ids: Vec<EventId> = Vec::new();
     let mut backflush_jes: Vec<JournalEntry> = Vec::new();
     let mut pre_master_issued: BTreeMap<PartId, Decimal> = BTreeMap::new();
@@ -259,7 +269,7 @@ pub fn complete_work_order(
         )?;
         if !targets.is_empty() {
             let batch = post_wo_issue_movements(
-                db,
+                &staging,
                 &ops,
                 caller,
                 &policy,
@@ -272,7 +282,7 @@ pub fn complete_work_order(
             )?;
             if !batch.kit_lines_for_ops.is_empty() {
                 let _ = ops.issue_kit(
-                    db,
+                    &staging,
                     caller.actor,
                     &wo_id,
                     completion_date,
@@ -286,7 +296,7 @@ pub fn complete_work_order(
     }
 
     let out = ops.complete_order_with_scrap(
-        db,
+        &staging,
         caller.actor,
         &wo_id,
         CompleteOrderInput {
@@ -366,7 +376,7 @@ pub fn complete_work_order(
             dest_inventory_class: Some(InventoryClass::FinishedGoods),
             target_layer_id: None,
         };
-        let posted = LedgerService::post_movement(db, caller.actor, &policy, mvt)?;
+        let posted = LedgerService::post_movement(&staging, caller.actor, &policy, mvt)?;
         stock_event_ids.push(posted.stock_event_id);
         fg_journal_entries.extend(posted.journal_entry);
     }
@@ -383,7 +393,7 @@ pub fn complete_work_order(
         })
         .collect();
     append_journal_entries_to_db(
-        db,
+        &staging,
         &caller.actor.id,
         "ops-complete",
         Some(&out.order.plant),
@@ -393,10 +403,10 @@ pub fn complete_work_order(
     let mut final_order = out.order;
     if req.close_when_complete.unwrap_or(false)
         && final_order.status == OpsWorkOrderStatus::Completed
-        && let Ok(closed) = ops.close_order(db, caller.actor, &wo_id, completion_date)
+        && let Ok(closed) = ops.close_order(&staging, caller.actor, &wo_id, completion_date)
     {
         append_journal_entries_to_db(
-            db,
+            &staging,
             &caller.actor.id,
             "ops-complete",
             Some(&closed.order.plant),
@@ -404,6 +414,9 @@ pub fn complete_work_order(
         )?;
         final_order = closed.order;
     }
+
+    staging.record_expected("wo", wo_id_str, wo_version)?;
+    staging.commit()?;
 
     sync_wo_to_master(db, &ops, &final_order);
     sync_master_wo_issued(db, wo_id_str, &pre_master_issued, &backflushed_by_part)?;

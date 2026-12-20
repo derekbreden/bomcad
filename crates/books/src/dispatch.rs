@@ -22,12 +22,12 @@ use crate::ag_domain::{
 };
 use crate::assets_loans::{
     DisposeFixedAssetV2Request, RegisterFixedAssetV2Request,
-    amortization_schedule, compute_1099_summary, dispose_fixed_asset_v2, fixed_asset_schedule,
+    amortization_schedule, compute_1099_summary, dispose_fixed_asset, fixed_asset_schedule,
     link_loan_payments, list_fixed_assets, list_loan_draws, list_loan_payments, list_loans,
     list_vendor_tax_profiles, loan_summaries,
     post_reviewed_depreciation, preview_depreciation, record_loan_draw, record_loan_payment,
     record_vendor_1099_payment,
-    register_fixed_asset_v2, register_loan, upsert_vendor_tax_profile,
+    register_fixed_asset, register_loan, upsert_vendor_tax_profile,
 };
 use crate::banking::{
     ImportStatementOptionsRequest, complete_reconciliation, create_and_match_from_statement,
@@ -39,7 +39,7 @@ use crate::banking::{
 };
 use crate::builds_sales::{
     CreateInvoiceV4Request,
-    RecordCustomerCreditRequest, RecordCustomerPaymentV2Request, create_customer_invoice_v4,
+    RecordCustomerCreditRequest, RecordCustomerPaymentV2Request, create_customer_invoice,
     create_payment_link, list_customer_deposits,
     list_customer_invoices, list_stock,
     record_customer_credit, record_customer_deposit, record_customer_payment,
@@ -47,7 +47,7 @@ use crate::builds_sales::{
 };
 use crate::checks::{
     WriteCheckV2Request, build_voucher_check_doc, list_checks, next_check_number, render_check_pdf,
-    confirm_check_print, void_check, write_check_v2,
+    confirm_check_print, void_check, write_check,
 };
 use crate::crm_service::{
     DEFAULT_CREW_HOURLY_RATE, DEFAULT_SERVICE_MILEAGE_RATE,
@@ -61,18 +61,18 @@ use crate::export_zip::{
 };
 use crate::pdf::render_invoice_pdf;
 use crate::purchasing::{
-    PayBillV2Request, list_vendor_bills, pay_vendor_bill_v2, record_vendor_bill_submission,
+    PayBillV2Request, list_vendor_bills, pay_vendor_bill, record_vendor_bill_submission,
     record_vendor_credit,
 };
 use crate::receipts::{approve_receipt, ingest_receipt, list_receipts};
 use crate::reports::{
     PostManualJournalV2Request, close_month, dimension_profit_and_loss,
     financial_statements, list_closed_periods, list_journal_entries,
-    lock_tax_year, owner_dashboard, post_manual_journal_v2, reopen_month, reverse_journal,
+    lock_tax_year, owner_dashboard, post_manual_journal, reopen_month, reverse_journal,
 };
 use crate::tax_payroll::{
-    BoundedUsTaxV2Request, PayrollRegisterImportV2Request, calculate_bounded_us_tax_v2,
-    fuel_tax_credit_summary, get_tax_profile, import_payroll_register_v2, list_fuel_purchases,
+    BoundedUsTaxV2Request, PayrollRegisterImportV2Request, calculate_bounded_us_tax,
+    fuel_tax_credit_summary, get_tax_profile, import_payroll_register, list_fuel_purchases,
     list_payroll_imports, payroll_tax_filing_summary, record_fuel_purchase,
     reverse_payroll_register, upsert_tax_profile,
 };
@@ -188,12 +188,13 @@ pub fn dispatch_json(ws: &BooksWorkspace, op: &str, mut params: Value) -> ErpRes
         "books.journal.list" => to_val(list_journal_entries(ws, parse_req(&params)?)?),
         "books.cash.plan" => to_val(crate::cash_plan::schedule(ws, parse_req(&params)?)?),
         "books.journal.post" => {
-            post_ws::<PostManualJournalV2Request, _>(ws, &params, post_manual_journal_v2)
+            post_ws::<PostManualJournalV2Request, _>(ws, &params, post_manual_journal)
         }
         "books.journal.reverse" => post_ws(ws, &params, reverse_journal),
         "books.bills.record" => post_ws(ws, &params, record_vendor_bill_submission),
-        "books.bills.pay" => post_ws::<PayBillV2Request, _>(ws, &params, pay_vendor_bill_v2),
+        "books.bills.pay" => post_ws::<PayBillV2Request, _>(ws, &params, pay_vendor_bill),
         "books.bills.credit" => post_ws(ws, &params, record_vendor_credit),
+        "books.fx.revalue" => post_ws(ws, &params, crate::purchasing::revalue_foreign_currency_balances),
         "books.bills.list" => {
             let as_of = opt_date(&params, "as_of")?.unwrap_or_else(today_utc);
             to_val(list_vendor_bills(ws, as_of)?)
@@ -203,7 +204,7 @@ pub fn dispatch_json(ws: &BooksWorkspace, op: &str, mut params: Value) -> ErpRes
             to_val(list_stock(ws, as_of)?)
         }
         "books.invoices.create" => {
-            post_ws::<CreateInvoiceV4Request, _>(ws, &params, create_customer_invoice_v4)
+            post_ws::<CreateInvoiceV4Request, _>(ws, &params, create_customer_invoice)
         }
         "books.invoices.apply_credit" => post_ws(ws, &params, crate::builds_sales::apply_customer_credit),
         "books.invoices.credit" => {
@@ -277,7 +278,7 @@ pub fn dispatch_json(ws: &BooksWorkspace, op: &str, mut params: Value) -> ErpRes
             to_val(paper_reconcile_history(ws, parse_req(&params)?)?)
         }
         "books.reconcile.paper_reopen" => post_ws(ws, &params, paper_reconcile_reopen),
-        "books.checks.write" => post_ws::<WriteCheckV2Request, _>(ws, &params, write_check_v2),
+        "books.checks.write" => post_ws::<WriteCheckV2Request, _>(ws, &params, write_check),
         "books.checks.confirm_print" => post_ws(ws, &params, confirm_check_print),
         "books.checks.void" => post_ws(ws, &params, void_check),
         "books.checks.list" => to_val(list_checks(ws)?),
@@ -375,12 +376,12 @@ pub fn dispatch_json(ws: &BooksWorkspace, op: &str, mut params: Value) -> ErpRes
         }
         "books.tax.profile.upsert" => post_ws(ws, &params, upsert_tax_profile),
         "books.tax.profile.get" => to_val(get_tax_profile(ws)?),
-        "books.tax.quote" => to_val(calculate_bounded_us_tax_v2(
+        "books.tax.quote" => to_val(calculate_bounded_us_tax(
             ws,
             parse_req::<BoundedUsTaxV2Request>(&params)?,
         )?),
         "books.payroll.import" => {
-            post_ws::<PayrollRegisterImportV2Request, _>(ws, &params, import_payroll_register_v2)
+            post_ws::<PayrollRegisterImportV2Request, _>(ws, &params, import_payroll_register)
         }
         "books.payroll.reverse" => post_ws(ws, &params, reverse_payroll_register),
         "books.payroll.list" => to_val(list_payroll_imports(ws)?),
@@ -402,7 +403,7 @@ pub fn dispatch_json(ws: &BooksWorkspace, op: &str, mut params: Value) -> ErpRes
             to_val(fuel_tax_credit_summary(ws, year)?)
         }
         "books.assets.register" => {
-            post_ws::<RegisterFixedAssetV2Request, _>(ws, &params, register_fixed_asset_v2)
+            post_ws::<RegisterFixedAssetV2Request, _>(ws, &params, register_fixed_asset)
         }
         "books.assets.list" => to_val(list_fixed_assets(ws)?),
         "books.assets.preview_depreciation" => to_val(preview_depreciation(ws, &parse_req(&params)?)?),
@@ -411,7 +412,7 @@ pub fn dispatch_json(ws: &BooksWorkspace, op: &str, mut params: Value) -> ErpRes
             to_val(post_reviewed_depreciation(ws, parse_req(&params)?, reviewed)?)
         }
         "books.assets.dispose" => {
-            post_ws::<DisposeFixedAssetV2Request, _>(ws, &params, dispose_fixed_asset_v2)
+            post_ws::<DisposeFixedAssetV2Request, _>(ws, &params, dispose_fixed_asset)
         }
         "books.assets.schedule" => {
             let year = opt_i32(&params, "tax_year")?

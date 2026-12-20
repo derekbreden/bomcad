@@ -5,12 +5,12 @@
 //! - In `TaxExecutionMode::Live`, HTTP/network/4xx/5xx failures ALWAYS return `Err(...)` and
 //!   are NEVER silently swallowed or downgraded to local rates.
 //! - Local bounded US sales tax calculation (`bomcad_compliance::UsSalesTaxPack` /
-//!   `bomcad_books::calculate_bounded_us_tax_v2`) runs ONLY when explicitly configured in
+//!   `bomcad_books::calculate_bounded_us_tax`) runs ONLY when explicitly configured in
 //!   `TaxExecutionMode::ExplicitOfflineLocal`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bomcad_books::{BooksWorkspace, BoundedUsTaxV2Request, calculate_bounded_us_tax_v2};
+use bomcad_books::{BooksWorkspace, BoundedUsTaxV2Request, calculate_bounded_us_tax};
 use bomcad_compliance::us_tax::TaxableCategory;
 use bomcad_compliance::{
     ExemptionCertificate, ExemptionKind, NexusConfig, NexusType, StateNexus, UsRateTable,
@@ -162,7 +162,7 @@ pub trait ExternalTaxAdapter: Send + Sync {
 }
 
 /// Deterministic offline US sales tax calculation powered by `bomcad_compliance::UsSalesTaxPack`
-/// (matching `bomcad_books::calculate_bounded_us_tax_v2`). Invoked ONLY in explicit offline mode.
+/// (matching `bomcad_books::calculate_bounded_us_tax`). Invoked ONLY in explicit offline mode.
 pub fn calculate_explicit_offline_us_tax(
     provider_label: &str,
     req: &ExternalTaxRequest,
@@ -352,14 +352,14 @@ pub fn calculate_explicit_offline_us_tax(
 }
 
 /// Explicit offline fallback backed directly by a tenant's [`BooksWorkspace`] via
-/// [`bomcad_books::calculate_bounded_us_tax_v2`].
+/// [`bomcad_books::calculate_bounded_us_tax`].
 pub fn calculate_explicit_offline_with_workspace(
     ws: &BooksWorkspace,
     req: &ExternalTaxRequest,
 ) -> AdapterResult<ExternalTaxQuote> {
     let subtotal = req.subtotal() + req.shipping_amount;
     let first_category = req.lines.first().and_then(|l| l.item_category);
-    let bounded = calculate_bounded_us_tax_v2(
+    let bounded = calculate_bounded_us_tax(
         ws,
         BoundedUsTaxV2Request {
             date: req.date,

@@ -5806,6 +5806,7 @@ export type components = {
             can_approve_eco: boolean;
             can_approve_po: boolean;
             can_close_period: boolean;
+            can_collect_payment: boolean;
             can_configure_quote: boolean;
             can_create_draft_po: boolean;
             can_create_requisition: boolean;
@@ -7862,7 +7863,7 @@ export type components = {
             valid_until?: string | null;
         };
         /** @enum {string} */
-        Role: "admin" | "engineer" | "buyer" | "planner" | "warehouse_operator" | "shop_floor_operator" | "sales_rep" | "accountant" | "quality_inspector" | "auditor" | "agent";
+        Role: "admin" | "engineer" | "buyer" | "planner" | "warehouse_operator" | "shop_floor_operator" | "sales_rep" | "cashier" | "accountant" | "quality_inspector" | "auditor" | "agent";
         RunFitRulesRequest: {
             cad_path?: string;
             company?: string;
@@ -8526,6 +8527,7 @@ export type components = {
             currency: string;
             /** Format: uint64 */
             event_count: number;
+            head_chain_hash: string | null;
             /** Format: uint64 */
             latest_seq: number;
             passed: boolean;

@@ -199,6 +199,7 @@ def check_rust_harnesses() -> None:
         ("bomcad-mrp", "aps_overlap_tests"),
         ("bomcad-books", "books_differential"),
         ("bomcad-books", "banking_and_period_differential"),
+        ("bomcad-integrations", "quickbooks_roundtrip_fuzzer"),
         ("bomcad-server", "idempotency_tests"),
     ]:
         run(["cargo", "test", "--locked", "-p", crate, "--test", test_bin])
@@ -221,7 +222,7 @@ def check_rust_harnesses() -> None:
             "bomcad-books",
         ]
     )
-    print("rust: 12 agrees_with_lean harnesses, 8 differential/retry suites, workspace verify, and financial clippy passed")
+    print("rust: 12 agrees_with_lean harnesses, 9 differential/migration/retry suites, workspace verify, and financial clippy passed")
 
 
 def main() -> None:

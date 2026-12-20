@@ -117,6 +117,8 @@ pub fn actor_sign_off(actor: &Actor, display_name: &str, is_agent: bool) -> Acti
         "buyer"
     } else if actor.roles.contains(&Role::SalesRep) {
         "sales"
+    } else if actor.roles.contains(&Role::Cashier) {
+        "cashier"
     } else if actor.roles.contains(&Role::Planner) {
         "planner"
     } else if actor.roles.contains(&Role::WarehouseOperator) {

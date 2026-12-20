@@ -273,7 +273,7 @@ impl AccountRole {
     }
 
     /// Explicit Financial Statement Version tag passed to `bomcad_finance::AccountDef::with_fsv_section`
-    /// so `IncomeStatement.account_sections` matches UI P&L totals to `$0.00` without legacy code collisions.
+    /// so `IncomeStatement.account_sections` matches UI P&L totals to `$0.00` without code collisions.
     pub fn to_fsv_section(self, account_type: AccountType, code: &str) -> &'static str {
         match account_type {
             AccountType::Revenue => match code {

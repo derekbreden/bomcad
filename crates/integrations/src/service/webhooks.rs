@@ -10,7 +10,7 @@ use bomcad_books::{
     ActionSignOff, BooksWorkspace, CreateInvoiceV3Request, ImportStatementOptionsRequest,
     InvoiceLineV2, ProcessorPayoutRequest, RawStatementLine, RecognizeCustomerDepositRequest,
     RecordCustomerDepositRequest, RecordCustomerPaymentV2Request, StatementFormat,
-    create_customer_invoice_v3, import_statement_with_options, list_customer_deposits,
+    create_customer_invoice, import_statement_with_options, list_customer_deposits,
     recognize_customer_deposit, record_customer_deposit, record_customer_payment,
     record_processor_payout, small_biz_accounts,
 };
@@ -548,7 +548,7 @@ fn ingest_verified_webhook_event(
                         });
                     }
                     let inv_id = format!("SHOP-{order_id}");
-                    if let Ok(inv) = create_customer_invoice_v3(
+                    if let Ok(inv) = create_customer_invoice(
                         ws,
                         CreateInvoiceV3Request {
                             invoice_id: inv_id.clone(),

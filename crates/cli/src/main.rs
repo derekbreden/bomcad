@@ -3,6 +3,7 @@
 //! A scene command prints one JSON object on stdout: `{"ok":true,"elapsed_ms":N,"result":{...}}`,
 //! or `{"ok":false,"error":"..."}` with exit status 1. A project command (`project`, `parts`,
 //! `link`, `checks`) prints lines for a person, or with `--json` the engine's reply unchanged.
+mod books;
 mod daemon;
 mod erp;
 mod mcp;
@@ -28,44 +29,44 @@ use std::{
 #[command(
     name = "bomcad",
     version,
-    about = "Measure, look at and point into any CAD export. Lengths in mm, volumes in mm³.\n\nStart with `bomcad reference`: what bomcad answers, how a project folder is laid out, and the topics it prints in full. Each CAD tool an AI assistant gets is also a command of the same name, with the same answer."
+    about = "Local-first verified accounting, inventory/manufacturing ERP, and 3D CAD workspace.\n\nStart with `bomcad serve --workspace <dir>`, `bomcad verify --manifest`, `bomcad migrate quickbooks`, `bomcad books`, or `bomcad reference` for 3D CAD tools."
 )]
 struct Args {
     /// Scene alias from bomcad.toml, or a path. Defaults to BOMCAD_SCENE, then bomcad.toml.
-    #[arg(short = 's', long, global = true)]
+    #[arg(short = 's', long, global = true, hide_short_help = true, help_heading = "CAD & Scene Options")]
     scene: Option<String>,
     /// Unit of length (mm, cm, m, in, ft) for a file that states none: STL, OBJ, and glTF, whose standard says metres.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide_short_help = true, help_heading = "CAD & Scene Options")]
     units: Option<String>,
     /// Axis that points up (y or z) for a file that states none: STL, OBJ, and glTF, whose standard says y.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide_short_help = true, help_heading = "CAD & Scene Options")]
     up: Option<String>,
-    /// Directory to find bomcad.toml from and read relative paths against (default: here).
+    /// Directory to find bomcad.toml or `.bomcad/tenants/` from and read relative paths against (default: here).
     #[arg(long, global = true)]
     root: Option<PathBuf>,
     /// Answer in this process instead of the shared resident daemon.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide_short_help = true, help_heading = "CAD & Scene Options")]
     no_daemon: bool,
     /// Socket of the resident daemon (default: one per build under /tmp/bomcad-<uid>/).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide_short_help = true, help_heading = "CAD & Scene Options")]
     socket: Option<PathBuf>,
     /// Memory the daemon may hold in decoded scenes before it lets the oldest go, in MiB.
-    #[arg(long, global = true, default_value_t = 768)]
+    #[arg(long, global = true, default_value_t = 768, hide_short_help = true, help_heading = "CAD & Scene Options")]
     cache_mb: u64,
     /// Minutes without a request before a daemon this call starts exits; 0 keeps it running.
-    #[arg(long, global = true, default_value_t = 15.0)]
+    #[arg(long, global = true, default_value_t = 15.0, hide_short_help = true, help_heading = "CAD & Scene Options")]
     idle_minutes: f64,
     /// Print the whole reply as JSON instead of lines.
     #[arg(long, global = true)]
     json: bool,
     /// Print the link to what the command shows instead of the answer.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide_short_help = true, help_heading = "CAD & Scene Options")]
     link: bool,
     /// Write links in the direct carrier, `bomcad:`, instead of `https://bomcad.com/open#`.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide_short_help = true, help_heading = "CAD & Scene Options")]
     direct: bool,
     /// Read the project's manifest from this file instead of its bomcad.toml.
-    #[arg(long, global = true, value_name = "BOMCAD.TOML")]
+    #[arg(long, global = true, value_name = "BOMCAD.TOML", hide_short_help = true, help_heading = "CAD & Scene Options")]
     config: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
@@ -183,9 +184,11 @@ enum Action {
     Erp(erp::ErpArgs),
     /// Import QuickBooks (.IIF/CSV/QBO JSON) or SAP LTMC extracts into a tenant vault with automatic tie-out.
     Migrate(migrate::MigrateArgs),
+    /// Import bank statements (CSV/OFX/JSON) and export CPA `.zip` packages or QuickBooks `.IIF` files.
+    Books(books::BooksArgs),
     /// Import and inspect SAP HANA SQL full-copy production sandboxes.
     Sandbox(sandbox::SandboxArgs),
-    /// Verify a workspace's ledger balances, closed periods, checkpoint hashes, stock layers, deposits, and subledgers.
+    /// Verify a workspace's event chain, ledger balances, closed periods, stock layers, deposits, and subledgers (or print `--manifest`).
     Verify(verify::VerifyArgs),
     /// The resident daemon's state, if one is running.
     Status,
@@ -474,6 +477,15 @@ fn run() -> Result<i32> {
                 started,
             );
         }
+        Action::Books(books_args) => {
+            return books::run_books(
+                books_args,
+                &cwd,
+                args.root.as_deref(),
+                args.json,
+                started,
+            );
+        }
         Action::Sandbox(sandbox_args) => {
             return sandbox::run_sandbox(
                 sandbox_args,
@@ -525,7 +537,7 @@ fn run() -> Result<i32> {
         config: args.config,
     };
     let query = match command {
-        Action::Migrate(_) | Action::Sandbox(_) | Action::Verify(_) => {
+        Action::Migrate(_) | Action::Books(_) | Action::Sandbox(_) | Action::Verify(_) => {
             unreachable!("handled before --root canonicalize")
         }
         Action::Daemon => {

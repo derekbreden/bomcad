@@ -64,7 +64,7 @@ fn print_confirmation_is_separate_from_a_pdf_clearance_and_voiding() {
     let tmp = TempDir::new().unwrap();
     let ws = books(&tmp);
     let issue = |method: &str| {
-        write_check_v2(&ws, serde_json::from_value(serde_json::json!({
+        write_check(&ws, serde_json::from_value::<crate::checks::WriteCheckV2Request>(serde_json::json!({
             "issue_method": method,
             "bank_account_code": "1100",
             "date": "2026-06-10",
@@ -422,9 +422,9 @@ fn write_check_v2_settles_multiple_ap_bills_renders_pdf_and_traces_cash_basis_pn
         payee_vendor_id: Some("V-FUEL".into()),
         ..payment.clone()
     };
-    let error = write_check_v2(&ws, wrong_vendor).unwrap_err();
+    let error = write_check(&ws, wrong_vendor).unwrap_err();
     assert!(error.to_string().contains("separate check"));
-    let chk = write_check_v2(&ws, payment).unwrap();
+    let chk = write_check(&ws, payment).unwrap();
     assert_eq!(chk.total_amount, dec("2000.00"));
     assert_eq!(
         chk.applied_bill_ids,
@@ -460,7 +460,7 @@ fn write_check_v2_settles_multiple_ap_bills_renders_pdf_and_traces_cash_basis_pn
     );
     assert_eq!(cash_pl.net_income, dec("-2000.00"));
 
-    // Also test pay_vendor_bill_v2 with payment_method: "check" emits linked check register entry!
+    // Also test pay_vendor_bill with payment_method: "check" emits linked check register entry!
     crate::purchasing::record_vendor_bill(
         &ws,
         crate::purchasing::RecordBillRequest {
@@ -479,7 +479,7 @@ fn write_check_v2_settles_multiple_ap_bills_renders_pdf_and_traces_cash_basis_pn
         },
     )
     .unwrap();
-    crate::purchasing::pay_vendor_bill_v2(
+    crate::purchasing::pay_vendor_bill(
         &ws,
         crate::purchasing::PayBillV2Request {
             payment_id: "AP-CHK-103".into(),
@@ -487,6 +487,8 @@ fn write_check_v2_settles_multiple_ap_bills_renders_pdf_and_traces_cash_basis_pn
             vendor_id: Some("V-COOP".into()),
             date: d(2026, 5, 10),
             amount: dec("350.00"),
+            currency: None,
+            fx_rate_to_functional: None,
             pay_from_account: "1100".into(),
             reference: "CHK 1002".into(),
             payment_method: Some("check".into()),
@@ -635,7 +637,7 @@ fn void_ap_check_reopens_applied_bills_and_hydrates_vendor_address_on_direct_che
         },
     )
     .unwrap();
-    let ap_chk = write_check_v2(
+    let ap_chk = write_check(
         &ws,
         WriteCheckV2Request {
             issue_method: None,

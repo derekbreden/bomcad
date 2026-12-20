@@ -794,8 +794,66 @@ fn posting_requires_a_human_with_sales_stock_and_accounting_access_at_this_locat
         assert!(shop.attempt(forged, &actor, false).is_err());
     }
     assert_eq!(shop.db.latest_seq().unwrap(), before);
+    actor.roles = vec![Role::Cashier];
+    let cashier_sale = shop.attempt(sale(), &actor, false).unwrap();
+    assert_eq!(cashier_sale.status, "paid");
+
+    // Cashier must NOT be able to post manual journals, close periods, alter COA, or export CPA ZIP.
+    let cashier_caller = FinanceCaller {
+        actor: &actor,
+        display_name: "Cashier",
+        is_agent: false,
+    };
+    for (op, body) in [
+        (
+            "books.journal.post",
+            json!({
+                "company": "BIKES",
+                "date": "2026-04-03",
+                "memo": "Unauthorized manual adjustment",
+                "lines": [
+                    { "account": "1000", "debit": "10.00", "credit": "0.00" },
+                    { "account": "4000", "debit": "0.00", "credit": "10.00" }
+                ]
+            }),
+        ),
+        (
+            "books.period.close",
+            json!({ "company": "BIKES", "year": 2026, "month": 4 }),
+        ),
+        (
+            "books.accounts.create",
+            json!({ "company": "BIKES", "code": "6999", "name": "Rogue", "account_type": "expense" }),
+        ),
+        (
+            "books.export.accountant_zip",
+            json!({ "company": "BIKES", "from": "2026-01-01", "to": "2026-12-31" }),
+        ),
+        (
+            "books.invoices.credit",
+            json!({
+                "company": "BIKES",
+                "credit_id": "CM-UNLINKED",
+                "date": "2026-04-03",
+                "customer_id": "CUST-1",
+                "customer_name": "Unauthorized Customer",
+                "amount": "25.00",
+                "description": "Arbitrary credit without receipt"
+            }),
+        ),
+    ] {
+        let err = execute_books_op(&shop.db, shop.dir.path(), cashier_caller, op, body)
+            .expect_err(&format!("Role::Cashier must be blocked from {op}"));
+        assert!(
+            matches!(err, bomcad_books::finance_service::FinanceError::Forbidden(_)),
+            "expected Forbidden for Role::Cashier on {op}, got {err:?}"
+        );
+    }
+
+    // Accountant + WarehouseOperator combo still works for a second till receipt.
+    let shop2 = Shop::open(1);
     actor.roles = vec![Role::Accountant, Role::WarehouseOperator];
-    shop.attempt(sale(), &actor, false).unwrap();
+    shop2.attempt(sale(), &actor, false).unwrap();
 }
 
 #[test]

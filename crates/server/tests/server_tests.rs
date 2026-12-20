@@ -1356,7 +1356,7 @@ async fn tenant_verify_endpoint_returns_deterministic_openapi_verified_report() 
     assert_eq!(first["data"]["passed"], true);
     assert_eq!(first["data"]["company_code"], "SHOP");
     assert_eq!(first["data"]["company_name"], "Verify Bike Shop LLC");
-    assert_eq!(first["data"]["checks"].as_array().map(|a| a.len()), Some(6));
+    assert_eq!(first["data"]["checks"].as_array().map(|a| a.len()), Some(7));
 
     let (st, _, second) = send_json(
         &router,

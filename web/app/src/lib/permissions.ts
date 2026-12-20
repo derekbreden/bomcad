@@ -49,6 +49,8 @@ export function holdsRole(required: string, caps: CapabilityMap, roles: readonly
       return caps.can_release_production && caps.can_post_stock;
     case "sales_rep":
       return caps.can_write_sales;
+    case "cashier":
+      return caps.can_write_sales && caps.can_post_stock && caps.can_collect_payment;
     default:
       return false;
   }

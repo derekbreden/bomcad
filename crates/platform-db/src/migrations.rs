@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use bomcad_erp_core::{ErpError, ErpResult};
 
 /// Current built-in schema version applied by `bomcad-platform-db`.
-pub const LATEST_SCHEMA_VERSION: u32 = 4;
+pub const LATEST_SCHEMA_VERSION: u32 = 5;
 
 /// Static versioned SQL migration definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -639,6 +639,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "http_idempotency_keys",
         sql: MIGRATION_HTTP_IDEMPOTENCY_SQL,
     },
+    Migration {
+        version: 5,
+        name: "event_log_hash_chain",
+        sql: "",
+    },
 ];
 
 /// Returns the current SQLite `PRAGMA user_version`.
@@ -758,6 +763,11 @@ fn apply_migration_if_pending(
              CREATE INDEX IF NOT EXISTS idx_tenant_files_company_entity
                  ON tenant_files(company, linked_entity_kind, linked_entity_id);",
         )?;
+    }
+    if version == 5 {
+        ensure_column_exists(&tx, "events", "prev_hash", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column_exists(&tx, "events", "event_hash", "TEXT NOT NULL DEFAULT ''")?;
+        crate::event_chain::backfill_event_hash_chain_in_tx(&tx)?;
     }
     tx.execute(
         "INSERT INTO _schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",

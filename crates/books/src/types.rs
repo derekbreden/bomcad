@@ -97,6 +97,7 @@ impl ActionSignOff {
             "accountant" | "bookkeeper" | "cpa" => Role::Accountant,
             "buyer" => Role::Buyer,
             "sales" => Role::SalesRep,
+            "cashier" | "counter" | "clerk" => Role::Cashier,
             "planner" => Role::Planner,
             "warehouse" => Role::WarehouseOperator,
             "shop_floor" => Role::ShopFloorOperator,

@@ -8,7 +8,7 @@ use bomcad_compliance::us_tax::{
     TaxableCategory, UsTaxRateEntry, normalize_us_state,
 };
 use bomcad_compliance::{
-    ExemptionCertificate, ExemptionKind, NexusConfig, StateNexus, UsRateTable, UsSalesTaxPack,
+    ExemptionCertificate, NexusConfig, StateNexus, UsRateTable, UsSalesTaxPack,
 };
 use bomcad_erp_core::{
     AccountCode, AccountType, CompliancePack, CostCenter, Currency, DimensionTags, ErpError,
@@ -25,6 +25,47 @@ use crate::purchasing::company_party_info;
 use crate::reports::{FARM_TAX_LINE, extract_schedule_f_line_key};
 use crate::types::{ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, round_ccy};
 use crate::workspace::BooksWorkspace;
+
+fn decimal_to_minor_u128(amount: Decimal, scale: u32, label: &str) -> ErpResult<u128> {
+    if amount < Decimal::ZERO {
+        return Err(ErpError::Validation(format!(
+            "{label} cannot be negative ({amount})"
+        )));
+    }
+    let normalized = amount.normalize();
+    if normalized.scale() > scale {
+        return Err(ErpError::Validation(format!(
+            "{label} precision ({}) exceeds currency scale ({scale})",
+            normalized.scale()
+        )));
+    }
+    let factor = 10u128
+        .checked_pow(scale - normalized.scale())
+        .ok_or_else(|| ErpError::Validation(format!("{label} scale overflow")))?;
+    normalized
+        .mantissa()
+        .unsigned_abs()
+        .checked_mul(factor)
+        .ok_or_else(|| ErpError::Validation(format!("{label} minor-unit overflow")))
+}
+
+fn minor_u128_to_decimal(units: u128, scale: u32, label: &str) -> ErpResult<Decimal> {
+    let signed = i128::try_from(units)
+        .map_err(|_| ErpError::Validation(format!("{label} exceeds decimal range")))?;
+    Decimal::try_from_i128_with_scale(signed, scale)
+        .map_err(|err| ErpError::Validation(format!("{label} decimal conversion failed: {err}")))
+}
+
+fn rate_decimal_to_ppm(rate: Decimal) -> ErpResult<u32> {
+    if rate < Decimal::ZERO {
+        return Err(ErpError::Validation(format!(
+            "tax rate cannot be negative ({rate})"
+        )));
+    }
+    let scaled = (rate * Decimal::from(1_000_000u32)).round();
+    u32::try_from(scaled.mantissa())
+        .map_err(|_| ErpError::Validation(format!("tax rate out of bounds ({rate})")))
+}
 
 /// IRS Form 4136 credit rate per gallon for undyed diesel used off-road ($0.244 excise - $0.001 LUST).
 pub const FORM_4136_UNDYED_DIESEL_RATE: &str = "0.243";
@@ -195,8 +236,7 @@ pub fn get_tax_profile(ws: &BooksWorkspace) -> ErpResult<TaxProfile> {
     }
 }
 
-/// Legacy request to calculate bounded US destination sales tax (preserved for backward-compatible
-/// struct literals; pass [`BoundedUsTaxV2Request`] to specify `item_category`).
+/// Request to calculate bounded US destination sales tax (use [`BoundedUsTaxV2Request`] to specify `item_category`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BoundedUsTaxRequest {
     pub date: NaiveDate,
@@ -315,14 +355,7 @@ pub fn calculate_bounded_us_tax(
     ws: &BooksWorkspace,
     req: impl Into<BoundedUsTaxV2Request>,
 ) -> ErpResult<BoundedTaxQuote> {
-    calculate_bounded_us_tax_v2(ws, req.into())
-}
-
-/// Concrete-typed v2 entry point for JSON/FFI dispatchers supporting `item_category`.
-pub fn calculate_bounded_us_tax_v2(
-    ws: &BooksWorkspace,
-    req: BoundedUsTaxV2Request,
-) -> ErpResult<BoundedTaxQuote> {
+    let req: BoundedUsTaxV2Request = req.into();
     let profile = get_tax_profile(ws)?;
     let effective_category = req
         .item_category
@@ -411,30 +444,9 @@ pub fn calculate_bounded_us_tax_v2(
 
     if let Some(ref cert_id) = effective_cert_id {
         if pack.get_exemption(cert_id).is_none() {
-            let state_list = if req.ship_to_country.trim().eq_ignore_ascii_case("US")
-                && !req.ship_to_state.trim().is_empty()
-            {
-                vec![req.ship_to_state.trim().to_ascii_uppercase()]
-            } else {
-                vec![]
-            };
-            pack.register_exemption(ExemptionCertificate {
-                certificate_id: cert_id.clone(),
-                buyer_tax_id: req.buyer_tax_id.clone().unwrap_or_default(),
-                kind: match effective_category {
-                    TaxableCategory::AgriculturalInput => ExemptionKind::Agricultural,
-                    TaxableCategory::CncMachiningManufacturing => {
-                        ExemptionKind::IndustrialManufacturing
-                    }
-                    _ => ExemptionKind::Resale,
-                },
-                states: state_list,
-                valid_from: NaiveDate::from_ymd_opt(2020, 1, 1)
-                    .ok_or_else(|| ErpError::Validation("invalid exemption valid_from date".into()))?,
-                valid_until: NaiveDate::from_ymd_opt(2035, 12, 31)
-                    .ok_or_else(|| ErpError::Validation("invalid exemption valid_until date".into()))?,
-                description: "Registered buyer exemption certificate".to_string(),
-            })?;
+            return Err(ErpError::Validation(format!(
+                "exemption certificate '{cert_id}' is not registered in the company tax profile; register it before claiming a tax exemption"
+            )));
         }
     } else if let Some(buyer_tid) = req
         .buyer_tax_id
@@ -516,6 +528,24 @@ pub fn calculate_bounded_us_tax_v2(
 
     match pack.calculate_tax(&mut inv) {
         Ok(res) => {
+            let scale = ws.currency().minor_units();
+            let basis_u = decimal_to_minor_u128(round_ccy(inv.subtotal, ws.currency()), scale, "taxable subtotal")?;
+            let tax_u = decimal_to_minor_u128(round_ccy(inv.tax_total, ws.currency()), scale, "tax total")?;
+            let combined_rate: Decimal = res.breakdown.iter().map(|b| b.rate).sum();
+            let rate_ppm = rate_decimal_to_ppm(combined_rate)?;
+            let verified_quote = bomcad_erp_kernel::tax_payroll::verify_tax_quote(
+                basis_u,
+                tax_u,
+                rate_ppm,
+                1_000_000,
+                res.exempt_reason.is_some(),
+            )
+            .map_err(|err| ErpError::Validation(format!("sales tax verification failed: {err:?}")))?;
+            let verified_sub = minor_u128_to_decimal(verified_quote.taxable_basis(), scale, "taxable subtotal")?;
+            let verified_tax = minor_u128_to_decimal(verified_quote.tax_amount(), scale, "tax total")?;
+            let verified_grand = minor_u128_to_decimal(verified_quote.gross_total(), scale, "tax grand total")?;
+            let _ = (verified_quote.rate_ppm(), verified_quote.is_exempt());
+
             let sign = if req.is_credit_note {
                 Decimal::from(-1)
             } else {
@@ -532,9 +562,9 @@ pub fn calculate_bounded_us_tax_v2(
                 filing_status:
                     "not_filed (local calculation only; external state filing tracked separately)"
                         .to_string(),
-                subtotal: inv.subtotal * sign,
-                tax_total: inv.tax_total * sign,
-                grand_total: inv.grand_total * sign,
+                subtotal: verified_sub * sign,
+                tax_total: verified_tax * sign,
+                grand_total: verified_grand * sign,
                 exempt_or_unsupported_reason: res.exempt_reason,
                 breakdown: res.breakdown,
             })
@@ -566,8 +596,7 @@ pub fn calculate_bounded_us_tax_v2(
 // 2. External Payroll Import (Form 941 & Form 943 / H-2A Agricultural Payroll)
 // ============================================================================
 
-/// Legacy payroll register import request (preserved for backward-compatible struct literals;
-/// pass [`PayrollRegisterImportV2Request`] to specify Form 943 / H-2A agricultural payroll flags).
+/// Payroll register import request (use [`PayrollRegisterImportV2Request`] to specify Form 943 / H-2A agricultural flags).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PayrollRegisterImportRequest {
     pub batch_id: String,
@@ -787,12 +816,12 @@ struct PayrollImportedEventMirror {
     cost_center_count: usize,
 }
 
-/// Imports an external payroll register directly into the Universal Journal with strict idempotency
+/// Imports an external payroll register into the Universal Journal with strict idempotency
 /// by `batch_id`.
 ///
 /// Key statutory accounting invariants:
-/// - Employer payroll taxes ALWAYS credit `2230` (`accounts::EMPLOYER_PAYROLL_TAX_PAYABLE`) and
-///   NEVER touch `2200` (`accounts::TAX_PAYABLE` / Sales Tax Payable).
+/// - Employer payroll taxes credit `2230` (`accounts::EMPLOYER_PAYROLL_TAX_PAYABLE`) and do not
+///   touch `2200` (`accounts::TAX_PAYABLE` / Sales Tax Payable).
 /// - Employee withholdings credit `2220` (`accounts::WITHHOLDING_TAX_PAYABLE`).
 /// - Form 943 agricultural payroll and IRC § 3121(b)(1) FICA-exempt H-2A wages are tracked and
 ///   dimension-tagged separately from FICA-subject wages.
@@ -801,14 +830,7 @@ pub fn import_payroll_register(
     ws: &BooksWorkspace,
     req: impl Into<PayrollRegisterImportV2Request>,
 ) -> ErpResult<PayrollImportSummary> {
-    import_payroll_register_v2(ws, req.into())
-}
-
-/// Concrete-typed v2 entry point for JSON/FFI dispatchers supporting Form 943 / H-2A flags.
-pub fn import_payroll_register_v2(
-    ws: &BooksWorkspace,
-    req: PayrollRegisterImportV2Request,
-) -> ErpResult<PayrollImportSummary> {
+    let req: PayrollRegisterImportV2Request = req.into();
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.payroll.import")?;
@@ -835,15 +857,10 @@ pub fn import_payroll_register_v2(
         event_type: Some("books.payroll_imported".to_string()),
         ..Default::default()
     })?;
-    if let Some(ev) = prior.into_iter().next() {
-        let mut prev: PayrollImportSummary = serde_json::from_value(ev.payload)?;
-        prev.idempotent_replay = true;
-        prev.is_reversed = reversed_journal_entry_ids(ws)?.contains(&prev.payroll_journal_id);
-        return Ok(prev);
-    }
+    let existing_prior = prior.into_iter().next();
 
     // Ensure `2230` Employer Payroll Tax Payable exists in the company's COA so employer payroll
-    // liabilities NEVER bleed into `2200` Sales Tax Payable.
+    // liabilities never bleed into `2200` Sales Tax Payable.
     ensure_system_books_account(
         ws,
         &req.sign_off,
@@ -871,12 +888,6 @@ pub fn import_payroll_register_v2(
     let is_ag_farm_profile = ws.business_profile() == Some(BusinessProfile::AgFarm);
     let ccy = ws.currency();
 
-    let mut total_gross_wages = Decimal::ZERO;
-    let mut total_fica_subject_wages = Decimal::ZERO;
-    let mut total_h2a_exempt_wages = Decimal::ZERO;
-    let mut total_employer_taxes = Decimal::ZERO;
-    let mut total_employee_withholdings = Decimal::ZERO;
-    let mut total_net_pay = Decimal::ZERO;
     let mut has_any_h2a = false;
     let mut warnings = Vec::new();
 
@@ -889,6 +900,8 @@ pub fn import_payroll_register_v2(
         enterprise_tag: Option<String>,
     }
 
+    let scale = ccy.minor_units();
+    let mut verified_lines = Vec::with_capacity(req.lines.len());
     let mut normalized_lines = Vec::with_capacity(req.lines.len());
     for l in &req.lines {
         let cc_str = l.cost_center.trim();
@@ -911,11 +924,6 @@ pub fn import_payroll_register_v2(
                 "payroll batch '{batch_id}' cost center '{cc_str}' contains negative amounts"
             )));
         }
-        if gross != emp_wh + net {
-            return Err(ErpError::Validation(format!(
-                "unbalanced payroll line for cost center '{cc_str}': gross_wages ({gross}) != withholdings ({emp_wh}) + net_pay ({net})"
-            )));
-        }
 
         let h2a_wages = match l.h2a_exempt_wages {
             Some(explicit) => {
@@ -933,26 +941,49 @@ pub fn import_payroll_register_v2(
         if h2a_wages > Decimal::ZERO || l.is_h2a_exempt {
             has_any_h2a = true;
         }
-        let fica_wages = gross - h2a_wages;
-        let is_h2a_only = h2a_wages == gross && gross > Decimal::ZERO;
-        if is_h2a_only && emp_tax > Decimal::ZERO {
+
+        let gross_u = decimal_to_minor_u128(gross, scale, "gross_wages")?;
+        let emp_wh_u = decimal_to_minor_u128(emp_wh, scale, "employee_withholdings")?;
+        let net_u = decimal_to_minor_u128(net, scale, "net_pay")?;
+        let emp_tax_u = decimal_to_minor_u128(emp_tax, scale, "employer_taxes")?;
+        let h2a_u = decimal_to_minor_u128(h2a_wages, scale, "h2a_exempt_wages")?;
+        let verified_line = bomcad_erp_kernel::tax_payroll::verify_payroll_line(
+            gross_u, emp_wh_u, net_u, emp_tax_u, h2a_u,
+        )
+        .map_err(|err| match err {
+            bomcad_erp_kernel::tax_payroll::PayrollError::UnbalancedLine => ErpError::Validation(format!(
+                "unbalanced payroll line for cost center '{cc_str}': gross_wages ({gross}) != withholdings ({emp_wh}) + net_pay ({net})"
+            )),
+            bomcad_erp_kernel::tax_payroll::PayrollError::H2aExceedsGross => ErpError::Validation(format!(
+                "payroll batch '{batch_id}' cost center '{cc_str}': h2a_exempt_wages ({h2a_wages}) must be within 0..={gross}"
+            )),
+            other => ErpError::Validation(format!(
+                "payroll line verification failed for cost center '{cc_str}': {other:?}"
+            )),
+        })?;
+        let fica_wages = minor_u128_to_decimal(verified_line.fica_subject_wages(), scale, "fica_subject_wages")?;
+        let verified_h2a = minor_u128_to_decimal(verified_line.h2a_exempt_wages(), scale, "h2a_exempt_wages")?;
+        let verified_emp_tax = minor_u128_to_decimal(verified_line.employer_taxes(), scale, "employer_taxes")?;
+        let _ = (
+            verified_line.gross_wages(),
+            verified_line.employee_withholdings(),
+            verified_line.net_pay(),
+            verified_line.employer_total_cost(),
+        );
+        verified_lines.push(verified_line);
+
+        let is_h2a_only = verified_h2a == gross && gross > Decimal::ZERO;
+        if is_h2a_only && verified_emp_tax > Decimal::ZERO {
             warnings.push(format!(
-                "Cost center '{cc_str}' is 100% H-2A agricultural wages (FICA/FUTA exempt per IRC § 3121(b)(1)) yet carries employer_taxes={emp_tax}; verify this is a non-FICA state assessment only."
+                "Cost center '{cc_str}' is 100% H-2A agricultural wages (FICA/FUTA exempt per IRC § 3121(b)(1)) yet carries employer_taxes={verified_emp_tax}; verify this is a non-FICA state assessment only."
             ));
         }
 
-        total_gross_wages += gross;
-        total_fica_subject_wages += fica_wages;
-        total_h2a_exempt_wages += h2a_wages;
-        total_employer_taxes += emp_tax;
-        total_employee_withholdings += emp_wh;
-        total_net_pay += net;
-
         normalized_lines.push(NormalizedLine {
             cost_center: CostCenter::new(cc_str),
-            h2a_wages,
+            h2a_wages: verified_h2a,
             fica_wages,
-            employer_taxes: emp_tax,
+            employer_taxes: verified_emp_tax,
             is_h2a_only,
             enterprise_tag: l
                 .enterprise_tag
@@ -963,12 +994,45 @@ pub fn import_payroll_register_v2(
         });
     }
 
-    let total_payroll_expense = total_gross_wages + total_employer_taxes;
-    if total_payroll_expense <= Decimal::ZERO {
-        return Err(ErpError::Validation(format!(
-            "payroll batch '{batch_id}' total payroll expense must be positive"
-        )));
-    }
+    let verified_batch = bomcad_erp_kernel::tax_payroll::verify_payroll_batch(&verified_lines)
+        .map_err(|err| match err {
+            bomcad_erp_kernel::tax_payroll::PayrollError::NonPositiveExpense => ErpError::Validation(format!(
+                "payroll batch '{batch_id}' total payroll expense must be positive"
+            )),
+            other => ErpError::Validation(format!(
+                "payroll batch '{batch_id}' verification failed: {other:?}"
+            )),
+        })?;
+    let total_gross_wages =
+        minor_u128_to_decimal(verified_batch.total_gross_wages(), scale, "total_gross_wages")?;
+    let total_fica_subject_wages = minor_u128_to_decimal(
+        verified_batch.total_fica_subject_wages(),
+        scale,
+        "total_fica_subject_wages",
+    )?;
+    let total_h2a_exempt_wages = minor_u128_to_decimal(
+        verified_batch.total_h2a_exempt_wages(),
+        scale,
+        "total_h2a_exempt_wages",
+    )?;
+    let total_employer_taxes = minor_u128_to_decimal(
+        verified_batch.total_employer_taxes(),
+        scale,
+        "total_employer_taxes",
+    )?;
+    let total_employee_withholdings = minor_u128_to_decimal(
+        verified_batch.total_employee_withholdings(),
+        scale,
+        "total_employee_withholdings",
+    )?;
+    let total_net_pay =
+        minor_u128_to_decimal(verified_batch.total_net_pay(), scale, "total_net_pay")?;
+    let total_payroll_expense = minor_u128_to_decimal(
+        verified_batch.total_employer_cost(),
+        scale,
+        "total_payroll_expense",
+    )?;
+    let _ = (verified_batch.line_count(), total_payroll_expense);
 
     let employer_tax_exp_acct = if is_ag_farm_profile && total_employer_taxes > Decimal::ZERO {
         farm_employer_tax_account(ws, &catalog, &req.sign_off)?
@@ -1065,7 +1129,7 @@ pub fn import_payroll_register_v2(
         ));
     }
     if total_employer_taxes > Decimal::ZERO {
-        // Strictly credit 2230 EMPLOYER_PAYROLL_TAX_PAYABLE — NEVER 2200 TAX_PAYABLE (Sales Tax)!
+        // Strictly credit 2230 EMPLOYER_PAYROLL_TAX_PAYABLE rather than 2200 TAX_PAYABLE (Sales Tax).
         je_lines.push(JournalLine::credit(
             accounts::EMPLOYER_PAYROLL_TAX_PAYABLE,
             total_employer_taxes,
@@ -1095,6 +1159,61 @@ pub fn import_payroll_register_v2(
         lines: je_lines,
         posted_by: actor.id.clone(),
     };
+
+    let total_tax_remit = total_employee_withholdings + total_employer_taxes;
+    if let Some(ev) = existing_prior {
+        let mut prev: PayrollImportSummary = serde_json::from_value(ev.payload)?;
+        let expected_remit_present = req.tax_remittance_date.is_some() && total_tax_remit > Decimal::ZERO;
+        let same_metadata = prev.payroll_form == effective_form
+            && prev.is_agricultural_form_943 == is_form_943
+            && prev.total_gross_wages == total_gross_wages
+            && prev.total_fica_subject_wages == total_fica_subject_wages
+            && prev.total_h2a_exempt_wages == total_h2a_exempt_wages
+            && prev.total_employer_taxes == total_employer_taxes
+            && prev.total_employee_withholdings == total_employee_withholdings
+            && prev.total_net_pay == total_net_pay
+            && prev.tax_remittance_journal_id.is_some() == expected_remit_present;
+        let same_remit_date = match (prev.tax_remittance_journal_id.as_deref(), req.tax_remittance_date) {
+            (Some(remit_je_id), Some(want_date)) => crate::accounts::find_existing_journal(ws, remit_je_id)?
+                .is_some_and(|je| je.entry.posting_date == want_date),
+            (None, None) => true,
+            (None, Some(_)) => total_tax_remit.is_zero(),
+            (Some(_), None) => false,
+        };
+        let same_lines = crate::accounts::find_existing_journal(ws, &prev.payroll_journal_id)?
+            .is_some_and(|stored| {
+                if stored.entry.posting_date != req.posting_date {
+                    return false;
+                }
+                let fp = |j: &JournalEntry| {
+                    let mut rows: Vec<(String, Decimal, Decimal, Option<String>, Option<String>, String)> = j
+                        .lines
+                        .iter()
+                        .map(|l| {
+                            (
+                                l.account.as_str().to_string(),
+                                l.debit,
+                                l.credit,
+                                l.cost_center.as_ref().map(|c| c.as_str().to_string()),
+                                l.dimensions.as_ref().and_then(|d| d.enterprise.clone()),
+                                l.memo.clone(),
+                            )
+                        })
+                        .collect();
+                    rows.sort();
+                    rows
+                };
+                fp(&stored.entry) == fp(&entry)
+            });
+        if !same_metadata || !same_remit_date || !same_lines {
+            return Err(ErpError::Validation(format!(
+                "payroll batch '{batch_id}' already exists with different dates, form, allocations, amounts, or remittance details; use a new batch_id or reverse the prior batch"
+            )));
+        }
+        prev.idempotent_replay = true;
+        prev.is_reversed = reversed_journal_entry_ids(ws)?.contains(&prev.payroll_journal_id);
+        return Ok(prev);
+    }
 
     let engine = build_finance_engine(ws)?;
     let (posted_pr, je_ev) = engine.prepare_journal(ws.store(), &actor, entry)?;
@@ -1129,9 +1248,10 @@ pub fn import_payroll_register_v2(
     )
     .with_occurred_at(date_to_utc(req.posting_date));
     pr_ev.causation_id = Some(posted_pr.event_id);
-    ws.store().append(&[je_ev, pr_ev])?;
 
-    let total_tax_remit = total_employee_withholdings + total_employer_taxes;
+    // Stage optional tax remittance journal before appending ANY event so a closed remittance
+    // period rolls back cleanly with zero partial wage postings.
+    let mut batch_events = vec![je_ev, pr_ev];
     let mut remit_je_id = None;
     if let Some(remit_date) = req.tax_remittance_date
         && total_tax_remit > Decimal::ZERO
@@ -1146,7 +1266,6 @@ pub fn import_payroll_register_v2(
             ));
         }
         if total_employer_taxes > Decimal::ZERO {
-            // Strictly debit 2230 EMPLOYER_PAYROLL_TAX_PAYABLE — NEVER 2200 Sales Tax Payable!
             remit_lines.push(JournalLine::debit(
                 accounts::EMPLOYER_PAYROLL_TAX_PAYABLE,
                 total_employer_taxes,
@@ -1172,8 +1291,9 @@ pub fn import_payroll_register_v2(
             lines: remit_lines,
             posted_by: actor.id.clone(),
         };
-        let posted = engine.post_journal(ws.store(), &actor, remit_je)?;
-        remit_je_id = Some(posted.entry.id);
+        let (posted_remit, remit_ev) = engine.prepare_journal(ws.store(), &actor, remit_je)?;
+        remit_je_id = Some(posted_remit.entry.id);
+        batch_events.push(remit_ev);
     }
 
     let boundary_note = if is_form_943 {
@@ -1213,7 +1333,8 @@ pub fn import_payroll_register_v2(
         serde_json::to_value(&summary)?,
     )
     .with_occurred_at(date_to_utc(req.posting_date));
-    ws.store().append(&[ev])?;
+    batch_events.push(ev);
+    ws.store().append(&batch_events)?;
     Ok(summary)
 }
 
@@ -1951,7 +2072,7 @@ mod tests {
     fn persisted_tax_profile_and_category_taxability_work_without_transient_nexus() {
         let (_tmp, ws) = books();
 
-        // Persist CA, OH, TX, NE, WI nexus once into the books!
+        // Persist CA, OH, TX, NE, WI nexus once into the books.
         let saved = upsert_tax_profile(
             &ws,
             UpsertTaxProfileRequest {
@@ -1966,7 +2087,7 @@ mod tests {
         let loaded = get_tax_profile(&ws).unwrap();
         assert_eq!(loaded.nexus_states, vec!["CA", "NE", "OH", "TX", "WI"]);
 
-        // Quote WITHOUT passing transient `nexus_states` — uses persisted TaxProfile!
+        // Quote without passing transient `nexus_states` — uses persisted TaxProfile.
         // 1. CA San Francisco lawn mowing = EXEMPT (0%)
         let ca_lawn = calculate_bounded_us_tax(
             &ws,
@@ -2003,7 +2124,7 @@ mod tests {
         assert!(oh_lawn.supported);
         assert_eq!(oh_lawn.tax_total, dec("30.00"));
 
-        // 3. NE Wahoo (68066) agricultural input = EXEMPT (0%) vs retail goods = 5.5% (NOT Omaha 7%!)
+        // 3. NE Wahoo (68066) agricultural input = exempt (0%) vs retail goods = 5.5% (not Omaha 7%).
         let ne_ag = calculate_bounded_us_tax(
             &ws,
             BoundedUsTaxV2Request {
@@ -2038,7 +2159,7 @@ mod tests {
         assert!(ne_goods.supported);
         assert_eq!(ne_goods.tax_total, dec("55.00"));
 
-        // 4. Unlisted CA city (Fresno 93721) tangible goods -> unsupported, NOT San Jose 9.375%!
+        // 4. Unlisted CA city (Fresno 93721) tangible goods -> unsupported, not San Jose 9.375%.
         let fresno = calculate_bounded_us_tax(
             &ws,
             BoundedUsTaxV2Request {
@@ -2107,7 +2228,7 @@ mod tests {
         assert_eq!(res.total_h2a_exempt_wages, dec("4000.00"));
         assert_eq!(res.employer_tax_liability_account, AccountCode::from("2230"));
 
-        // Verify Trial Balance: 2230 has $229.50 credit, 2220 has $500.00 credit, 2200 is $0.00!
+        // Verify Trial Balance: 2230 has $229.50 credit, 2220 has $500.00 credit, 2200 is $0.00.
         let engine = build_finance_engine(&ws).unwrap();
         let tb = engine
             .trial_balance(ws.store(), ws.company(), d(2026, 7, 31))
@@ -2153,7 +2274,7 @@ mod tests {
     fn form_4136_fuel_tax_credit_separates_dyed_undyed_and_highway_gallons() {
         let (_tmp, ws) = books();
 
-        // 1. Dyed off-road diesel: 2,500 gal -> $0.00 Form 4136 credit (bought tax-free!)
+        // 1. Dyed off-road diesel: 2,500 gal -> $0.00 Form 4136 credit (bought tax-free).
         record_fuel_purchase(
             &ws,
             RecordFuelPurchaseRequest {
@@ -2174,7 +2295,7 @@ mod tests {
         )
         .unwrap();
 
-        // 2. Undyed clear diesel used off-road on combine: 1,000 gal -> $243.00 Form 4136 credit!
+        // 2. Undyed clear diesel used off-road on combine: 1,000 gal -> $243.00 Form 4136 credit.
         record_fuel_purchase(
             &ws,
             RecordFuelPurchaseRequest {
@@ -2195,7 +2316,7 @@ mod tests {
         )
         .unwrap();
 
-        // 3. Off-road gasoline for farm ATV/auger: 200 gal -> $36.60 Form 4136 credit!
+        // 3. Off-road gasoline for farm ATV/auger: 200 gal -> $36.60 Form 4136 credit.
         record_fuel_purchase(
             &ws,
             RecordFuelPurchaseRequest {
@@ -2216,7 +2337,7 @@ mod tests {
         )
         .unwrap();
 
-        // 4. Highway diesel for grain semi: 800 gal -> $0.00 credit!
+        // 4. Highway diesel for grain semi: 800 gal -> $0.00 credit.
         record_fuel_purchase(
             &ws,
             RecordFuelPurchaseRequest {
@@ -2371,8 +2492,8 @@ mod tests {
             sign_off: owner(),
         }).unwrap();
 
-        let first = import_payroll_register_v2(&ws, harvest_payroll()).unwrap();
-        let replay = import_payroll_register_v2(&ws, harvest_payroll()).unwrap();
+        let first = import_payroll_register(&ws, harvest_payroll()).unwrap();
+        let replay = import_payroll_register(&ws, harvest_payroll()).unwrap();
         assert!(replay.idempotent_replay);
         assert_eq!(replay.payroll_journal_id, first.payroll_journal_id);
         let catalog = load_accounts_catalog(&ws).unwrap();
@@ -2420,7 +2541,7 @@ mod tests {
                 sign_off: owner(),
             }).unwrap();
         }
-        import_payroll_register_v2(&ws, harvest_payroll()).unwrap();
+        import_payroll_register(&ws, harvest_payroll()).unwrap();
         let engine = build_finance_engine(&ws).unwrap();
         let trial = engine.trial_balance(ws.store(), ws.company(), d(2026, 12, 31)).unwrap();
         assert_eq!(trial.account_debit_minus_credit("6712"), dec("306"));
@@ -2434,7 +2555,7 @@ mod tests {
         use crate::types::AccountingBasis;
 
         let (_tmp, ws) = farm_books();
-        let res = import_payroll_register_v2(&ws, harvest_payroll()).unwrap();
+        let res = import_payroll_register(&ws, harvest_payroll()).unwrap();
 
         assert!(res.is_agricultural_form_943);
         assert_eq!(res.total_gross_wages, dec("6500.00"));

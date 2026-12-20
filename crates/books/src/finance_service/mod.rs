@@ -497,6 +497,8 @@ pub fn caller_sign_off(caller: FinanceCaller<'_>) -> ActionSignOff {
         "buyer"
     } else if caller.actor.roles.contains(&Role::SalesRep) {
         "sales"
+    } else if caller.actor.roles.contains(&Role::Cashier) {
+        "cashier"
     } else if caller.actor.roles.contains(&Role::Planner) {
         "planner"
     } else if caller.actor.roles.contains(&Role::WarehouseOperator) {
@@ -888,7 +890,7 @@ pub fn post_close_period(
         CloseMonthRequest {
             year,
             month,
-            require_bank_reconciliation: req_body.require_bank_reconciliation.unwrap_or(false),
+            require_bank_reconciliation: req_body.require_bank_reconciliation.unwrap_or(true),
             sign_off: caller_sign_off(caller),
         },
     )

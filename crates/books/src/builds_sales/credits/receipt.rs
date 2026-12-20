@@ -37,6 +37,7 @@ pub(super) fn return_to_receipt(
         .find(|i| i.invoice_id == id && i.status == "paid")
         .ok_or_else(invalid)?;
     let sale = invoice.counter_sale.ok_or_else(invalid)?;
+    super::super::counter::check_counter_permissions(actor, ws.company(), &sale.plant)?;
     let choose = || ErpError::Validation("Choose the item being returned on this receipt.".into());
     let line_no = match (req.source_receipt_line, invoice.lines.len()) {
         (None, 1) => 1,

@@ -110,7 +110,7 @@ impl Drop for ReadConnGuard<'_> {
 /// Database-per-tenant ACID SQLite WAL pool with atomic CQRS materialized projections.
 ///
 /// - **Writer**: single serialized read-write WAL connection (`journal_mode=WAL`,
-///   `busy_timeout=5000`, `foreign_keys=ON`, `synchronous=NORMAL`).
+///   `busy_timeout=5000`, `foreign_keys=ON`, `synchronous=FULL`).
 /// - **Readers**: pool of `SQLITE_OPEN_READ_ONLY` WAL connections checked out via RAII
 ///   [`ReadConnGuard`] for true concurrent reads with zero writer contention.
 /// - **Security**: enforces `0o700` directory permissions, `0o600` file permissions on
@@ -123,6 +123,40 @@ pub struct TenantDb {
 }
 
 impl TenantDb {
+    /// Opens an existing file-backed tenant SQLite database strictly read-only (`SQLITE_OPEN_READ_ONLY`
+    /// with `PRAGMA query_only = ON`), performing no schema migrations, file writes, or idempotency cleanup.
+    pub fn open_read_only(db_path: impl AsRef<Path>) -> ErpResult<Self> {
+        let path = db_path.as_ref().to_path_buf();
+        validate_db_and_sidecars_no_symlink(&path)?;
+        if !path.is_file() {
+            return Err(ErpError::NotFound(format!(
+                "workspace database not found at '{}'",
+                path.display()
+            )));
+        }
+        let open_ro = || -> ErpResult<Connection> {
+            let conn = Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            configure_reader_pragmas(&conn)?;
+            conn.execute_batch("PRAGMA query_only = ON;")?;
+            Ok(conn)
+        };
+        let writer = open_ro()?;
+        let readers = vec![open_ro()?, open_ro()?];
+        Ok(Self {
+            path: Some(path),
+            writer: Mutex::new(writer),
+            readers: ReaderPool::FileBacked {
+                conns: Mutex::new(readers),
+                available: Condvar::new(),
+                size: 2,
+            },
+            upcasters: UpcasterRegistry::new(),
+        })
+    }
+
     /// Opens or creates a file-backed tenant SQLite WAL database with the default reader pool size (6).
     pub fn open(db_path: impl AsRef<Path>) -> ErpResult<Self> {
         Self::open_with_upcasters(db_path, DEFAULT_READER_POOL_SIZE, UpcasterRegistry::new())
@@ -164,6 +198,10 @@ impl TenantDb {
         )?;
         configure_writer_pragmas(&writer)?;
         run_migrations(&mut writer)?;
+        let _ = crate::http_idempotency::clear_stale_in_flight_http_idempotency(
+            &writer,
+            crate::http_idempotency::DEFAULT_IN_FLIGHT_LEASE_SECS,
+        )?;
         harden_sqlite_files(&path)?;
 
         let mut readers = Vec::with_capacity(pool_size);
@@ -394,6 +432,11 @@ impl TenantDb {
     /// O(1) list of known companies read from `proj_meta` / `proj_companies` (zero `events` scans).
     pub fn known_companies(&self) -> ErpResult<Vec<CompanyCode>> {
         self.with_reader(read_known_companies)
+    }
+
+    /// Recomputes and verifies the SHA-256 hash chain across every row in `events`.
+    pub fn verify_event_hash_chain(&self) -> ErpResult<crate::event_chain::EventChainVerification> {
+        self.with_reader(crate::event_chain::verify_event_hash_chain_on_conn)
     }
 
     /// Atomically allocates the next monotonic sequence number for `prefix_key` inside `BEGIN IMMEDIATE`.
@@ -1314,7 +1357,7 @@ fn configure_writer_pragmas(conn: &Connection) -> ErpResult<()> {
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+         PRAGMA synchronous = FULL;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -16000;",
@@ -1334,36 +1377,69 @@ fn configure_reader_pragmas(conn: &Connection) -> ErpResult<()> {
 }
 
 fn insert_event_row(tx: &Connection, ev: &EventEnvelope) -> ErpResult<Option<u64>> {
+    let event_id_str = ev.id.to_string();
+    let occurred_at_str = ev.occurred_at.to_rfc3339();
+    let recorded_at_str = ev.recorded_at.to_rfc3339();
+    let plant_str = ev.plant.as_ref().map(|p| p.as_str());
+    let causation_str = ev.causation_id.map(|u| u.to_string());
+    let reverses_str = ev.reverses.map(|u| u.to_string());
     let payload_json = serde_json::to_string(&ev.payload)?;
+    let prev_hash = crate::event_chain::latest_event_hash_in_tx(tx)?;
     let changed = tx.execute(
         "INSERT OR IGNORE INTO events ( \
             event_id, schema_version, occurred_at, recorded_at, company, plant, actor_id, writer_id, \
             aggregate_type, aggregate_id, correlation_id, causation_id, reverses, git_commit, \
-            event_type, payload_json \
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            event_type, payload_json, prev_hash, event_hash \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, '')",
         params![
-            ev.id.to_string(),
+            event_id_str,
             ev.schema_version,
-            ev.occurred_at.to_rfc3339(),
-            ev.recorded_at.to_rfc3339(),
+            occurred_at_str,
+            recorded_at_str,
             ev.company.as_str(),
-            ev.plant.as_ref().map(|p| p.as_str()),
+            plant_str,
             ev.actor_id,
             ev.writer_id,
             ev.aggregate_type,
             ev.aggregate_id,
             ev.correlation_id,
-            ev.causation_id.map(|u| u.to_string()),
-            ev.reverses.map(|u| u.to_string()),
+            causation_str,
+            reverses_str,
             ev.git_commit,
             ev.event_type,
             payload_json,
+            prev_hash,
         ],
     )?;
     if changed == 0 {
         return Ok(None);
     }
-    Ok(Some(tx.last_insert_rowid() as u64))
+    let seq = tx.last_insert_rowid() as u64;
+    let event_hash = crate::event_chain::compute_event_chain_hash(
+        &prev_hash,
+        &crate::event_chain::EventChainRow {
+            seq,
+            event_id: &event_id_str,
+            schema_version: ev.schema_version,
+            occurred_at: &occurred_at_str,
+            recorded_at: &recorded_at_str,
+            company: ev.company.as_str(),
+            plant: plant_str,
+            actor_id: &ev.actor_id,
+            writer_id: &ev.writer_id,
+            aggregate_type: &ev.aggregate_type,
+            aggregate_id: &ev.aggregate_id,
+            correlation_id: ev.correlation_id.as_deref(),
+            causation_id: causation_str.as_deref(),
+            reverses: reverses_str.as_deref(),
+            git_commit: ev.git_commit.as_deref(),
+            event_type: &ev.event_type,
+            payload_json: &payload_json,
+        },
+    );
+    tx.prepare_cached("UPDATE events SET event_hash = ?1 WHERE seq = ?2")?
+        .execute(params![event_hash, seq as i64])?;
+    Ok(Some(seq))
 }
 
 pub(crate) fn reject_symlink_path(path: &Path, label: &str) -> ErpResult<()> {

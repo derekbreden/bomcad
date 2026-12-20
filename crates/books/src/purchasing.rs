@@ -6,7 +6,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use bomcad_erp_core::{
-    AccountCode, AccountType, Actor, DimensionTags, ErpError, ErpResult, EventEnvelope,
+    AccountCode, AccountType, Actor, Currency, DimensionTags, ErpError, ErpResult, EventEnvelope,
     EventFilter, EventStore, InMemoryEventStore, InvoiceKind, PartId, PartyTaxInfo, TaxInvoice,
     TaxInvoiceLine, Unit, accounts,
 };
@@ -65,6 +65,20 @@ pub struct BooksBill {
     pub amount: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub open_amount: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<Currency>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub fx_rate_to_functional: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub functional_amount: Option<Decimal>,
     pub status: String,
     pub days_past_due: i64,
     pub aging_bucket: AgingBucket,
@@ -105,8 +119,8 @@ pub struct RecordBillRequest {
     pub sign_off: ActionSignOff,
 }
 
-/// Extended v2 vendor bill request supporting BOTH legacy single-`offset_account` payloads AND
-/// multi-line `lines: Vec<BillLineInput>` (with optional per-line `dimensions`) under ONE vendor
+/// Vendor bill request supporting either a single `offset_account` or
+/// multi-line `lines: Vec<BillLineInput>` (with optional per-line `dimensions`) under one vendor
 /// invoice number, plus automatic `2110` GR/IR -> `5100` PPV variance sweep on receipt match.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordBillV2Request {
@@ -128,6 +142,14 @@ pub struct RecordBillV2Request {
     pub description: String,
     #[serde(default, deserialize_with = "de_opt_decimal_flex")]
     pub amount: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<Currency>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_decimal_flex"
+    )]
+    pub fx_rate_to_functional: Option<Decimal>,
     #[serde(default)]
     pub lines: Vec<BillLineInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,6 +177,8 @@ impl From<RecordBillRequest> for RecordBillV2Request {
             offset_account: r.offset_account,
             description: r.description,
             amount: Some(r.amount),
+            currency: None,
+            fx_rate_to_functional: None,
             lines: Vec::new(),
             dimensions: None,
             final_receipt_match: false,
@@ -275,6 +299,14 @@ pub struct PayBillV2Request {
     pub date: NaiveDate,
     #[serde(deserialize_with = "de_decimal_flex")]
     pub amount: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<Currency>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_decimal_flex"
+    )]
+    pub fx_rate_to_functional: Option<Decimal>,
     pub pay_from_account: String,
     #[serde(default)]
     pub reference: String,
@@ -298,6 +330,8 @@ impl From<PayBillRequest> for PayBillV2Request {
             vendor_id: r.vendor_id,
             date: r.date,
             amount: r.amount,
+            currency: None,
+            fx_rate_to_functional: None,
             pay_from_account: r.pay_from_account,
             reference: r.reference,
             payment_method: None,
@@ -353,6 +387,20 @@ struct BillMetaPayload {
     description: String,
     #[serde(with = "rust_decimal::serde::str")]
     amount: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    currency: Option<Currency>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    fx_rate_to_functional: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    functional_amount: Option<Decimal>,
     journal_entry_id: String,
     attachment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -507,7 +555,31 @@ fn prepare_vendor_bill(
         return Err(ErpError::Validation("vendor_id must not be empty".into()));
     }
 
-    let ccy = ws.currency();
+    let fn_ccy = ws.currency();
+    let ccy = req.currency.unwrap_or(fn_ccy);
+    let fx_rate = match req.fx_rate_to_functional {
+        Some(r) => {
+            if r <= Decimal::ZERO {
+                return Err(ErpError::Validation(
+                    "fx_rate_to_functional must be positive".into(),
+                ));
+            }
+            if ccy == fn_ccy && r != Decimal::ONE {
+                return Err(ErpError::Validation(format!(
+                    "fx_rate_to_functional must be 1 for functional currency {fn_ccy}"
+                )));
+            }
+            r
+        }
+        None => {
+            if ccy != fn_ccy {
+                return Err(ErpError::Validation(format!(
+                    "fx_rate_to_functional is required when recording a bill in {ccy} (functional currency is {fn_ccy})"
+                )));
+            }
+            Decimal::ONE
+        }
+    };
     let catalog = load_accounts_catalog(ws)?;
     let is_multiline = !req.lines.is_empty();
 
@@ -695,7 +767,7 @@ fn prepare_vendor_bill(
         issue_datetime: date_to_utc(req.date),
         due_date,
         currency: ccy,
-        fx_rate_to_functional: Decimal::ONE,
+        fx_rate_to_functional: fx_rate,
         seller: PartyTaxInfo {
             legal_name: resolved_vendor_name.clone(),
             tax_id: vendor_id.to_string(),
@@ -754,7 +826,7 @@ fn prepare_vendor_bill(
                 &req.dimensions,
             );
         }
-        engine.prepare_ap_invoice_with_lines(ws.store(), actor, &tax_invoice, ccy, dist)?
+        engine.prepare_ap_invoice_with_lines(ws.store(), actor, &tax_invoice, fn_ccy, dist)?
     } else if let Some(ref rec) = matched_receipt
         && offset_code.as_str() == accounts::GR_IR_CLEARING
     {
@@ -774,13 +846,13 @@ fn prepare_vendor_bill(
             req.final_receipt_match,
             &req.dimensions,
         );
-        engine.prepare_ap_invoice_with_lines(ws.store(), actor, &tax_invoice, ccy, dist)?
+        engine.prepare_ap_invoice_with_lines(ws.store(), actor, &tax_invoice, fn_ccy, dist)?
     } else if req.dimensions.is_some() {
         engine.prepare_ap_invoice_with_lines(
             ws.store(),
             actor,
             &tax_invoice,
-            ccy,
+            fn_ccy,
             vec![SubledgerDistributionLine {
                 account: offset_code.clone(),
                 is_debit: true,
@@ -796,11 +868,12 @@ fn prepare_vendor_bill(
             ws.store(),
             actor,
             &tax_invoice,
-            ccy,
+            fn_ccy,
             Some(offset_code.clone()),
         )?
     };
 
+    let fn_amt = round_ccy(amt * fx_rate, fn_ccy);
     let meta_payload = BillMetaPayload {
         internal_bill_id: internal_id.clone(),
         bill_id: bill_id.to_string(),
@@ -813,6 +886,9 @@ fn prepare_vendor_bill(
         offset_account: offset_code.clone(),
         description: desc.clone(),
         amount: amt,
+        currency: Some(ccy),
+        fx_rate_to_functional: Some(fx_rate),
+        functional_amount: Some(fn_amt),
         journal_entry_id: posted.journal.entry.id.clone(),
         attachment_id: attachment_id.clone(),
         lines: normalized_lines.clone(),
@@ -843,6 +919,9 @@ fn prepare_vendor_bill(
         description: desc,
         amount: amt,
         open_amount: amt,
+        currency: Some(ccy),
+        fx_rate_to_functional: Some(fx_rate),
+        functional_amount: Some(fn_amt),
         status: "open".to_string(),
         days_past_due: 0,
         aging_bucket: AgingBucket::Current,
@@ -926,20 +1005,13 @@ fn settle_receipt(
     });
 }
 
-/// Pays all or part of an open vendor bill from any Bank or Business Credit Card account.
-/// Idempotent by `payment_id`. Accepts either [`PayBillRequest`] or [`PayBillV2Request`].
+/// Pays all or part of an open vendor bill from any Bank or Business Credit Card account,
+/// optionally recording a linked Check Register entry. Idempotent by `payment_id`.
 pub fn pay_vendor_bill(
     ws: &BooksWorkspace,
     req: impl Into<PayBillV2Request>,
 ) -> ErpResult<SubledgerSettlementPosting> {
-    pay_vendor_bill_v2(ws, req.into())
-}
-
-/// Concrete-typed v2 bill payment entry point supporting optional linked Check Register recording.
-pub fn pay_vendor_bill_v2(
-    ws: &BooksWorkspace,
-    req: PayBillV2Request,
-) -> ErpResult<SubledgerSettlementPosting> {
+    let req: PayBillV2Request = req.into();
     ws.post_events(|| prepare_bill_payment(ws, &req))
 }
 
@@ -1070,15 +1142,45 @@ fn prepare_bill_payment(
     }
 
     let engine = build_finance_engine(ws)?;
+    let fn_ccy = ws.currency();
+    let open_bill_ccy = engine
+        .open_ap_items(ws.store(), ws.company(), NaiveDate::MAX)?
+        .into_iter()
+        .find(|i| i.invoice_id == internal_id)
+        .map(|i| i.currency);
+    let pay_ccy = req.currency.or(open_bill_ccy).unwrap_or(fn_ccy);
+    let pay_fx = match req.fx_rate_to_functional {
+        Some(r) => {
+            if r <= Decimal::ZERO {
+                return Err(ErpError::Validation(
+                    "fx_rate_to_functional must be positive".into(),
+                ));
+            }
+            if pay_ccy == fn_ccy && r != Decimal::ONE {
+                return Err(ErpError::Validation(format!(
+                    "fx_rate_to_functional must be 1 for functional currency {fn_ccy}"
+                )));
+            }
+            r
+        }
+        None => {
+            if pay_ccy != fn_ccy {
+                return Err(ErpError::Validation(format!(
+                    "fx_rate_to_functional is required when paying a bill in {pay_ccy} (functional currency is {fn_ccy})"
+                )));
+            }
+            Decimal::ONE
+        }
+    };
     let pay_acct_code = pay_acct.code.clone();
     let ap_req = ApPaymentRequest {
         payment_id: pay_id.to_string(),
         company: ws.company().clone(),
         invoice_id: internal_id.clone(),
         payment_date: req.date,
-        amount: round_ccy(req.amount, ws.currency()),
-        currency: ws.currency(),
-        fx_rate_to_functional: Decimal::ONE,
+        amount: round_ccy(req.amount, pay_ccy),
+        currency: pay_ccy,
+        fx_rate_to_functional: pay_fx,
         cash_account: Some(pay_acct.code),
         reference: if req.reference.trim().is_empty() {
             pay_id.to_string()
@@ -1229,6 +1331,9 @@ fn prepare_vendor_credit(
         } else {
             -amt
         },
+        currency: Some(ws.currency()),
+        fx_rate_to_functional: Some(Decimal::ONE),
+        functional_amount: Some(-amt),
         status: if req.apply_to_bill_id.is_some() {
             "applied".to_string()
         } else {
@@ -1248,6 +1353,7 @@ pub fn list_vendor_bills(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Ven
     let engine = build_finance_engine(ws)?;
     let reversed = engine.reversed_entry_ids_as_of(ws.store(), ws.company(), as_of)?;
     let open_items = engine.open_ap_items(ws.store(), ws.company(), as_of)?;
+    let active_revals = engine.active_revaluation_deltas(ws.store(), ws.company(), as_of)?;
     let open_map: BTreeMap<String, _> = open_items
         .into_iter()
         .map(|i| (i.invoice_id.clone(), i))
@@ -1271,25 +1377,52 @@ pub fn list_vendor_bills(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Ven
             continue;
         }
         seen_ids.insert(m.internal_bill_id.clone());
-        let (open_amt, days_past, bucket, status) = match open_map.get(&m.internal_bill_id) {
-            Some(it) => {
-                let st = if it.days_past_due > 0 {
-                    "overdue"
-                } else if it.open_amount < m.amount {
-                    "partial"
-                } else {
-                    "open"
-                };
-                (it.open_amount, it.days_past_due, it.bucket, st.to_string())
-            }
-            None if reversed.contains(&m.journal_entry_id) => {
-                (Decimal::ZERO, 0, AgingBucket::Current, "voided".to_string())
-            }
-            None => (Decimal::ZERO, 0, AgingBucket::Current, "paid".to_string()),
-        };
-        total_open += open_amt;
-        if days_past > 0 && open_amt > Decimal::ZERO {
-            total_overdue += open_amt;
+        let (open_amt, open_fn, days_past, bucket, status, ccy, fx_rate) =
+            match open_map.get(&m.internal_bill_id) {
+                Some(it) => {
+                    let st = if it.days_past_due > 0 {
+                        "overdue"
+                    } else if it.open_amount < m.amount {
+                        "partial"
+                    } else {
+                        "open"
+                    };
+                    let reval = active_revals
+                        .get(&(SubledgerKind::Ap, m.internal_bill_id.clone()))
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    (
+                        it.open_amount,
+                        it.open_functional_amount + reval,
+                        it.days_past_due,
+                        it.bucket,
+                        st.to_string(),
+                        Some(it.currency),
+                        Some(it.booking_fx_rate),
+                    )
+                }
+                None if reversed.contains(&m.journal_entry_id) => (
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    0,
+                    AgingBucket::Current,
+                    "voided".to_string(),
+                    m.currency,
+                    m.fx_rate_to_functional,
+                ),
+                None => (
+                    Decimal::ZERO,
+                    Decimal::ZERO,
+                    0,
+                    AgingBucket::Current,
+                    "paid".to_string(),
+                    m.currency,
+                    m.fx_rate_to_functional,
+                ),
+            };
+        total_open += open_fn;
+        if days_past > 0 && open_fn > Decimal::ZERO {
+            total_overdue += open_fn;
         }
         bills.push(BooksBill {
             internal_bill_id: m.internal_bill_id,
@@ -1304,6 +1437,9 @@ pub fn list_vendor_bills(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Ven
             description: m.description,
             amount: m.amount,
             open_amount: open_amt,
+            currency: ccy.or(Some(ws.currency())),
+            fx_rate_to_functional: fx_rate.or(Some(Decimal::ONE)),
+            functional_amount: m.functional_amount.or(Some(m.amount)),
             status,
             days_past_due: days_past,
             aging_bucket: bucket,
@@ -1313,14 +1449,19 @@ pub fn list_vendor_bills(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Ven
         });
     }
 
-    // Also include any open AP subledger items posted directly via `bomcad-finance` / Copilot 3-way match!
+    // Also include any open AP subledger items posted directly via `bomcad-finance` / Copilot 3-way match.
     for (id, it) in open_map {
         if seen_ids.contains(&id) {
             continue;
         }
-        total_open += it.open_amount;
-        if it.days_past_due > 0 && it.open_amount > Decimal::ZERO {
-            total_overdue += it.open_amount;
+        let reval = active_revals
+            .get(&(SubledgerKind::Ap, id.clone()))
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let open_fn = it.open_functional_amount + reval;
+        total_open += open_fn;
+        if it.days_past_due > 0 && open_fn > Decimal::ZERO {
+            total_overdue += open_fn;
         }
         let (vendor_id, printed_ref, display_bill_id, desc) = match &it.purchase {
             Some(mp) => (
@@ -1349,6 +1490,9 @@ pub fn list_vendor_bills(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Ven
             description: desc,
             amount: it.original_amount,
             open_amount: it.open_amount,
+            currency: Some(it.currency),
+            fx_rate_to_functional: Some(it.booking_fx_rate),
+            functional_amount: Some(it.original_functional_amount),
             status: if it.open_amount < Decimal::ZERO {
                 "credit_open".to_string()
             } else if it.days_past_due > 0 {
@@ -1450,6 +1594,59 @@ pub fn company_party_info(ws: &BooksWorkspace) -> PartyTaxInfo {
         electronic_scheme: None,
         exemption_certificate: None,
     }
+}
+
+/// Request to revalue open foreign-currency AR and AP balances at month-end closing FX rates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FxRevalueRequest {
+    pub period_end: NaiveDate,
+    /// Closing rates keyed by ISO currency code (e.g. `{"EUR": "1.12"}`) to functional currency.
+    pub rates: BTreeMap<String, String>,
+    #[serde(default = "default_true_fx")]
+    pub auto_reverse_next_period: bool,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+fn default_true_fx() -> bool {
+    true
+}
+
+/// Revalues all open foreign-currency AR/AP balances as of `req.period_end` using the supplied
+/// closing rates, posting balanced `FX_UNREALIZED_GAIN_LOSS` entries (and an optional next-period
+/// auto-reversal).
+pub fn revalue_foreign_currency_balances(
+    ws: &BooksWorkspace,
+    req: FxRevalueRequest,
+) -> ErpResult<bomcad_finance::FxRevaluationResult> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.fx.revalue")?;
+    let engine = build_finance_engine(ws)?;
+    let functional = ws.currency();
+    let mut fx_table = bomcad_erp_core::FxTable::new();
+    for (code_str, rate_str) in &req.rates {
+        let from_ccy = Currency::new(code_str.trim())?;
+        let rate: Decimal = rate_str.trim().parse().map_err(|_| {
+            ErpError::Validation(format!(
+                "invalid closing FX rate '{rate_str}' for currency '{code_str}'"
+            ))
+        })?;
+        if rate <= Decimal::ZERO {
+            return Err(ErpError::Validation(format!(
+                "closing FX rate for '{from_ccy}' must be positive (got {rate})"
+            )));
+        }
+        fx_table.add_rate(from_ccy, functional, rate, req.period_end, "books.fx.revalue")?;
+    }
+    engine.revalue_foreign_balances(
+        ws.store(),
+        &actor,
+        ws.company(),
+        req.period_end,
+        &fx_table,
+        req.auto_reverse_next_period,
+    )
 }
 
 #[cfg(test)]

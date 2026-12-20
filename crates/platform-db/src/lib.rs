@@ -1,6 +1,7 @@
 //! Database-per-tenant SQLite WAL pool, versioned SQL migrations, atomic in-transaction CQRS
 //! materialized projections, and multi-tenant registry.
 
+pub mod event_chain;
 pub mod http_idempotency;
 pub mod migrations;
 pub mod projections;
@@ -8,6 +9,10 @@ pub mod recovery;
 pub mod registry;
 pub mod sqlite_pool;
 
+pub use event_chain::{
+    EventChainRow, EventChainVerification, GENESIS_EVENT_HASH, compute_event_chain_hash,
+    require_valid_event_hash_chain, verify_event_hash_chain_on_conn,
+};
 pub use http_idempotency::{HttpIdempotencyClaim, HttpIdempotencyResponse, HttpIdempotencyScope};
 pub use migrations::{
     AppliedMigration, LATEST_SCHEMA_VERSION, MIGRATION_HTTP_IDEMPOTENCY_SQL, MIGRATION_V1_SQL,
@@ -26,7 +31,7 @@ pub use projections::{
 pub use registry::{
     InPlaceRestoreReport, MAX_ATTACHED_TENANTS, PreRestoreSnapshotInfo,
     TENANT_BACKUP_FORMAT_VERSION, TENANT_DB_FILENAME, TenantBackupManifest, TenantBackupReport,
-    TenantDescriptor, TenantRegistry, validate_tenant_slug,
+    TenantDescriptor, TenantRegistry, extract_verified_backup_sqlite, validate_tenant_slug,
 };
 pub use sqlite_pool::{
     DEFAULT_READER_POOL_SIZE, MAX_READER_POOL_SIZE, MIN_READER_POOL_SIZE, ReadConnGuard, TenantDb,
@@ -1485,5 +1490,76 @@ mod tests {
 
         assert!(db.delete_cad_fit_rule("FIT-1").unwrap());
         assert!(db.delete_eco_workflow("WF-STD").unwrap());
+    }
+
+    #[test]
+    fn event_hash_chain_detects_open_period_tampering_and_blocks_bad_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = TenantRegistry::open(dir.path()).unwrap();
+        let db = reg.create_tenant("shop", None).unwrap();
+
+        let co = CompanyCode::new("SHOP");
+        let ev1 = EventEnvelope::new(
+            co.clone(),
+            None,
+            "owner",
+            "test",
+            "note",
+            "N-1",
+            "note.created",
+            json!({ "text": "original" }),
+        );
+        let ev2 = EventEnvelope::new(
+            co,
+            None,
+            "owner",
+            "test",
+            "note",
+            "N-2",
+            "note.created",
+            json!({ "text": "second" }),
+        );
+        db.append(&[ev1, ev2]).unwrap();
+
+        let clean = db.verify_event_hash_chain().unwrap();
+        assert_eq!(clean.verified_events, 2);
+        assert!(clean.issues.is_empty(), "{clean:?}");
+        assert_ne!(clean.head_hash, GENESIS_EVENT_HASH);
+
+        let clean_backup = dir.path().join("clean.tar.gz");
+        reg.backup_tenant("shop", &clean_backup).unwrap();
+
+        db.with_writer_tx(|tx| {
+            tx.execute(
+                "UPDATE events SET payload_json = '{\"text\":\"tampered\"}' WHERE seq = 1",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let broken = db.verify_event_hash_chain().unwrap();
+        assert!(!broken.issues.is_empty());
+        assert!(broken.issues[0].contains("seq #1"));
+
+        let bad_backup = dir.path().join("bad.tar.gz");
+        reg.backup_tenant("shop", &bad_backup).unwrap();
+        let bad_bytes = std::fs::read(&bad_backup).unwrap();
+
+        let clean_bytes = std::fs::read(&clean_backup).unwrap();
+        reg.restore_tenant_in_place("shop", &clean_bytes).unwrap();
+        let err = reg.restore_tenant_in_place("shop", &bad_bytes).unwrap_err();
+        assert!(
+            err.to_string().contains("hash chain"),
+            "expected hash chain rejection, got: {err}"
+        );
+
+        let after = reg
+            .open_tenant("shop")
+            .unwrap()
+            .verify_event_hash_chain()
+            .unwrap();
+        assert!(after.issues.is_empty());
+        assert_eq!(after.head_hash, clean.head_hash);
     }
 }

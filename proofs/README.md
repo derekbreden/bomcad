@@ -1,31 +1,37 @@
 # Verifying Bomcad's ERP Core
 
+For a one-page trust-boundary matrix and 5-minute evaluation checklist, see [TRUST.md](TRUST.md) (or run `bomcad verify --manifest`).
+
 ## Architecture
 
 Bomcad splits business-rule assurance into two layers:
 
 1. **Zero-dependency Verified Kernel ([crates/erp-kernel](../crates/erp-kernel/src/lib.rs)).**
-   Nine pure integer modules hold the invariant accounting, inventory, reservation, allocation,
-   and shop-floor laws: multi-currency double-entry balance, proportional allocation and
-   banker's rounding, arbitrary-length FIFO layer depletion, stock reservation and
+   Ten pure integer modules hold the invariant accounting, inventory, reservation, allocation,
+   payroll/sales-tax, and shop-floor laws: multi-currency double-entry balance, proportional
+   allocation and banker's rounding, arbitrary-length FIFO layer depletion, stock reservation and
    available-to-promise conservation, credit and deposit settlement, check void lifecycle,
-   fiscal period finality, reciprocal intercompany elimination, and shop-floor operation flow
-   with APS transfer-batch bounds.
+   fiscal period finality, reciprocal intercompany elimination, shop-floor operation flow
+   with APS transfer-batch bounds, and US payroll register / sales-tax arithmetic (`tax_payroll.rs`).
    - Zero external crate dependencies (`#![forbid(unsafe_code)]`).
-   - Verified directly by `verus --no-cheating` (207 verification conditions, 0 errors).
+   - Verified directly by `verus --no-cheating` (249 verification conditions, 0 errors).
    - Exports proof-carrying types with private fields (`BalancedPosting`, `AllocatedShares`,
      `CumulativeShares`, `FifoDepletion`, `StockAvailability`, `CreditApplication`,
      `DepositAllocation`, `DepositReplay`, `VoidPostingBatch`, `EliminationOffset`,
-     `ConfirmedOpSlot`, `TransferredOpSlot`, `ExpandedLotSupply`, `OverlapSplit`) so outer
+     `ConfirmedOpSlot`, `TransferredOpSlot`, `ExpandedLotSupply`, `OverlapSplit`,
+     `VerifiedPayrollLine`, `VerifiedPayrollBatch`, `VerifiedTaxQuote`) so outer
      crates cannot forge or silently discard verified transitions.
    - No other crate carries `verus_only` annotations.
 
 2. **Outer-shell assurances (plain Rust engines, SQLite, and Lean 4 oracles).**
-   - **Store-level boundary invariants:** `InMemoryEventStore`, `JsonlSqliteStore`, and
-     `TenantDb` all run `validate_store_events` (journal balance via
-     `bomcad_erp_kernel::journal::verify_balanced`, stock movement quantity/valuation
-     sanity, and fiscal period key validation) and enforce closed fiscal periods via
-     `bomcad_erp_kernel::period::PeriodState` before persisting events.
+   - **Store-level boundary invariants & tamper-evident event chain:** `InMemoryEventStore`,
+     `JsonlSqliteStore`, and `TenantDb` all run `validate_store_events` (journal balance via
+     `bomcad_erp_kernel::journal::verify_balanced`, stock movement quantity/valuation sanity,
+     and fiscal period key validation) and enforce closed fiscal periods via
+     `bomcad_erp_kernel::period::PeriodState` before persisting events. `TenantDb` uses SQLite
+     WAL with `PRAGMA synchronous = FULL` and writes a migration-v5 SHA-256 hash chain
+     (`event_chain_hash`) across every persisted row in `events`, plus fail-closed `manifest.json`
+     backup/restore verification with pre-swap attachment staging.
    - **Compile-time financial guardrails:** `erp-kernel`, `erp-core`, `ledger`, `finance`,
      and `books` deny `clippy::float_arithmetic` and `clippy::unwrap_used` in production
      code with zero `#[allow]` escape hatches.
@@ -36,18 +42,21 @@ Bomcad splits business-rule assurance into two layers:
      Every mutating tenant route (`POST`, `PUT`, `PATCH`, `DELETE`) claims keys atomically in
      SQLite (`http_idempotency_keys`) after authentication: identical retries replay the saved
      response (`Idempotency-Replayed: true`), mismatched bodies or concurrent in-flight
-     duplicates return `409 Conflict`, and server `5xx` errors release the slot.
+     duplicates return `409 Conflict`, server `5xx` errors release the slot, and abandoned
+     in-flight slots clear on server open or after a 300s stale lease timeout.
    - **Live workspace verification (`crates/books/src/verify.rs`, `GET /api/tenants/{tenant}/verify`,
      `bomcad verify`, and `Verify books` in the UI):** Replays a company's live `workspace.sqlite`
-     through `erp-kernel` (journals, trial balance, closed periods & checkpoint SHA-256 hashes,
-     inventory/reservations, customer deposits, and AP/AR subledgers) and produces a deterministic
+     or `.tar.gz` backup archive through `erp-kernel` (event hash chain, journals, trial balance
+     as of latest posting date, closed periods & checkpoint replay hashes, inventory/reservations,
+     customer deposits, and AP/AR subledgers) and produces a deterministic actor/timestamp-bound
      SHA-256 audit digest plus printable CPA summary.
-   - **Randomized differential, race, and retry fuzzing (`proptest`):** 8 test suites hammer
-     the real `Decimal`, SQLite, and HTTP shells against the kernel and reference oracles across
-     random histories, including competing-clerk stock reservation races, HTTP retry storms,
-     bank reconciliation, period close/reopen/reversals, mid-transaction SQLite trigger faults,
-     competing-writer close races, zero-write on rejection, GL reconciliation, and database
-     reopen with full projection rebuild.
+   - **Randomized differential, race, retry, and migration fuzzing (`proptest`):** 9 test suites
+     hammer the real `Decimal`, SQLite, HTTP, and QuickBooks migration shells against the kernel
+     and reference oracles across random histories, including competing-clerk stock reservation
+     races, HTTP retry storms, bank reconciliation, period close/reopen/reversals, mid-transaction
+     SQLite trigger faults, competing-writer close races, zero-write on rejection, GL reconciliation,
+     database reopen with full projection rebuild, and QuickBooks `.IIF` import -> verify -> CPA ZIP
+     round trips (`crates/integrations/tests/quickbooks_roundtrip_fuzzer.rs`).
    - **Anti-theater CI enforcement ([scripts/verify_kernel.py](../scripts/verify_kernel.py),
      [.github/workflows/verify-kernel.yml](../.github/workflows/verify-kernel.yml)):**
      verifies Verus `--no-cheating`, Lean `-DwarningAsError=true` with zero `sorry`/`axiom`,
@@ -79,6 +88,8 @@ the `Decimal`, currency, storage, and concurrency boundaries outside integer ari
 | Can the next shop step start or pull units? | [ShopFloor](ShopFloor.lean) proves yield bounds, arbitrary-chain unit conservation, hold/send-ahead flush, remake monotonicity, and APS overlap bounds. | [op_flow.rs](../crates/erp-kernel/src/op_flow.rs): confirm, transfer, remake supply expansion, last transfer batch, and head/tail minute split (`ConfirmedOpSlot`, `TransferredOpSlot`, `ExpandedLotSupply`, `OverlapSplit`). | Wired into [ops](../crates/ops/src/transfer_ops.rs) and [mrp](../crates/mrp/src/aps_overlap.rs); 43-step `shop_floor_agrees_with_lean`, 6-case `aps_overlap_agrees_with_lean`, and randomized fuzzers in [op_flow_differential.rs](../crates/ops/tests/op_flow_differential.rs) and [aps_overlap_tests.rs](../crates/mrp/tests/aps_overlap_tests.rs). |
 | Which intercompany balances cancel? | [Group](Group.lean) reconciles FX gains and restricts elimination to reciprocal partners. | [consolidation.rs](../crates/erp-kernel/src/consolidation.rs): signed reciprocal offset bounded by smaller magnitude (`EliminationOffset`). | 50 three-company examples and 4 FX positions in [finance/tests/group/mod.rs](../crates/finance/tests/group/mod.rs). |
 | How much can we bill, collect, or absorb in WIP? | [Operations](Operations.lean) bounds order fulfillment, billing limits, payment collection, and work order cost variance. | Journal balance enforced on every posting. | Purchasing, sales, and production `agrees_with_lean` harnesses in `bomcad-procure`, `bomcad-sales`, and `bomcad-ops`. |
+| Do payroll splits and sales-tax quotes stay balanced and non-negative? | — | [tax_payroll.rs](../crates/erp-kernel/src/tax_payroll.rs): `gross == withholdings + net`, `h2a <= gross`, `fica = gross - h2a`, batch total conservation, and `total == subtotal + tax` (`VerifiedPayrollLine`, `VerifiedPayrollBatch`, `VerifiedTaxQuote`). | Wired fail-closed into [books/src/tax_payroll.rs](../crates/books/src/tax_payroll.rs) with atomic single-batch journal persistence and modified-replay rejection. |
+| Has any persisted ledger event or backup archive been altered? | — | — | Migration v5 SHA-256 `event_chain_hash` ([platform-db/src/event_chain.rs](../crates/platform-db/src/event_chain.rs)), mandatory `manifest.json` + staged attachment restore ([platform-db/src/registry.rs](../crates/platform-db/src/registry.rs)), and 7-check live verifier ([books/src/verify.rs](../crates/books/src/verify.rs)). |
 
 ### Explicit trust boundaries
 
@@ -100,10 +111,13 @@ with Rust `1.100.1` and [Lean](https://github.com/leanprover/lean4/releases) `4.
 # Fast check (~7s): Verus --no-cheating + Lean 4 + anti-theater wiring audit
 python3 scripts/verify_kernel.py
 
-# Full check: also runs all 12 agrees_with_lean harnesses, 8 differential/retry suites, workspace verify, and financial Clippy
+# Full check: also runs all 12 agrees_with_lean harnesses, 9 differential/migration suites, workspace verify, and financial Clippy
 python3 scripts/verify_kernel.py --with-rust
 
-# Live workspace integrity check (exit 0 when every check ties out, 1 on any issue)
+# Trust-boundary manifest from the compiled binary
+bomcad verify --manifest
+
+# Live workspace or backup integrity check (exit 0 when every check ties out, 1 on any issue)
 bomcad verify /path/to/workspace.sqlite --json
 
 # On-demand mutation check: mutates 18 outer-shell guards and verifies each fails a test

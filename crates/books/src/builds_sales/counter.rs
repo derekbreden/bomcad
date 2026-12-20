@@ -482,7 +482,7 @@ pub fn check_counter_permissions(
         Permission::WriteSales,
         Permission::PostStock,
         Permission::PostInvoice,
-        Permission::PostJournal,
+        Permission::CollectPayment,
     ] {
         Authorizer::check(actor, permission, company, Some(plant))?;
     }
@@ -772,11 +772,44 @@ impl<'a> CounterCheckout<'a> {
     }
 }
 
+fn ensure_counter_clearing_account(ws: &BooksWorkspace, code: &str) -> ErpResult<()> {
+    let catalog = load_accounts_catalog(ws)?;
+    if catalog.contains_key(&AccountCode::from(code)) {
+        return Ok(());
+    }
+    let (name, role) = if code == small_biz_accounts::UNDEPOSITED_FUNDS {
+        ("Undeposited Funds", crate::accounts::AccountRole::UndepositedFunds)
+    } else if code == small_biz_accounts::PROCESSOR_CLEARING {
+        ("Processor Clearing", crate::accounts::AccountRole::ProcessorClearing)
+    } else {
+        return Ok(());
+    };
+    let acct = crate::accounts::BooksAccount {
+        code: AccountCode::from(code),
+        name: name.to_string(),
+        account_type: bomcad_erp_core::AccountType::Asset,
+        role,
+        active: true,
+        is_system: true,
+        parent_code: None,
+        tax_line_hint: None,
+        balance: Decimal::ZERO,
+    };
+    let input = crate::accounts::account_input(ws, &acct);
+    ws.store().with_writer_tx(|tx| {
+        bomcad_master::MasterStore::upsert_account(tx, &input)?;
+        Ok(())
+    })
+}
+
 pub(crate) fn record_counter_sale(
     ws: &BooksWorkspace,
     actor: &Actor,
     req: CounterSaleRequest,
 ) -> ErpResult<BooksInvoice> {
+    if let Some(code) = req.payment.account() {
+        ensure_counter_clearing_account(ws, code)?;
+    }
     let db = ws.store();
     db.commit_from_snapshot(
         || {

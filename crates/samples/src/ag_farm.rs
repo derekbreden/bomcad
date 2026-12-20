@@ -10,10 +10,10 @@ use bomcad_books::{
     RecordLoanPaymentRequest, RecordPatronageDividendRequest, RegisterFixedAssetV2Request,
     RegisterLoanRequest, SetEnterpriseAcresRequest, StatementFormat, StatementSignConvention,
     WriteCheckRequest, WriteCheckV2Request, create_customer_invoice, import_statement,
-    post_manual_journal_v2, record_customer_payment, record_fuel_purchase,
+    post_manual_journal, record_customer_payment, record_fuel_purchase,
     record_grain_bin_deposit, record_grain_scale_ticket, record_loan_payment,
     record_opening_balances, record_patronage_dividend, record_vendor_bill,
-    register_fixed_asset_v2, register_loan, set_enterprise_acres, write_check,
+    register_fixed_asset, register_loan, set_enterprise_acres, write_check,
 };
 use bomcad_erp_core::{
     AccountCode, Actor, CompanyCode, Currency, CustomerId, DimensionTags, PlantId, VendorId,
@@ -216,13 +216,14 @@ pub(crate) fn seed_ag_farm_workspace(
         },
     )?;
 
-    register_fixed_asset_v2(
+    register_fixed_asset(
         &ws,
         RegisterFixedAssetV2Request {
             asset_id: "FA-CRO-TRACTOR".to_string(),
             name: "John Deere 5100M Orchard Tractor".to_string(),
             category: "Machinery & Equipment".to_string(),
             in_service_date: open_date,
+            acquisition_date: None,
             cost_basis: dec("96500.00"),
             salvage_value: dec("12000.00"),
             method: DepreciationMethod::Macrs7,
@@ -244,13 +245,14 @@ pub(crate) fn seed_ag_farm_workspace(
         },
     )?;
 
-    register_fixed_asset_v2(
+    register_fixed_asset(
         &ws,
         RegisterFixedAssetV2Request {
             asset_id: "FA-CRO-HERD-01".to_string(),
             name: "Breeding Beef Herd (24 head)".to_string(),
             category: "Breeding Livestock".to_string(),
             in_service_date: open_date,
+            acquisition_date: None,
             cost_basis: dec("54000.00"),
             salvage_value: dec("14400.00"),
             method: DepreciationMethod::Macrs5,
@@ -459,7 +461,7 @@ pub(crate) fn seed_ag_farm_workspace(
         },
     )?;
 
-    post_manual_journal_v2(
+    post_manual_journal(
         &ws,
         PostManualJournalV2Request {
             entry_id: "JE-CRO-CIDER-SALE".to_string(),
@@ -508,6 +510,8 @@ pub(crate) fn seed_ag_farm_workspace(
             offset_account: Some("6260".to_string()),
             description: "Cover crop seed & spring orchard soil amendments".to_string(),
             amount: Some(dec("3450.00")),
+            currency: None,
+            fx_rate_to_functional: None,
             lines: Vec::new(),
             dimensions: Some(orchard_dims.clone()),
             final_receipt_match: false,
@@ -654,6 +658,8 @@ pub(crate) fn seed_ag_farm_workspace(
             offset_account: Some("6170".to_string()),
             description: "Orchard potash & dolomitic lime blend — North Block".to_string(),
             amount: Some(dec("2480.00")),
+            currency: None,
+            fx_rate_to_functional: None,
             lines: Vec::new(),
             dimensions: Some(orchard_dims.clone()),
             final_receipt_match: false,
@@ -675,6 +681,8 @@ pub(crate) fn seed_ag_farm_workspace(
             offset_account: Some("6190".to_string()),
             description: "Off-road dyed diesel delivery — 350 gal orchard tank".to_string(),
             amount: Some(dec("1190.00")),
+            currency: None,
+            fx_rate_to_functional: None,
             lines: Vec::new(),
             dimensions: Some(orchard_dims),
             final_receipt_match: false,

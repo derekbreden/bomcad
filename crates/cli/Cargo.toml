@@ -1,6 +1,6 @@
 [package]
 name = "bomcad"
-description = "Geometry instruments for agents: measure, look at and point into any CAD export."
+description = "Local-first verified accounting, manufacturing ERP, and 3D CAD workspace CLI."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

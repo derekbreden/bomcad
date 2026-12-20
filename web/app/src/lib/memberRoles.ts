@@ -9,6 +9,7 @@ const roleNames: Record<string, string> = {
   buyer: "Buyer",
   accountant: "Accountant",
   sales_rep: "Sales representative",
+  cashier: "Cashier",
   shop_floor_operator: "Shop floor operator",
   warehouse_operator: "Warehouse operator",
   auditor: "Auditor (read-only)",
@@ -44,6 +45,10 @@ export function canonicalRoleKey(role: string): string {
     case "sales_rep":
     case "sales":
       return "sales_rep";
+    case "cashier":
+    case "counter_clerk":
+    case "clerk":
+      return "cashier";
     case "operator":
     case "shop_floor_operator":
     case "shop_floor":

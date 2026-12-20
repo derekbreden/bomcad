@@ -257,6 +257,8 @@ export function MoneyOutView() {
     vendor: string;
     vendorId?: string;
     amount: string;
+    currency?: string;
+    fxRateToFunctional?: string;
   } | null>(null);
   const [ordering, setOrdering] = useState<PurchaseOrderStart | null>(null);
   const [selectedPo, setSelectedPo] = useState<string | null>(null);
@@ -924,6 +926,8 @@ export function MoneyOutView() {
                     vendor: b.vendor,
                     vendorId: b.vendorId,
                     amount: b.openAmount,
+                    currency: b.currency,
+                    fxRateToFunctional: b.fxRateToFunctional,
                   }),
               }}
             />

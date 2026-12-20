@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bomcad_books::{
-    create_customer_invoice_v4, finance_service::open_books_workspace, list_customer_invoices,
+    create_customer_invoice, finance_service::open_books_workspace, list_customer_invoices,
     record_customer_payment,
 };
 use bomcad_master::{CompanyRecord, CustomerDocument};
@@ -172,7 +172,7 @@ fn rays_service_estimate_becomes_an_invoice_and_is_paid() {
     let paid = list_customer_invoices(&ws, day()).unwrap().invoices;
     assert_eq!(paid.iter().find(|i| i.invoice_id == "INV-RAY-1").unwrap().status, "paid");
 
-    let direct = create_customer_invoice_v4(&ws, serde_json::from_value(json!({
+    let direct = create_customer_invoice(&ws, serde_json::from_value::<bomcad_books::CreateInvoiceV4Request>(json!({
         "invoice_id": "INV-RAY-3", "date": day().to_string(), "customer_id": "CUST-MORGAN",
         "customer_name": "Morgan Ellis", "estimate_id": id,
         "lines": [{"description": "Install outlet", "quantity": "3", "unit_price": "100.00", "is_service": true}],
@@ -278,7 +278,7 @@ fn an_invoice_brought_in_first_is_linked_when_its_estimate_arrives() {
     let ray = Actor::system_admin("ray");
     let caller = SalesOrdersCaller { actor: &ray, is_agent: false };
     let ws = open_books_workspace(&db, directory.path(), &CompanyCode::new("US01")).unwrap();
-    let posted = create_customer_invoice_v4(&ws, serde_json::from_value(json!({
+    let posted = create_customer_invoice(&ws, serde_json::from_value::<bomcad_books::CreateInvoiceV4Request>(json!({
         "invoice_id": INVOICE, "date": day().to_string(), "customer_id": "CUST-MORGAN",
         "customer_name": "Morgan Ellis", "estimate_id": ESTIMATE, "tax_amount": "8.50",
         "lines": [{"description": "Install outlet", "quantity": "3", "unit_price": "100.00", "is_service": true}],
