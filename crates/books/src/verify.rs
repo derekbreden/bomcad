@@ -682,25 +682,17 @@ fn check_closed_periods(
 }
 
 fn event_effective_date(ev: &EventEnvelope) -> NaiveDate {
-    if ev.event_type == "journal.posted"
-        && let Some(d) = ev
-            .payload
-            .get("posting_date")
-            .and_then(|v| v.as_str())
-            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-    {
-        return d;
-    }
-    if ev.event_type.starts_with("stock.")
-        && let Some(d) = ev
-            .payload
-            .get("posting_date")
-            .and_then(|v| v.as_str())
-            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-    {
-        return d;
-    }
-    ev.occurred_at.date_naive()
+    let parse_iso = |v: Option<&serde_json::Value>| -> Option<NaiveDate> {
+        let s = v?.as_str()?.trim();
+        NaiveDate::parse_from_str(s.get(..10).unwrap_or(s), "%Y-%m-%d").ok()
+    };
+    parse_iso(ev.payload.get("posting_date"))
+        .or_else(|| parse_iso(ev.payload.get("completion_date")))
+        .or_else(|| parse_iso(ev.payload.get("close_date")))
+        .or_else(|| parse_iso(ev.payload.get("date")))
+        .or_else(|| parse_iso(ev.payload.get("confirmation").and_then(|c| c.get("confirmed_at"))))
+        .or_else(|| parse_iso(ev.payload.get("record").and_then(|r| r.get("date"))))
+        .unwrap_or_else(|| ev.occurred_at.date_naive())
 }
 
 pub(crate) fn check_period_cutoff_controls(
@@ -913,11 +905,10 @@ fn check_inventory(
         ));
     }
 
-    // Reconcile work-order job WIP (issued quantities, material cost, FG receipts) against
-    // stock movements and GL 1310 (Work in Process) whenever work orders exist.
+    // Reconcile work-order job WIP (issued quantities, material cost, FG receipts, labor/overhead,
+    // outside processing, scrap, and variance settlement) against stock movements and GL 1310.
     let mut ops = bomcad_ops::OpsEngine::new("verify");
-    if cutoff == NaiveDate::MAX
-        && let Err(err) = ops.replay_orders_from_store(ws.store(), Some(company))
+    if let Err(err) = ops.replay_orders_from_store_as_of(ws.store(), Some(company), cutoff)
     {
         issues.push(format!("Work-order replay failed: {err}"));
     } else if cutoff == NaiveDate::MAX && !ops.work_orders().is_empty() {
@@ -999,7 +990,27 @@ fn check_inventory(
         let mut total_wo_wip = Decimal::ZERO;
         for (wo_id, order) in ops.work_orders() {
             let oid = wo_id.as_str().to_string();
-            total_wo_wip += order.wip_functional_balance + ops.non_stock_wip_cost(wo_id);
+            let sub_wip = (ops.wip_at_subcontractor_balance(wo_id) * order.fx_rate).round_dp(2);
+            let order_1310_wip = order.wip_functional_balance - sub_wip;
+            total_wo_wip += order_1310_wip;
+            if matches!(
+                order.status,
+                bomcad_ops::WorkOrderStatus::Completed | bomcad_ops::WorkOrderStatus::Closed
+            ) && order.wip_functional_balance.abs() > cent
+            {
+                issues.push(format!(
+                    "Completed work order '{oid}' still carries unsettled WIP ({})",
+                    fmt_money_grouped(order.wip_functional_balance)
+                ));
+            }
+            let ledger_wo_wip = ledger.wip_balance_for_order(&oid).round_dp(2);
+            if (ledger_wo_wip - order_1310_wip.round_dp(2)).abs() > cent {
+                issues.push(format!(
+                    "Work order '{oid}' stock WIP ({}) differs from job WIP ({})",
+                    fmt_money_grouped(ledger_wo_wip),
+                    fmt_money_grouped(order_1310_wip)
+                ));
+            }
 
             if let Some(&stock_val) = stock_issue_reserved_val.get(&oid) {
                 for res in &order.reservations {
@@ -1341,6 +1352,9 @@ fn check_subledgers(ws: &BooksWorkspace, currency: &str) -> VerificationCheck {
         Err(err) => {
             issues.push(format!("Goods receipt GR/IR replay failed: {err}"));
         }
+    }
+    if let Ok(fa_issues) = crate::assets_loans::verify_depreciation_register_parity(ws) {
+        issues.extend(fa_issues);
     }
 
     match crate::checks::list_checks(ws) {

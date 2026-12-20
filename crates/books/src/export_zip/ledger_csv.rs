@@ -591,6 +591,31 @@ pub(super) fn build_cogs_rollforward_csv(
             .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
 
+    if !costs.variance_bridge.is_empty() {
+        let mut bridged_total = Decimal::ZERO;
+        for (code, amt) in &costs.variance_bridge {
+            let name = catalog
+                .get(code)
+                .map(|a| a.name.as_str())
+                .unwrap_or(code.as_str());
+            bridged_total += *amt;
+            wtr.write_record([
+                &format!("Less: P&L Variance Bridge — {} {}", code.as_str(), name),
+                &format!("Income Statement Variance Section ({})", code.as_str()),
+                &fmt_money_2(-*amt),
+                "Inventory-offsetting production or scrap variance reported in P&L Variance section rather than COGS",
+            ])
+            .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+        }
+        wtr.write_record([
+            "Unexplained Rollforward Variance After P&L Bridge",
+            "Reconciliation Check",
+            &fmt_money_2(variance - bridged_total),
+            "Residual difference not accounted for by P&L production or scrap variance accounts",
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
     csv_into_string(wtr)
 }
 

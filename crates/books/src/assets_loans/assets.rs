@@ -761,6 +761,22 @@ pub fn preview_depreciation(
         return Err(ErpError::Validation("run_id must not be empty".into()));
     }
 
+    let reversed_je_ids: BTreeSet<String> = ws
+        .store()
+        .query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("journal".to_string()),
+            event_type: Some("journal.reversed".to_string()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .filter_map(|ev| {
+            serde_json::from_value::<JournalEntry>(ev.payload)
+                .ok()
+                .and_then(|je| je.reverses_entry_id)
+        })
+        .collect();
+
     let prior = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_depreciation_run".to_string()),
@@ -768,10 +784,14 @@ pub fn preview_depreciation(
         event_type: Some("books.depreciation_posted".to_string()),
         ..Default::default()
     })?;
-    let prior_result: Option<DepreciationRunResult> = match prior.into_iter().next() {
-        Some(ev) => Some(serde_json::from_value(ev.payload)?),
-        None => None,
-    };
+    let prior_result: Option<DepreciationRunResult> = prior
+        .into_iter()
+        .filter_map(|ev| serde_json::from_value::<DepreciationRunResult>(ev.payload).ok())
+        .find(|r| {
+            r.journal_entry_id
+                .as_deref()
+                .is_none_or(|je_id| !reversed_je_ids.contains(je_id))
+        });
 
     let filter_ids: BTreeSet<String> = req
         .asset_ids
@@ -836,6 +856,11 @@ pub fn preview_depreciation(
         .filter_map(|ev| {
             serde_json::from_value::<DepreciationRunResult>(ev.payload)
                 .ok()
+                .filter(|r| {
+                    r.journal_entry_id
+                        .as_deref()
+                        .is_none_or(|je_id| !reversed_je_ids.contains(je_id))
+                })
                 .map(|r| (r.tax_year, ev.seq, r))
         })
         .collect();
@@ -1181,7 +1206,13 @@ pub(crate) fn post_reviewed_depreciation(
 
     let mut batch: Vec<EventEnvelope> = Vec::new();
     if !je_lines.is_empty() {
-        let je_id = format!("DEPR-{run_id}");
+        let base_je_id = format!("DEPR-{run_id}");
+        let mut je_id = base_je_id.clone();
+        let mut attempt = 2u32;
+        while find_existing_journal(ws, &je_id)?.is_some() {
+            je_id = format!("{base_je_id}-R{attempt}");
+            attempt += 1;
+        }
         let entry = JournalEntry {
             id: je_id,
             company: ws.company().clone(),

@@ -688,6 +688,22 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
         }
     }
 
+    let reversed_je_ids: BTreeSet<String> = ws
+        .store()
+        .query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("journal".to_string()),
+            event_type: Some("journal.reversed".to_string()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .filter_map(|ev| {
+            serde_json::from_value::<JournalEntry>(ev.payload)
+                .ok()
+                .and_then(|je| je.reverses_entry_id)
+        })
+        .collect();
+
     let mut depr_runs: Vec<(i32, Option<u64>, DepreciationRunResult)> = ws
         .store()
         .query(&EventFilter {
@@ -701,7 +717,14 @@ pub fn list_fixed_assets(ws: &BooksWorkspace) -> ErpResult<Vec<FixedAsset>> {
             let run: DepreciationRunResult = serde_json::from_value(ev.payload)?;
             Ok((run.tax_year, ev.seq, run))
         })
-        .collect::<ErpResult<Vec<_>>>()?;
+        .collect::<ErpResult<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, _, run)| {
+            run.journal_entry_id
+                .as_deref()
+                .is_none_or(|je_id| !reversed_je_ids.contains(je_id))
+        })
+        .collect();
     depr_runs.sort_by_key(|(yr, seq, _)| (*yr, *seq));
 
     for (_, _, run) in depr_runs {
@@ -757,6 +780,22 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
     // Collect posted depreciation per `(asset_id, year)` and prior § 179 history.
     let mut posted_by_asset_year: BTreeMap<(String, i32), Decimal> = BTreeMap::new();
     let mut prior_179_by_asset: BTreeMap<String, Vec<PriorDeprLine>> = BTreeMap::new();
+    let reversed_je_ids: BTreeSet<String> = ws
+        .store()
+        .query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("journal".to_string()),
+            event_type: Some("journal.reversed".to_string()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .filter_map(|ev| {
+            serde_json::from_value::<JournalEntry>(ev.payload)
+                .ok()
+                .and_then(|je| je.reverses_entry_id)
+        })
+        .collect();
+
     let mut depr_runs: Vec<(i32, Option<u64>, DepreciationRunResult)> = ws
         .store()
         .query(&EventFilter {
@@ -770,7 +809,14 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
             let run: DepreciationRunResult = serde_json::from_value(ev.payload)?;
             Ok((run.tax_year, ev.seq, run))
         })
-        .collect::<ErpResult<Vec<_>>>()?;
+        .collect::<ErpResult<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, _, run)| {
+            run.journal_entry_id
+                .as_deref()
+                .is_none_or(|je_id| !reversed_je_ids.contains(je_id))
+        })
+        .collect();
     depr_runs.sort_by_key(|(yr, seq, _)| (*yr, *seq));
     for (_, _, run) in depr_runs {
         for line in run.lines {
@@ -965,5 +1011,144 @@ pub fn fixed_asset_schedule(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Fix
         total_ordinary_gain_loss: norm_ccy(total_ord, ccy),
         statutory_options: Some(StatutoryDepreciationOptions::for_year(tax_year)),
     })
+}
+
+/// Resynchronizes the master-store fixed asset cache after reversing a depreciation journal.
+pub(crate) fn resync_fixed_assets_by_journal_entry(
+    ws: &BooksWorkspace,
+    entry_id: &str,
+) -> ErpResult<()> {
+    let runs = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("books_depreciation_run".to_string()),
+        event_type: Some("books.depreciation_posted".to_string()),
+        ..Default::default()
+    })?;
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+    for ev in runs {
+        if let Ok(run) = serde_json::from_value::<DepreciationRunResult>(ev.payload)
+            && run.journal_entry_id.as_deref() == Some(entry_id)
+        {
+            for line in run.lines {
+                touched.insert(line.asset_id);
+            }
+        }
+    }
+    if touched.is_empty() {
+        return Ok(());
+    }
+    for asset in list_fixed_assets(ws)? {
+        if touched.contains(&asset.asset_id) {
+            sync_fixed_asset_to_master(ws, &asset);
+        }
+    }
+    Ok(())
+}
+
+/// Verifies that the fixed-asset register's posted depreciation agrees with the general ledger's
+/// accumulated depreciation postings (including reversed depreciation journals).
+pub(crate) fn verify_depreciation_register_parity(ws: &BooksWorkspace) -> ErpResult<Vec<String>> {
+    let assets = list_fixed_assets(ws)?;
+    if assets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let runs: Vec<DepreciationRunResult> = ws
+        .store()
+        .query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some("books_depreciation_run".to_string()),
+            event_type: Some("books.depreciation_posted".to_string()),
+            ..Default::default()
+        })?
+        .into_iter()
+        .filter_map(|ev| serde_json::from_value(ev.payload).ok())
+        .collect();
+    if runs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let ccy = ws.currency();
+    let run_je_ids: BTreeSet<String> = runs
+        .iter()
+        .filter_map(|r| r.journal_entry_id.clone())
+        .collect();
+    let accum_acct = resolve_account_by_role(
+        ws,
+        AccountRole::ContraAsset,
+        accounts::ACCUMULATED_DEPRECIATION,
+    )
+    .unwrap_or_else(|_| AccountCode::new(accounts::ACCUMULATED_DEPRECIATION));
+    let engine = build_finance_engine(ws)?;
+    let journals = engine.load_journal_entries(ws.store(), ws.company())?;
+    let mut posted_ids: BTreeSet<String> = BTreeSet::new();
+    let mut reversed_ids: BTreeSet<String> = BTreeSet::new();
+    let mut gl_depr_net = Decimal::ZERO;
+    for je in &journals {
+        if let Some(ref orig) = je.reverses_entry_id {
+            reversed_ids.insert(orig.clone());
+            if run_je_ids.contains(orig) {
+                for line in &je.lines {
+                    if line.account == accum_acct {
+                        gl_depr_net += line.functional_credit - line.functional_debit;
+                    }
+                }
+            }
+        } else {
+            posted_ids.insert(je.id.clone());
+            if run_je_ids.contains(&je.id) {
+                for line in &je.lines {
+                    if line.account == accum_acct {
+                        gl_depr_net += line.functional_credit - line.functional_debit;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut issues = Vec::new();
+    let mut active_runs_total = Decimal::ZERO;
+    for run in &runs {
+        if let Some(ref je_id) = run.journal_entry_id {
+            if !posted_ids.contains(je_id) {
+                issues.push(format!(
+                    "Depreciation run '{}' references missing journal entry '{}'",
+                    run.run_id, je_id
+                ));
+                continue;
+            }
+            if reversed_ids.contains(je_id) {
+                continue;
+            }
+        }
+        active_runs_total += run.total_depreciation;
+    }
+
+    // Reconcile each asset's current accumulated depreciation + disposal removals - opening balance
+    // against the net GL depreciation posted to accumulated depreciation.
+    let mut register_posted_total = Decimal::ZERO;
+    for asset in &assets {
+        let opening = asset
+            .opening_accumulated_depreciation
+            .unwrap_or(Decimal::ZERO);
+        let partial_removed: Decimal = asset
+            .partial_disposals
+            .iter()
+            .map(|p| p.accumulated_depreciation)
+            .sum();
+        register_posted_total += asset.accumulated_depreciation + partial_removed - opening;
+    }
+
+    let gl_depr_net = norm_ccy(gl_depr_net, ccy);
+    let active_runs_total = norm_ccy(active_runs_total, ccy);
+    let register_posted_total = norm_ccy(register_posted_total, ccy);
+    let tol = Decimal::new(1, 2);
+    if (register_posted_total - gl_depr_net).abs() > tol
+        || (active_runs_total - gl_depr_net).abs() > tol
+    {
+        issues.push(format!(
+            "Fixed-asset register accumulated depreciation ({register_posted_total}, active runs {active_runs_total}) differs from GL depreciation postings ({gl_depr_net})"
+        ));
+    }
+    Ok(issues)
 }
 

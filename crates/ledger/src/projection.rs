@@ -279,6 +279,7 @@ pub struct StockLedger {
     pub batch_dates: BTreeMap<(CompanyCode, PlantId, PartId, LotId), BatchDates>,
     remnants: RemnantLedger,
     wip_by_order: BTreeMap<String, Decimal>,
+    subcontractor_wip_by_order: BTreeMap<String, Decimal>,
     remnant_raw_value: Decimal,
     gl_balances: BTreeMap<AccountCode, Decimal>,
     reversed_event_ids: BTreeSet<EventId>,
@@ -304,12 +305,18 @@ impl StockLedger {
             .collect();
         ordered.sort_by(|a, b| a.occurred_at.cmp(&b.occurred_at).then(a.id.cmp(&b.id)));
 
+        let reversed_non_stock: BTreeSet<EventId> = ordered
+            .iter()
+            .filter(|e| e.event_type == "procure.non_stock_received")
+            .filter_map(|e| e.reverses)
+            .collect();
         let mut ledger = Self {
             company: company.clone(),
             positions: BTreeMap::new(),
             batch_dates: BTreeMap::new(),
             remnants: RemnantLedger::default(),
             wip_by_order: BTreeMap::new(),
+            subcontractor_wip_by_order: BTreeMap::new(),
             remnant_raw_value: Decimal::ZERO,
             gl_balances: BTreeMap::new(),
             reversed_event_ids: BTreeSet::new(),
@@ -318,6 +325,11 @@ impl StockLedger {
         };
 
         for ev in ordered {
+            if ev.event_type == "procure.non_stock_received"
+                && (ev.reverses.is_some() || reversed_non_stock.contains(&ev.id))
+            {
+                continue;
+            }
             ledger.apply_envelope(ev)?;
         }
 
@@ -404,6 +416,18 @@ impl StockLedger {
         {
             let je: JournalEntry = serde_json::from_value(ev.payload.clone())?;
             self.apply_journal_entry(je);
+        } else if let Some((order_id, d1310, d1315)) =
+            crate::work_order_wip::extract_non_stock_wip_delta(ev)
+        {
+            if !d1310.is_zero() {
+                *self.wip_by_order.entry(order_id.clone()).or_insert(Decimal::ZERO) += d1310;
+            }
+            if !d1315.is_zero() {
+                *self
+                    .subcontractor_wip_by_order
+                    .entry(order_id)
+                    .or_insert(Decimal::ZERO) += d1315;
+            }
         }
         Ok(())
     }
@@ -1008,6 +1032,17 @@ impl StockLedger {
         *subledger_by_account
             .entry(AccountCode::from(accounts::INVENTORY_WIP))
             .or_insert(Decimal::ZERO) += subledger_wip_value;
+        let sub_wip_1315: Decimal = self
+            .subcontractor_wip_by_order
+            .values()
+            .copied()
+            .fold(Decimal::ZERO, |acc, v| acc + v);
+        if !sub_wip_1315.is_zero() {
+            *subledger_by_account
+                .entry(AccountCode::from(accounts::INVENTORY_AT_SUBCONTRACTOR))
+                .or_insert(Decimal::ZERO) += sub_wip_1315;
+            subledger_stock_value += sub_wip_1315;
+        }
 
         let subledger_total_value = subledger_stock_value + subledger_wip_value;
 

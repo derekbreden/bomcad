@@ -954,11 +954,168 @@ pub fn create_customer_invoice(
     {
         return Err(ErpError::Validation(format!("Make the invoice from estimate {id}.")));
     }
-    let prepared = prepare_customer_invoice(ws, &actor, req, None)?;
-    if !prepared.events.is_empty() {
-        ws.store().append_expected_all(&prepared.claims(), &prepared.events)?;
+
+    let db = ws.store();
+    let stocked_lines: Vec<(usize, bomcad_master::ItemRecord)> = db.with_reader(|conn| {
+        let mut found = Vec::new();
+        let has_entities = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='master_entities')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .unwrap_or(false);
+        if !has_entities {
+            return Ok(found);
+        }
+        for (idx, line) in req.lines.iter().enumerate() {
+            let pid = line.part_id.trim();
+            if line.is_service || pid.is_empty() || line.unit_price < Decimal::ZERO {
+                continue;
+            }
+            if let Some(stored) = MasterStore::get::<bomcad_master::ItemRecord>(conn, pid)?
+                .filter(|s| &s.company == ws.company() && s.status == "active")
+                && matches!(
+                    stored.data.kind,
+                    bomcad_master::ItemKind::Purchased
+                        | bomcad_master::ItemKind::Manufactured
+                        | bomcad_master::ItemKind::RawBarStock
+                )
+            {
+                found.push((idx, stored.data));
+            }
+        }
+        Ok(found)
+    })?;
+
+    if stocked_lines.is_empty() {
+        let prepared = prepare_customer_invoice(ws, &actor, req, None)?;
+        if !prepared.events.is_empty() {
+            db.append_expected_all(&prepared.claims(), &prepared.events)?;
+        }
+        return Ok(prepared.invoice);
     }
-    Ok(prepared.invoice)
+
+    let ccy = ws.currency();
+    db.commit_from_snapshot(
+        || {
+            let prepared = prepare_customer_invoice(ws, &actor, req.clone(), None)?;
+            if prepared.events.is_empty() {
+                return Ok((prepared.invoice, Vec::new()));
+            }
+            let staged = bomcad_erp_core::InMemoryEventStore::fork_from(db)?;
+            let start = staged.latest_seq()?;
+            let report =
+                bomcad_ops::service::transfers::plant_stock_report(db, &actor, ws.company(), None)
+                    .map_err(|e| ErpError::Storage(e.to_string()))?;
+
+            for (idx, item) in &stocked_lines {
+                let line = &req.lines[*idx];
+                if line.quantity <= Decimal::ZERO {
+                    return Err(ErpError::Validation(
+                        "invoice line quantity must be positive".into(),
+                    ));
+                }
+                if item.base_unit.dimension() == bomcad_erp_core::Dimension::Count
+                    && !line.quantity.fract().is_zero()
+                {
+                    return Err(ErpError::Validation(format!(
+                        "Enter a whole quantity for {}.",
+                        item.name
+                    )));
+                }
+                let ledger = StockLedger::project(&staged, ws.company())?;
+                let days = item.min_remaining_shelf_life_days.unwrap_or_default();
+                let mut candidates: Vec<(StockKey, Decimal, ValuationMethod, InventoryClass)> =
+                    ledger
+                        .positions()
+                        .filter(|pos| {
+                            pos.key.part_id == item.id
+                                && pos.key.bucket == StockBucket::Unrestricted
+                                && pos.base_unit == item.base_unit
+                                && pos.currency == ccy
+                        })
+                        .filter_map(|pos| {
+                            let plant_stock = report.stock(item.id.as_str(), pos.key.plant.as_str());
+                            let usable_plant = ledger.available_for_part_on_date(
+                                &item.id,
+                                Some(&pos.key.plant),
+                                req.date,
+                                days,
+                            );
+                            let avail = ledger
+                                .usable_on_date_with_mhdrz(&pos.key, req.date, days)
+                                .min(plant_stock.available_for_sale(usable_plant));
+                            (avail > Decimal::ZERO).then(|| {
+                                (
+                                    pos.key.clone(),
+                                    avail,
+                                    pos.valuation_method,
+                                    pos.inventory_class,
+                                )
+                            })
+                        })
+                        .collect();
+                candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+                let mut remaining = line.quantity;
+                let total_avail: Decimal = candidates.iter().map(|c| c.1).sum();
+                if total_avail < remaining {
+                    return Err(ErpError::Validation(format!(
+                        "{} has {} {} available for sale after orders and reserves.",
+                        item.name,
+                        total_avail.normalize(),
+                        item.base_unit
+                    )));
+                }
+
+                for (key, avail, val_method, inv_class) in candidates {
+                    if remaining <= Decimal::ZERO {
+                        break;
+                    }
+                    let take = remaining.min(avail);
+                    let policy = LedgerPolicy::new(ccy)
+                        .with_writer(BOOKS_WRITER_ID)
+                        .with_company_part(
+                            ws.company().clone(),
+                            PartValuationConfig::new(
+                                item.id.clone(),
+                                item.base_unit,
+                                val_method,
+                                inv_class,
+                                ccy,
+                            ),
+                        );
+                    let mut mvt = MovementRequest::sales_delivery(
+                        ws.company().clone(),
+                        key.plant.clone(),
+                        key.storage_location.clone(),
+                        item.id.clone(),
+                        Qty::new(take, item.base_unit),
+                        req.date,
+                        prepared.invoice.invoice_id.as_str(),
+                    )
+                    .with_reason(format!("Invoice {}", prepared.invoice.invoice_id));
+                    mvt.lot_id = key.lot_id;
+                    mvt.serial_no = key.serial_no;
+                    LedgerService::post_movement(&staged, &actor, &policy, mvt)?;
+                    remaining -= take;
+                }
+            }
+
+            staged.append_expected_all(&prepared.claims(), &prepared.events)?;
+            let batch = staged.query(&EventFilter {
+                since_seq: Some(start),
+                ..Default::default()
+            })?;
+            Ok((prepared.invoice, batch))
+        },
+        |tx, (invoice, batch)| {
+            bomcad_platform_db::TenantDb::append_events_in_tx(tx, &batch)?;
+            Ok(invoice)
+        },
+    )
 }
 
 pub struct PreparedInvoice {

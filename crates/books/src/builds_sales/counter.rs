@@ -77,7 +77,10 @@ pub struct CounterItem {
     pub lot_id: Option<LotId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_no: Option<SerialNo>,
-    pub stock_event_id: EventId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_event_id: Option<EventId>,
+    #[serde(default)]
+    pub is_service: bool,
     pub unit: Unit,
     pub inventory_class: InventoryClass,
     pub valuation_method: ValuationMethod,
@@ -176,10 +179,15 @@ impl CounterSale {
     }
 }
 
+fn default_counter_storage_location() -> StorageLocation {
+    StorageLocation::new("")
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CounterLine {
     pub part_id: String,
+    #[serde(default = "default_counter_storage_location")]
     pub storage_location: StorageLocation,
     pub lot_id: Option<LotId>,
     pub serial_no: Option<SerialNo>,
@@ -553,7 +561,10 @@ pub fn counter_stock_item(
         let item = stored.data;
         if !matches!(
             item.kind,
-            ItemKind::Purchased | ItemKind::Manufactured | ItemKind::RawBarStock
+            ItemKind::Purchased
+                | ItemKind::Manufactured
+                | ItemKind::RawBarStock
+                | ItemKind::Service
         ) || item
             .plant_mrp
             .get(plant.as_str())
@@ -631,7 +642,7 @@ impl<'a> CounterCheckout<'a> {
     fn invoice_lines(
         &self,
         staged: &InMemoryEventStore,
-        issued: Vec<(EventId, ItemRecord)>,
+        issued: Vec<(Option<EventId>, ItemRecord)>,
     ) -> ErpResult<(CounterStock, Vec<InvoiceLineV2>)> {
         let mismatch =
             || ErpError::Validation("The items handed over differ from the receipt.".into());
@@ -642,14 +653,48 @@ impl<'a> CounterCheckout<'a> {
         let mut seen = std::collections::BTreeSet::new();
         let mut lines = Vec::with_capacity(issued.len());
         let mut items = Vec::with_capacity(issued.len());
-        for ((line, amounts), (stock_event_id, item)) in
+        for ((line, amounts), (stock_event_opt, item)) in
             req.lines.iter().zip(&self.amounts).zip(issued)
         {
+            if item.id.as_str() != line.part_id {
+                return Err(mismatch());
+            }
+            if item.kind == ItemKind::Service {
+                if stock_event_opt.is_some() || line.lot_id.is_some() || line.serial_no.is_some() {
+                    return Err(mismatch());
+                }
+                items.push(CounterItem {
+                    part_id: line.part_id.clone(),
+                    storage_location: line.storage_location.clone(),
+                    lot_id: None,
+                    serial_no: None,
+                    stock_event_id: None,
+                    is_service: true,
+                    unit: item.base_unit,
+                    inventory_class: InventoryClass::FinishedGoods,
+                    valuation_method: ValuationMethod::Fifo,
+                    unit_cost: Decimal::ZERO,
+                    total_cost: Decimal::ZERO,
+                    subtotal: amounts.subtotal,
+                    tax_amount: amounts.tax,
+                });
+                let mut invoice_line: InvoiceLineV2 = InvoiceLineInput {
+                    part_id: line.part_id.clone(),
+                    description: item.name,
+                    is_service: true,
+                    quantity: line.quantity,
+                    unit_price: line.unit_price,
+                }
+                .into();
+                invoice_line.revenue_account = item.revenue_account.map(|code| code.0);
+                lines.push(invoice_line);
+                continue;
+            }
+            let stock_event_id = stock_event_opt.ok_or_else(mismatch)?;
             let event = staged.get(stock_event_id)?.ok_or_else(mismatch)?;
             let issue: StockEventPayload = serde_json::from_value(event.payload)?;
             if !seen.insert(stock_event_id)
                 || event.company != req.company
-                || item.id.as_str() != line.part_id
                 || issue.movement_type != MovementType::SalesDelivery
                 || issue.source_key.as_ref() != Some(&req.stock_key(line))
                 || issue.base_qty != line.quantity
@@ -678,7 +723,8 @@ impl<'a> CounterCheckout<'a> {
                 storage_location: line.storage_location.clone(),
                 lot_id: line.lot_id.clone(),
                 serial_no: line.serial_no.clone(),
-                stock_event_id,
+                stock_event_id: Some(stock_event_id),
+                is_service: false,
                 unit: item.base_unit,
                 inventory_class: issue.inventory_class,
                 valuation_method: issue.valuation_method,
@@ -712,7 +758,7 @@ impl<'a> CounterCheckout<'a> {
     pub fn settle(
         &self,
         staged: &InMemoryEventStore,
-        issued: Vec<(EventId, ItemRecord)>,
+        issued: Vec<(Option<EventId>, ItemRecord)>,
         customer: Option<&str>,
     ) -> ErpResult<BooksInvoice> {
         let (ws, actor, req) = (self.ws, self.actor, self.req);
@@ -894,8 +940,24 @@ pub(crate) fn record_counter_sale(
                     None,
                     req.currency,
                 )?;
-                let event = req.issue_stock(&staged, actor, &report, line, &item)?;
-                issued.push((event, item));
+                if item.kind == ItemKind::Service {
+                    if line.lot_id.is_some() || line.serial_no.is_some() {
+                        return Err(ErpError::Validation(format!(
+                            "{} is a service item and does not use a lot or serial number.",
+                            item.name
+                        )));
+                    }
+                    issued.push((None, item));
+                } else {
+                    if line.storage_location.as_str().trim().is_empty() {
+                        return Err(ErpError::Validation(format!(
+                            "Choose a shelf location for {}.",
+                            item.name
+                        )));
+                    }
+                    let event = req.issue_stock(&staged, actor, &report, line, &item)?;
+                    issued.push((Some(event), item));
+                }
             }
             let invoice = checkout.settle(&staged, issued, None)?;
             let batch = staged.query(&EventFilter {

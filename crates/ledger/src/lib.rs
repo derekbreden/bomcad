@@ -22,6 +22,7 @@ pub mod projection;
 pub mod remnants;
 pub mod service;
 pub mod types;
+mod work_order_wip;
 
 pub use projection::*;
 pub use remnants::*;

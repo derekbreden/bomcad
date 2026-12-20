@@ -1004,6 +1004,9 @@ pub(super) fn evaluate_cash_basis_ledger(
     let mut assets: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
     let mut liabilities: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
     let mut equity_accounts: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    let mut gl_tracer = cash_basis_gl::UnlinkedGlTracer::build(
+        &entries, engine.coa(), catalog, &opening_ids, &ar_inv_je_ids, &ap_inv_je_ids,
+    );
 
     for entry in &entries {
         if entry.posting_date > as_of
@@ -1050,7 +1053,7 @@ pub(super) fn evaluate_cash_basis_ledger(
                     || ar_refund_by_je.contains_key(orig_id)
                     || ap_payment_by_je.contains_key(orig_id)
             });
-        if !compute_bs && entry.posting_date < pnl_from && !is_subledger_settlement {
+        if !compute_bs && entry.posting_date < pnl_from && !is_subledger_settlement && !gl_tracer.has_origins() {
             continue;
         }
         let in_window = entry.posting_date >= pnl_from;
@@ -1312,6 +1315,31 @@ pub(super) fn evaluate_cash_basis_ledger(
                             }
                         }
                     }
+                } else if (touches_settlement || entry.reverses_entry_id.is_some())
+                    && touches_ar_or_ap
+                    && !has_pnl_lines
+                {
+                    for (is_ar, orig_id, orig_grand, settled_amt, sign) in
+                        gl_tracer.trace_settlement(entry, catalog)
+                    {
+                        if let Some(&orig_je) = entries_by_id.get(&orig_id) {
+                            let mut traced = Vec::new();
+                            trace_originating(&mut traced, entry, orig_je, settled_amt, orig_grand, sign);
+                            if compute_bs {
+                                let ni = pnl_lines_net_income(&traced);
+                                if !ni.is_zero() {
+                                    if is_ar {
+                                        let a = find_cash_basis_ar_account(entry, Some(orig_je), engine.coa(), catalog);
+                                        *assets.entry(a).or_insert(Decimal::ZERO) += ni;
+                                    } else {
+                                        let a = find_cash_basis_ap_account(entry, Some(orig_je), engine.coa(), catalog);
+                                        *liabilities.entry(a).or_insert(Decimal::ZERO) -= ni;
+                                    }
+                                }
+                            }
+                            entry_cash_lines.extend(traced);
+                        }
+                    }
                 } else {
                     let touches_accrual_subledger = touches_ar_or_ap || touches_deferred_rev;
                     let is_owner_capital_acct = |code: &AccountCode| -> bool {
@@ -1353,48 +1381,32 @@ pub(super) fn evaluate_cash_basis_ledger(
                         let credits_owner_capital = e.lines.iter().any(|l| {
                             is_owner_capital_acct(&l.account) && l.functional_credit > Decimal::ZERO
                         });
-                        if !credits_owner_capital {
-                            return false;
-                        }
-                        let is_receipt_je = e.id.starts_with("RCPT-JE-")
-                            || e.reference.starts_with("RCPT:")
-                            || e.reference.starts_with("RCPT-");
-                        if is_receipt_je {
+                        if !credits_owner_capital { return false; }
+                        if e.id.starts_with("RCPT-JE-") || e.reference.starts_with("RCPT:") || e.reference.starts_with("RCPT-") {
                             return true;
                         }
                         is_manual_or_adjusting_journal(e)
-                            && e.lines
-                                .iter()
-                                .any(|l| engine.coa().classify(&l.account) == AccountType::Expense)
+                            && e.lines.iter().any(|l| engine.coa().classify(&l.account) == AccountType::Expense)
                     };
                     let is_owner_paid_expense_entry = !touches_accrual_subledger
                         && !touches_excluded_equity
                         && (is_owner_paid_entry_shape(entry)
                             || entry.reverses_entry_id.as_deref().is_some_and(|orig| {
-                                entries_by_id
-                                    .get(orig)
-                                    .is_some_and(|o| is_owner_paid_entry_shape(o))
+                                entries_by_id.get(orig).is_some_and(|o| is_owner_paid_entry_shape(o))
                                     || (orig.starts_with("RCPT-JE-")
-                                        && entry
-                                            .lines
-                                            .iter()
-                                            .any(|l| is_owner_capital_acct(&l.account)))
+                                        && entry.lines.iter().any(|l| is_owner_capital_acct(&l.account)))
                             }));
                     let is_fixed_asset_disposal_entry = entry.id.starts_with("FA-DISP-")
                         || entry.reference.starts_with("FA-DISP:")
                         || entry.reverses_entry_id.as_deref().is_some_and(|orig| {
                             orig.starts_with("FA-DISP-")
                                 || entries_by_id.get(orig).is_some_and(|o| {
-                                    o.id.starts_with("FA-DISP-")
-                                        || o.reference.starts_with("FA-DISP:")
+                                    o.id.starts_with("FA-DISP-") || o.reference.starts_with("FA-DISP:")
                                 })
                         });
                     let is_pnl_reclass_entry = !entry.lines.is_empty()
                         && entry.lines.iter().all(|l| {
-                            matches!(
-                                engine.coa().classify(&l.account),
-                                AccountType::Revenue | AccountType::Expense
-                            )
+                            matches!(engine.coa().classify(&l.account), AccountType::Revenue | AccountType::Expense)
                         });
                     let is_manual_or_cpa_adjustment = !touches_accrual_subledger
                         && !touches_opening_equity
@@ -1402,9 +1414,7 @@ pub(super) fn evaluate_cash_basis_ledger(
                             || entry.reverses_entry_id.as_deref().is_some_and(|orig| {
                                 orig.starts_with("CPA-ADJ-")
                                     || orig.starts_with("AJE-")
-                                    || entries_by_id
-                                        .get(orig)
-                                        .is_some_and(|o| is_manual_or_adjusting_journal(o))
+                                    || entries_by_id.get(orig).is_some_and(|o| is_manual_or_adjusting_journal(o))
                             }));
                     let is_qualified_patronage_entry = !touches_accrual_subledger
                         && entry.lines.iter().any(|l| {
@@ -1475,8 +1485,7 @@ pub(super) fn evaluate_cash_basis_ledger(
                         };
                         if !signed.is_zero() {
                             let is_rev = acct_type == AccountType::Revenue;
-                            let (qty, unit) =
-                                extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
+                            let (qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
                             entry_cash_lines.push(RecognizedPnlLine {
                                 entry_id: entry.id.clone(),
                                 source_id: None,
@@ -1486,13 +1495,7 @@ pub(super) fn evaluate_cash_basis_ledger(
                                 cost_center: l.cost_center.clone(),
                                 wbs: l.wbs.clone(),
                                 is_revenue: is_rev,
-                                quantity: qty.map(|q| {
-                                    if is_rev && signed < Decimal::ZERO {
-                                        -q.abs()
-                                    } else {
-                                        q
-                                    }
-                                }),
+                                quantity: qty.map(|q| if is_rev && signed < Decimal::ZERO { -q.abs() } else { q }),
                                 unit,
                             });
                         }
@@ -1502,15 +1505,8 @@ pub(super) fn evaluate_cash_basis_ledger(
                         let entry_cash_ni = pnl_lines_net_income(&entry_cash_lines);
                         let residual = entry_accrual_ni - entry_cash_ni;
                         apply_branch5_bs_residual(
-                            entry,
-                            engine.coa(),
-                            catalog,
-                            residual,
-                            entry_cash_ni,
-                            ccy,
-                            &mut assets,
-                            &mut liabilities,
-                            &mut equity_accounts,
+                            entry, engine.coa(), catalog, residual, entry_cash_ni, ccy,
+                            &mut assets, &mut liabilities, &mut equity_accounts,
                         );
                     }
                 }

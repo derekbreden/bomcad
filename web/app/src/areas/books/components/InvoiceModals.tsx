@@ -475,6 +475,8 @@ export function CreateInvoiceModal({
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["books-deposits", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["books-stock", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["stock", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
         ]);

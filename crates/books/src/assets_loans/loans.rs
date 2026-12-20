@@ -618,6 +618,12 @@ pub fn record_loan_draw(ws: &BooksWorkspace, req: RecordLoanDrawRequest) -> ErpR
         .into_iter()
         .find(|l| l.loan_id == req.loan_id.trim())
         .ok_or_else(|| ErpError::NotFound(format!("loan '{}' not found", req.loan_id)))?;
+    if req.date < loan.origination_date {
+        return Err(ErpError::Validation(format!(
+            "loan draw date ({}) cannot precede loan '{}' origination date ({})",
+            req.date, loan.loan_id, loan.origination_date
+        )));
+    }
     if amount <= Decimal::ZERO {
         return Err(ErpError::Validation("loan draw amount must be positive".into()));
     }
@@ -762,6 +768,12 @@ pub fn record_loan_payment(
         .into_iter()
         .find(|l| l.loan_id == req.loan_id.trim())
         .ok_or_else(|| ErpError::NotFound(format!("loan '{}' not found", req.loan_id)))?;
+    if req.date < loan.origination_date {
+        return Err(ErpError::Validation(format!(
+            "loan payment date ({}) cannot precede loan '{}' origination date ({})",
+            req.date, loan.loan_id, loan.origination_date
+        )));
+    }
 
     let (principal, interest) = match (req.principal_amount, req.interest_amount, req.total_payment)
     {

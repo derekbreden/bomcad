@@ -44,8 +44,13 @@ export function reviewBooksImport(report: ImportReport) {
   const valid = report.balanced === true && difference < 0.005 && report.tied_out_to_source !== false && !problems.length
     && (report.source_format !== "pcmars_csv" || !!report.transactions);
   const repeated = valid && existing > 0 && existing === report.transactions;
+  const sourceTrialBalanceVerified =
+    (report as { source_trial_balance_verified?: boolean }).source_trial_balance_verified === true;
+  const sourceTieOutStatus =
+    (report as { source_tie_out_status?: string }).source_tie_out_status
+    ?? (sourceTrialBalanceVerified ? "verified_against_source_trial_balance" : "no_source_trial_balance_supplied");
   return {
-    imported, valid, repeated, rows, existing, debits, credits, difference, problems,
+    imported, valid, repeated, sourceTrialBalanceVerified, sourceTieOutStatus, rows, existing, debits, credits, difference, problems,
     transactions: (imported ? report.journals_persisted : report.transactions) ?? 0,
     accounts: report.accounts_mapped ?? 0,
     customers: (imported ? report.customers_persisted : report.customers) ?? 0,

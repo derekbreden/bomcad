@@ -206,6 +206,7 @@ pub fn reverse_journal(
         Ok((posted, vec![event]))
     })?;
     let _ = crate::assets_loans::resync_loan_by_journal_entry(ws, entry_id);
+    let _ = crate::assets_loans::resync_fixed_assets_by_journal_entry(ws, entry_id);
     Ok(reversed)
 }
 

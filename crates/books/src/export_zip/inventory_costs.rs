@@ -18,6 +18,9 @@ pub(super) struct InventoryCosts {
     pub other: Decimal,
     pub direct: Decimal,
     pub ending: Decimal,
+    /// Net period inventory-offsetting balances posted to P&L production/scrap variance
+    /// accounts (`5100`, `5110`, `5120`) reported outside the Income Statement COGS section.
+    pub variance_bridge: BTreeMap<AccountCode, Decimal>,
 }
 
 pub(super) fn rollforward(
@@ -94,6 +97,7 @@ pub(super) fn rollforward(
         let mut labor = Decimal::ZERO;
         let mut overhead = Decimal::ZERO;
         let mut suppliers = Decimal::ZERO;
+        let mut variance_lines: Vec<(AccountCode, Decimal)> = Vec::new();
         for line in &entry.lines {
             let debit = line.functional_debit - line.functional_credit;
             let account = &line.account;
@@ -113,6 +117,12 @@ pub(super) fn rollforward(
                     overhead -= debit;
                 } else {
                     labor -= debit;
+                }
+            } else if income.account_sections.get(account).is_some_and(|s| s == "variance")
+                || role == AccountRole::Variance
+            {
+                if !debit.is_zero() {
+                    variance_lines.push((account.clone(), debit));
                 }
             } else if role.is_settlement_like() {
                 settlement.add(line);
@@ -142,7 +152,14 @@ pub(super) fn rollforward(
         costs.labor += stock.match_offset(labor);
         costs.other += stock.match_offset(overhead);
         costs.purchases += stock.match_offset(suppliers);
+        for (acct, debit) in variance_lines {
+            let bridged = -stock.match_offset(-debit);
+            if !bridged.is_zero() {
+                *costs.variance_bridge.entry(acct).or_insert(Decimal::ZERO) += bridged;
+            }
+        }
     }
+    costs.variance_bridge.retain(|_, v| !v.is_zero());
     Ok(costs)
 }
 

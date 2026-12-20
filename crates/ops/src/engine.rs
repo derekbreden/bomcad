@@ -148,6 +148,18 @@ struct WoReceiptPayload {
     fg_value: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     usage_variance: Decimal,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    functional_usage_variance: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    functional_scrap_cost: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str")]
     remaining_functional_wip: Decimal,
     journal_entry_id: Option<String>,
@@ -1691,7 +1703,8 @@ impl OpsEngine {
             }
         }
 
-        let (completion_scrap_tx, completion_scrap_je_id) = if scrap_qty > Decimal::ZERO {
+        let (completion_scrap_tx, completion_scrap_fn, completion_scrap_je_id) =
+            if scrap_qty > Decimal::ZERO {
             let pre_scrap_wip_tx = self.checked_order_wip_tx(&updated)?;
             let scrap_tx = if updated.standard_unit_cost > Decimal::ZERO {
                 let raw = scrap_qty
@@ -1825,9 +1838,9 @@ impl OpsEngine {
                 all_journals.push(je);
             }
             events_to_append.push(scrap_ev);
-            (scrap_tx, scrap_je_id)
+            (scrap_tx, scrap_fn, scrap_je_id)
         } else {
-            (Decimal::ZERO, None)
+            (Decimal::ZERO, Decimal::ZERO, None)
         };
 
         // Apportion the unsettled balance. The last receipt takes any rounding remainder.
@@ -1975,6 +1988,8 @@ impl OpsEngine {
                 completion_date: input.completion_date,
                 fg_value: fg_tx,
                 usage_variance: variance_tx,
+                functional_usage_variance: Some(variance_fn),
+                functional_scrap_cost: Some(completion_scrap_fn),
                 remaining_functional_wip: updated.wip_functional_balance,
                 journal_entry_id: cmp_je.as_ref().map(|j| j.id.clone()),
                 scrap_journal_entry_id: completion_scrap_je_id,
@@ -3234,6 +3249,30 @@ impl OpsEngine {
         store: &dyn EventStore,
         company: Option<&CompanyCode>,
     ) -> ErpResult<usize> {
+        self.replay_orders_from_store_as_of(store, company, NaiveDate::MAX)
+    }
+
+    /// Replays all work orders and non-stock PO WIP events up to and including `cutoff`.
+    pub fn replay_orders_from_store_as_of(
+        &mut self,
+        store: &dyn EventStore,
+        company: Option<&CompanyCode>,
+        cutoff: NaiveDate,
+    ) -> ErpResult<usize> {
+        let ev_business_date = |ev: &EventEnvelope| -> NaiveDate {
+            let parse_iso = |v: Option<&serde_json::Value>| -> Option<NaiveDate> {
+                let s = v?.as_str()?.trim();
+                let date_part = s.get(..10).unwrap_or(s);
+                NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()
+            };
+            parse_iso(ev.payload.get("posting_date"))
+                .or_else(|| parse_iso(ev.payload.get("completion_date")))
+                .or_else(|| parse_iso(ev.payload.get("close_date")))
+                .or_else(|| parse_iso(ev.payload.get("date")))
+                .or_else(|| parse_iso(ev.payload.get("confirmation").and_then(|c| c.get("confirmed_at"))))
+                .or_else(|| parse_iso(ev.payload.get("record").and_then(|r| r.get("date"))))
+                .unwrap_or_else(|| ev.occurred_at.date_naive())
+        };
         let mut events = store.query(&EventFilter {
             company: company.cloned(),
             aggregate_type: Some("wo".into()),
@@ -3253,6 +3292,9 @@ impl OpsEngine {
                 }
             }
             events.sort_by_key(|ev| (ev.seq.unwrap_or(u64::MAX), ev.recorded_at));
+        }
+        if cutoff < NaiveDate::MAX {
+            events.retain(|ev| ev_business_date(ev) <= cutoff);
         }
         let mut replayed_orders: BTreeMap<WorkOrderId, WorkOrder> = BTreeMap::new();
         let mut release_order = Vec::new();

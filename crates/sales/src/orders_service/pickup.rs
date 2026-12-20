@@ -487,7 +487,7 @@ pub fn pick_up_order(
             let [stock_id] = ship_line.stock_event_ids.as_slice() else {
                 return Err(no_stock());
             };
-            settled_pairs.push((*stock_id, item));
+            settled_pairs.push((Some(*stock_id), item));
             invoice_lines.push((order_line.line_no, order_line.qty_ordered));
         }
         let first_stock_id = settled_pairs[0].0;
@@ -497,7 +497,7 @@ pub fn pick_up_order(
             &invoice.invoice_id,
             invoice_lines,
             Money::new(invoice.grand_total, order.currency),
-            Some(first_stock_id),
+            first_stock_id,
             caller.actor,
             staged,
             "sales",

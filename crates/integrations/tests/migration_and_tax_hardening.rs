@@ -1172,3 +1172,190 @@ ENDTRNS\n"
     assert!(!r3.source_trial_balance_verified);
     assert_eq!(r3.source_tie_out_status, "source_trial_balance_mismatch");
 }
+
+#[test]
+fn desktop_lists_iif_plus_gl_csv_hydrates_ap_ar_and_general_journal_cash_schedule_f_ties_out() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Desktop bundle (lists.iif + general_ledger.csv + trial_balance.csv) — BOTH typed and
+    //    untyped GL CSV — must hydrate open AP/AR subledger docs so verify_workspace and CPA
+    //    export pass cleanly without silent empty payables.
+    let lists_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tFarm Checking\tBANK\t1100
+ACCNT\tAccounts Receivable\tAR\t1200
+ACCNT\tAccounts Payable\tAP\t2100
+ACCNT\tOwner Equity\tEQUITY\t3000
+ACCNT\tGrain Sales\tINC\t4000
+ACCNT\tSeed & Inputs\tEXP\t6100
+!CUST\tNAME
+CUST\tPrairie Elevator
+!VEND\tNAME
+VEND\tValley Seed Co
+";
+    let typed_gl_csv = "\
+Date,Type,Num,Name,Memo,Account,Debit,Credit
+01/02/2026,Deposit,OPEN-1,Owner,Opening equity,1100 Farm Checking,10000.00,
+01/02/2026,Deposit,OPEN-1,Owner,Opening equity,3000 Owner Equity,,10000.00
+01/10/2026,Invoice,INV-201,Prairie Elevator,Corn load,1200 Accounts Receivable,640.00,
+01/10/2026,Invoice,INV-201,Prairie Elevator,Corn load,4000 Grain Sales,,640.00
+01/18/2026,Payment,PMT-201,Prairie Elevator,Payment for INV-201,1100 Farm Checking,640.00,
+01/18/2026,Payment,PMT-201,Prairie Elevator,Payment for INV-201,1200 Accounts Receivable,,640.00
+01/20/2026,Bill,BILL-441,Valley Seed Co,Spring seed invoice,6100 Seed & Inputs,1240.50,
+01/20/2026,Bill,BILL-441,Valley Seed Co,Spring seed invoice,2100 Accounts Payable,,1240.50
+";
+    let untyped_gl_csv = "\
+Date,Num,Name,Memo,Account,Debit,Credit
+01/02/2026,OPEN-1,Owner,Opening equity,1100 Farm Checking,10000.00,
+01/02/2026,OPEN-1,Owner,Opening equity,3000 Owner Equity,,10000.00
+01/10/2026,INV-201,Prairie Elevator,Corn load,1200 Accounts Receivable,640.00,
+01/10/2026,INV-201,Prairie Elevator,Corn load,4000 Grain Sales,,640.00
+01/18/2026,PMT-201,Prairie Elevator,Payment for INV-201,1100 Farm Checking,640.00,
+01/18/2026,PMT-201,Prairie Elevator,Payment for INV-201,1200 Accounts Receivable,,640.00
+01/20/2026,BILL-441,Valley Seed Co,Spring seed invoice,6100 Seed & Inputs,1240.50,
+01/20/2026,BILL-441,Valley Seed Co,Spring seed invoice,2100 Accounts Payable,,1240.50
+";
+    let tb_csv = "\
+Account,Debit,Credit
+1100 Farm Checking,10640.00,
+1200 Accounts Receivable,0.00,
+2100 Accounts Payable,,1240.50
+3000 Owner Equity,,10000.00
+4000 Grain Sales,,640.00
+6100 Seed & Inputs,1240.50,
+Total,11880.50,11880.50
+";
+
+    for (label, gl_csv) in [("typed", typed_gl_csv), ("untyped", untyped_gl_csv)] {
+        let bdir = dir.path().join(format!("desktop_{label}"));
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::write(bdir.join("lists.iif"), lists_iif).unwrap();
+        std::fs::write(bdir.join("general_ledger.csv"), gl_csv).unwrap();
+        std::fs::write(bdir.join("trial_balance.csv"), tb_csv).unwrap();
+
+        let db = Arc::new(TenantDb::open(dir.path().join(format!("{label}.sqlite"))).unwrap());
+        let co = CompanyCode::new(format!("F_{}", label.to_uppercase()));
+        let rep = QuickBooksImporter::import_path(
+            &bdir,
+            &db,
+            &QuickBooksImportOptions {
+                company: co.clone(),
+                commit: true,
+                as_of_date: d(2026, 1, 31),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep.committed, "{label} bundle must commit: {rep:#?}");
+        assert!(rep.source_trial_balance_verified, "{label}: {rep:#?}");
+
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&db),
+            co,
+            dir.path().join(format!("att_{label}")),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+        let bills = list_vendor_bills(&ws, d(2026, 1, 31)).unwrap();
+        assert_eq!(bills.bills.len(), 1, "{label} open AP bills");
+        assert_eq!(bills.bills[0].open_amount, dec("1240.50"));
+        let ver = verify_workspace(&ws).unwrap();
+        assert!(ver.passed, "{label} verify_workspace failed: {ver:#?}");
+        let zip = build_accountant_zip_bytes_extended(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 1, 31),
+            "ag_farm",
+            true,
+        )
+        .expect("CPA export must pass after Desktop bundle import");
+        assert!(!zip.zip_bytes.is_empty());
+    }
+
+    // 2. Collected $640 sale entered as GENERAL JOURNAL AR + GENERAL JOURNAL receipt must appear
+    //    on cash-basis P&L and Schedule F (-$1,210 net, not -$1,850) while cash BS stays balanced.
+    let gj_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tFarm Checking\tBANK\t1100
+ACCNT\tAccounts Receivable\tAR\t1200
+ACCNT\tOwner Equity\tEQUITY\t3000
+ACCNT\tGrain Sales\tINC\t4000
+ACCNT\tSeed & Inputs\tEXP\t6100
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t1\tDEPOSIT\t01/02/2026\tFarm Checking\tOwner\t5000.00\tOPEN-1\tOpening cash
+SPL\t10\tDEPOSIT\t01/02/2026\tOwner Equity\tOwner\t-5000.00\tOPEN-1\tOpening cash
+ENDTRNS
+TRNS\t2\tGENERAL JOURNAL\t01/10/2026\tAccounts Receivable\tPrairie Elevator\t640.00\tGJ-SALE-1\tCorn delivery load 1
+SPL\t20\tGENERAL JOURNAL\t01/10/2026\tGrain Sales\tPrairie Elevator\t-640.00\tGJ-SALE-1\tCorn delivery load 1
+ENDTRNS
+TRNS\t3\tGENERAL JOURNAL\t01/18/2026\tFarm Checking\tPrairie Elevator\t640.00\tGJ-PMT-1\tCash received corn delivery load 1
+SPL\t30\tGENERAL JOURNAL\t01/18/2026\tAccounts Receivable\tPrairie Elevator\t-640.00\tGJ-PMT-1\tCash received corn delivery load 1
+ENDTRNS
+TRNS\t4\tCHECK\t01/22/2026\tFarm Checking\tValley Seed Co\t-1850.00\tCHK-101\tSpring seed
+SPL\t40\tCHECK\t01/22/2026\tSeed & Inputs\tValley Seed Co\t1850.00\tCHK-101\tSpring seed
+ENDTRNS
+";
+    let gj_tb = "\
+Account,Debit,Credit
+1100 Farm Checking,3790.00,
+1200 Accounts Receivable,0.00,
+3000 Owner Equity,,5000.00
+4000 Grain Sales,,640.00
+6100 Seed & Inputs,1850.00,
+Total,5640.00,5640.00
+";
+    let gj_dir = dir.path().join("gj_cash");
+    std::fs::create_dir_all(&gj_dir).unwrap();
+    std::fs::write(gj_dir.join("txns.iif"), gj_iif).unwrap();
+    std::fs::write(gj_dir.join("tb.csv"), gj_tb).unwrap();
+
+    let db_gj = Arc::new(TenantDb::open(dir.path().join("gj_cash.sqlite")).unwrap());
+    let co_gj = CompanyCode::new("FGJ1");
+    let rep_gj = QuickBooksImporter::import_path(
+        &gj_dir,
+        &db_gj,
+        &QuickBooksImportOptions {
+            company: co_gj.clone(),
+            commit: true,
+            as_of_date: d(2026, 1, 31),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_gj.committed, "GJ IIF bundle must commit: {rep_gj:#?}");
+    assert!(rep_gj.source_trial_balance_verified);
+
+    let ws_gj = BooksWorkspace::open_on_tenant_db(
+        Arc::clone(&db_gj),
+        co_gj,
+        dir.path().join("att_gj"),
+        Some(BusinessProfile::AgFarm),
+    )
+    .unwrap();
+    let ver_gj = verify_workspace(&ws_gj).unwrap();
+    assert!(ver_gj.passed, "GJ verify_workspace failed: {ver_gj:#?}");
+
+    let cash_stmt =
+        financial_statements(&ws_gj, d(2026, 1, 1), d(2026, 1, 31), AccountingBasis::Cash).unwrap();
+    assert_eq!(cash_stmt.income_statement.total_revenue, dec("640.00"));
+    assert_eq!(cash_stmt.income_statement.net_income, dec("-1210.00"));
+    assert_eq!(
+        cash_stmt.balance_sheet.total_assets,
+        cash_stmt.balance_sheet.total_liabilities + cash_stmt.balance_sheet.total_equity,
+        "cash-basis balance sheet must remain balanced: {:#?}",
+        cash_stmt.balance_sheet
+    );
+
+    let sched_f = build_schedule_f_report(
+        &ws_gj,
+        d(2026, 1, 1),
+        d(2026, 1, 31),
+        AccountingBasis::Cash,
+    )
+    .unwrap();
+    assert_eq!(sched_f.gross_farm_income_line_9, dec("640.00"));
+    assert_eq!(sched_f.total_farm_expenses_line_33, dec("1850.00"));
+    assert_eq!(sched_f.net_farm_profit_line_34, dec("-1210.00"));
+}

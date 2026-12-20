@@ -81,22 +81,6 @@ pub(super) fn return_to_receipt(
             "Use the receipt to issue store credit for the returned item.".into(),
         ));
     }
-    let rma = req
-        .rma_restock
-        .as_mut()
-        .ok_or_else(|| ErpError::Validation("Choose the returned item.".into()))?;
-    if rma.part_id != item.part_id
-        || !matches!(rma.destination.as_str(), "fg" | "quarantine")
-        || rma.unit_cost.is_some()
-        || req.return_location.is_some()
-        || rma.serial_no.is_some()
-        || rma.lot_id.is_some()
-        || req.revenue_account.is_some()
-    {
-        return Err(ErpError::Validation(
-            "Use the item and original location on the receipt.".into(),
-        ));
-    }
     let returned = sale.returned_quantity(line_no);
     let remaining = line.quantity - returned;
     if remaining.is_zero() {
@@ -104,18 +88,47 @@ pub(super) fn return_to_receipt(
             "This item has already been returned in full on receipt {id}."
         )));
     }
-    let qty = rma.quantity;
-    if qty <= Decimal::ZERO
-        || qty > remaining
-        || qty.normalize().scale() > 6
-        || (item.unit.dimension() == Dimension::Count && !qty.fract().is_zero())
-    {
-        return Err(ErpError::Validation(format!(
-            "Check the quantity. Up to {} {} can be returned on {id}.",
-            remaining.normalize(),
-            item.unit
-        )));
-    }
+    let qty = if item.is_service {
+        if req.rma_restock.is_some()
+            || req.return_location.is_some()
+            || req.revenue_account.is_some()
+        {
+            return Err(ErpError::Validation(
+                "Service lines do not restock inventory; omit rma_restock.".into(),
+            ));
+        }
+        remaining
+    } else {
+        let rma = req
+            .rma_restock
+            .as_mut()
+            .ok_or_else(|| ErpError::Validation("Choose the returned item.".into()))?;
+        if rma.part_id != item.part_id
+            || !matches!(rma.destination.as_str(), "fg" | "quarantine")
+            || rma.unit_cost.is_some()
+            || req.return_location.is_some()
+            || rma.serial_no.is_some()
+            || rma.lot_id.is_some()
+            || req.revenue_account.is_some()
+        {
+            return Err(ErpError::Validation(
+                "Use the item and original location on the receipt.".into(),
+            ));
+        }
+        let qty = rma.quantity;
+        if qty <= Decimal::ZERO
+            || qty > remaining
+            || qty.normalize().scale() > 6
+            || (item.unit.dimension() == Dimension::Count && !qty.fract().is_zero())
+        {
+            return Err(ErpError::Validation(format!(
+                "Check the quantity. Up to {} {} can be returned on {id}.",
+                remaining.normalize(),
+                item.unit
+            )));
+        }
+        qty
+    };
     // Round cumulative shares so the last return recovers the exact remaining cents.
     let share = |total: Decimal| -> ErpResult<Decimal> {
         let through = |n| {
@@ -136,7 +149,11 @@ pub(super) fn return_to_receipt(
             "Check the price, tax and remaining quantity on this receipt.".into(),
         ));
     }
-    let value = share(item.total_cost)?;
+    let value = if item.is_service {
+        Decimal::ZERO
+    } else {
+        share(item.total_cost)?
+    };
     req.revenue_account = Some(
         invoice
             .line_details
@@ -152,13 +169,15 @@ pub(super) fn return_to_receipt(
         req.description.push_str(" · ");
         req.description.push_str(&identifier);
     }
-    rma.serial_no = item.serial_no.as_ref().map(ToString::to_string);
-    rma.lot_id = item.lot_id.as_ref().map(ToString::to_string);
-    rma.unit_cost = Some(UnitCost::from_total_and_qty(value, qty, ws.currency())?.amount());
-    req.return_location = Some(ReturnLocation {
-        plant: sale.plant.clone(),
-        storage_location: item.storage_location.clone(),
-    });
+    if let Some(rma) = req.rma_restock.as_mut() {
+        rma.serial_no = item.serial_no.as_ref().map(ToString::to_string);
+        rma.lot_id = item.lot_id.as_ref().map(ToString::to_string);
+        rma.unit_cost = Some(UnitCost::from_total_and_qty(value, qty, ws.currency())?.amount());
+        req.return_location = Some(ReturnLocation {
+            plant: sale.plant.clone(),
+            storage_location: item.storage_location.clone(),
+        });
+    }
     let returned = ReceiptReturn {
         line_no,
         credit_id: req.credit_id.clone(),

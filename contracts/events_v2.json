@@ -286,6 +286,8 @@
         { "aggregate_type": "ar", "event_type": "ar.tip_recorded", "summary": "Customer gratuity/tip recorded separately from taxable service revenue." },
         { "aggregate_type": "ar", "event_type": "ar.deferred_revenue_recorded", "summary": "Prepayment / Kickstarter deposit posted to 2400 Deferred Revenue." },
         { "aggregate_type": "ar", "event_type": "ar.deferred_revenue_recognized", "summary": "Deferred revenue released from 2400 to 4000/4300 upon shipment or service delivery." },
+        { "aggregate_type": "books_customer_deposit", "event_type": "books.customer_deposit_recorded", "summary": "Customer advance / deposit subledger record posted to 2400 Deferred Revenue (or custom deposit liability)." },
+        { "aggregate_type": "books_customer_deposit", "event_type": "books.customer_deposit_recognized", "summary": "Customer deposit applied to an invoice or recognized into revenue, reducing open deposit liability." },
         { "aggregate_type": "payroll", "event_type": "payroll.imported", "summary": "Payroll batch posted debiting 5300 Payroll Expense, crediting 2230 Employer Payroll Tax Payable (never 2200) and 2220 Withholding." },
         { "aggregate_type": "fixed_asset", "event_type": "fixed_asset.acquired", "summary": "Capitalized fixed asset posted to 1500 Fixed Assets." },
         { "aggregate_type": "fixed_asset", "event_type": "fixed_asset.depreciated", "summary": "Periodic MACRS/SL/Section 179 depreciation posted (Dr 6800 / Cr 1590)." },

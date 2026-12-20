@@ -1243,7 +1243,8 @@ pub fn import_payroll_register(
             )));
         }
         prev.idempotent_replay = true;
-        prev.is_reversed = reversed_journal_entry_ids(ws)?.contains(&prev.payroll_journal_id);
+        prev.is_reversed =
+            reversed_journal_entry_ids_through(ws, None)?.contains(&prev.payroll_journal_id);
         return Ok(prev);
     }
 
@@ -1414,7 +1415,10 @@ pub fn reverse_payroll_register(
     Ok(rev_ids)
 }
 
-fn reversed_journal_entry_ids(ws: &BooksWorkspace) -> ErpResult<BTreeSet<String>> {
+fn reversed_journal_entry_ids_through(
+    ws: &BooksWorkspace,
+    through: Option<NaiveDate>,
+) -> ErpResult<BTreeSet<String>> {
     let mut reversed_je_ids: BTreeSet<String> = BTreeSet::new();
     let rev_events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
@@ -1424,6 +1428,7 @@ fn reversed_journal_entry_ids(ws: &BooksWorkspace) -> ErpResult<BTreeSet<String>
     })?;
     for ev in rev_events {
         if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload)
+            && through.is_none_or(|cutoff| je.posting_date <= cutoff)
             && let Some(orig) = je.reverses_entry_id
         {
             reversed_je_ids.insert(orig);
@@ -1432,9 +1437,40 @@ fn reversed_journal_entry_ids(ws: &BooksWorkspace) -> ErpResult<BTreeSet<String>
     Ok(reversed_je_ids)
 }
 
+/// Returns net GL employer payroll tax expense posted via imported payroll journals during
+/// `from..=to`, keyed by GL expense account code.
+pub(crate) fn payroll_journal_employer_taxes_by_account(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> ErpResult<BTreeMap<AccountCode, Decimal>> {
+    let engine = build_finance_engine(ws)?;
+    let journals = engine.load_journal_entries(ws.store(), ws.company())?;
+    let mut by_acct: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
+    for je in journals {
+        if je.posting_date < from || je.posting_date > to {
+            continue;
+        }
+        for line in je.lines {
+            if line
+                .dimensions
+                .as_ref()
+                .is_some_and(|d| d.custom.contains_key("payroll_form"))
+                && line.memo.contains("Employer payroll taxes")
+            {
+                let net = line.functional_debit - line.functional_credit;
+                if !net.is_zero() {
+                    *by_acct.entry(line.account).or_insert(Decimal::ZERO) += net;
+                }
+            }
+        }
+    }
+    Ok(by_acct)
+}
+
 /// Lists all imported payroll registers in the books.
 pub fn list_payroll_imports(ws: &BooksWorkspace) -> ErpResult<Vec<PayrollImportSummary>> {
-    let reversed_je_ids = reversed_journal_entry_ids(ws)?;
+    let reversed_je_ids = reversed_journal_entry_ids_through(ws, None)?;
     let mut events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_payroll".to_string()),
@@ -1457,7 +1493,9 @@ pub fn payroll_tax_filing_summary(
     ws: &BooksWorkspace,
     tax_year: i32,
 ) -> ErpResult<PayrollAnnualFilingSummary> {
-    let reversed_je_ids = reversed_journal_entry_ids(ws)?;
+    let year_end = NaiveDate::from_ymd_opt(tax_year, 12, 31)
+        .ok_or_else(|| ErpError::Validation(format!("invalid tax_year {tax_year}")))?;
+    let reversed_je_ids = reversed_journal_entry_ids_through(ws, Some(year_end))?;
 
     let events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),

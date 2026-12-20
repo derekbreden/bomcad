@@ -329,7 +329,7 @@ impl Shelving<'_> {
                 serde_json::Value::Null,
             )
             .with_occurred_at(occurred);
-            stock.causation_id = sold.map(|r| r.item.stock_event_id);
+            stock.causation_id = sold.and_then(|r| r.item.stock_event_id);
             let journal = JournalEntry {
                 id: format!("{prefix}-{entry}"),
                 company: ws.company().clone(),

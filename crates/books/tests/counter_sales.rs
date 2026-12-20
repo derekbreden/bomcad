@@ -320,7 +320,7 @@ fn cash_sale_uses_fifo_cost_and_reopens_as_a_paid_receipt_without_a_delivery() {
     };
     assert_eq!(recorded.unit_cost, Decimal::new(1125, 2));
     assert_eq!(recorded.storage_location.as_str(), "Counter 3");
-    let issue = shop.db.get(recorded.stock_event_id).unwrap().unwrap();
+    let issue = shop.db.get(recorded.stock_event_id.unwrap()).unwrap().unwrap();
     assert_eq!(issue.actor_id, "Jo");
     let delivery: StockEventPayload = from_value(issue.payload).unwrap();
     assert_eq!(delivery.sap_code, "601");

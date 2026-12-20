@@ -443,31 +443,38 @@ fn is_payroll_tax_account_name(lower: &str) -> bool {
 /// Splits GL payroll expenses into `(gross_wages, employer_payroll_taxes)` so payroll tax
 /// accounts (e.g. `6110 Payroll Taxes`) are never lumped into gross wages.
 pub(super) fn gl_payroll_expense_breakdown(
+    ws: &BooksWorkspace,
     catalog: &BTreeMap<AccountCode, BooksAccount>,
     is: &bomcad_finance::IncomeStatement,
+    from: NaiveDate,
+    to: NaiveDate,
 ) -> (Decimal, Decimal) {
     let mut wages = Decimal::ZERO;
     let mut payroll_taxes = Decimal::ZERO;
+    let mut wage_accts: BTreeSet<AccountCode> = BTreeSet::new();
+    let mut tax_accts: BTreeSet<AccountCode> = BTreeSet::new();
     for (code, amt) in &is.account_balances {
-        if amt.is_zero() {
-            continue;
-        }
-        let Some(a) = catalog.get(code) else {
-            continue;
-        };
-        if a.account_type != AccountType::Expense {
-            continue;
-        }
+        if amt.is_zero() { continue; }
+        let Some(a) = catalog.get(code) else { continue; };
+        if a.account_type != AccountType::Expense { continue; }
         let lower = a.name.to_ascii_lowercase();
         if is_payroll_tax_account_name(&lower) {
             payroll_taxes += *amt;
+            tax_accts.insert(code.clone());
         } else if a.role == AccountRole::Payroll
-            || lower.contains("wage")
-            || lower.contains("payroll")
-            || lower.contains("salar")
-            || lower.contains("labor hired")
+            || lower.contains("wage") || lower.contains("payroll")
+            || lower.contains("salar") || lower.contains("labor hired")
         {
             wages += *amt;
+            wage_accts.insert(code.clone());
+        }
+    }
+    if let Ok(by_acct) = crate::tax_payroll::payroll_journal_employer_taxes_by_account(ws, from, to) {
+        for (acct, amt) in by_acct {
+            if !tax_accts.contains(&acct) {
+                payroll_taxes += amt;
+                if wage_accts.contains(&acct) { wages -= amt; }
+            }
         }
     }
     (wages, payroll_taxes)
@@ -571,7 +578,7 @@ pub(super) fn collect_cpa_review_exceptions(
     }
 
     // 2. Payroll / wages / employer payroll taxes in GL vs payroll register batches.
-    let (gl_wages, gl_payroll_taxes) = gl_payroll_expense_breakdown(catalog, is);
+    let (gl_wages, gl_payroll_taxes) = gl_payroll_expense_breakdown(ws, catalog, is, from, to);
     if !gl_wages.is_zero() || !gl_payroll_taxes.is_zero() {
         let mut reversed_je_ids: BTreeSet<String> = BTreeSet::new();
         for ev in ws.store().query(&EventFilter {
@@ -581,6 +588,7 @@ pub(super) fn collect_cpa_review_exceptions(
             ..Default::default()
         })? {
             if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload)
+                && je.posting_date <= to
                 && let Some(orig) = je.reverses_entry_id
             {
                 reversed_je_ids.insert(orig);
@@ -750,6 +758,7 @@ pub(super) fn build_form_943_payroll_csv(
     to: NaiveDate,
 ) -> ErpResult<String> {
     let mut reversed_je_ids: BTreeSet<String> = BTreeSet::new();
+    let mut reversed_after_cutoff: BTreeMap<String, NaiveDate> = BTreeMap::new();
     let rev_events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("journal".to_string()),
@@ -760,7 +769,11 @@ pub(super) fn build_form_943_payroll_csv(
         if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload)
             && let Some(orig) = je.reverses_entry_id
         {
-            reversed_je_ids.insert(orig);
+            if je.posting_date <= to {
+                reversed_je_ids.insert(orig);
+            } else {
+                reversed_after_cutoff.insert(orig, je.posting_date);
+            }
         }
     }
 
@@ -796,6 +809,7 @@ pub(super) fn build_form_943_payroll_csv(
     let mut total_withholdings = Decimal::ZERO;
     let mut total_net = Decimal::ZERO;
 
+        let mut subsequent_reversals: Vec<(String, String, NaiveDate, Decimal, Decimal)> = Vec::new();
     for ev in pr_events {
         let pay_date = ev.occurred_at.date_naive();
         if pay_date < from || pay_date > to {
@@ -804,6 +818,15 @@ pub(super) fn build_form_943_payroll_csv(
         let b: PayrollImportSummary = serde_json::from_value(ev.payload)?;
         if reversed_je_ids.contains(&b.payroll_journal_id) {
             continue;
+        }
+        if let Some(&rev_date) = reversed_after_cutoff.get(&b.payroll_journal_id) {
+            subsequent_reversals.push((
+                b.batch_id.clone(),
+                b.payroll_form.clone(),
+                rev_date,
+                b.total_gross_wages,
+                b.total_employer_taxes,
+            ));
         }
         if b.is_agricultural_form_943 || b.payroll_form == "943" {
             form_943_count += 1;
@@ -856,7 +879,23 @@ pub(super) fn build_form_943_payroll_csv(
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
-    let (gl_wages, gl_payroll_taxes) = gl_payroll_expense_breakdown(catalog, is);
+    for (batch_id, form, rev_date, gross, emp_tax) in subsequent_reversals {
+        wtr.write_record([
+            "subsequent_period_reversal",
+            &batch_id,
+            &form,
+            &format!("Reversed on {rev_date} (after period cutoff {to}); retained in {period} totals"),
+            &fmt_money_2(gross),
+            "",
+            "",
+            &fmt_money_2(emp_tax),
+            "",
+            "",
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    }
+
+    let (gl_wages, gl_payroll_taxes) = gl_payroll_expense_breakdown(ws, catalog, is, from, to);
     let cent = Decimal::new(1, 2);
     if form_941_count == 0
         && form_943_count == 0

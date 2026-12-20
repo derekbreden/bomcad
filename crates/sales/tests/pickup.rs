@@ -350,7 +350,7 @@ fn the_last_held_light_is_paid_once_and_returns_to_the_same_customer_and_shelf()
     assert_eq!(history.shipments[0].shipment_id, pickup.shipment_id);
     assert_eq!(
         history.shipments[0].lines[0].stock_event_ids,
-        [receipt.items()[0].stock_event_id]
+        [receipt.items()[0].stock_event_id.unwrap()]
     );
     assert_eq!(history.lines[0].invoiced_qty, Decimal::ONE);
     let margin = shop.margin();

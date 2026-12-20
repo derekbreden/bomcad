@@ -2192,7 +2192,7 @@ fn stage_iif_subledger_doc(
                 });
             }
         }
-        "CHECK" | "BILLPMT" | "BILL PMT" | "BILL PMT -CHECK" => {
+        "CHECK" | "BILLPMT" | "BILL PMT" | "BILL PMT -CHECK" | "BILL PAYMENT" | "BILL PMT -CCARD" | "BILL PAYMENT (CHECK)" => {
             if let Some(ap_line) = lines.iter().find(|l| {
                 l.debit > Decimal::ZERO
                     && (l.account.as_str() == accounts::ACCOUNTS_PAYABLE
@@ -3310,6 +3310,87 @@ fn parse_gl_csv(
             } else {
                 format!("QuickBooks GL Import #{doc_ref}")
             };
+
+            let first_memo = gl_rows
+                .iter()
+                .map(|r| r.memo.trim())
+                .find(|m| !m.is_empty())
+                .unwrap_or("");
+            let effective_type = {
+                let raw_t = first_type.trim().to_ascii_uppercase();
+                let is_generic = raw_t.is_empty()
+                    || raw_t == "GENERAL JOURNAL"
+                    || raw_t == "JOURNAL ENTRY"
+                    || raw_t == "JOURNAL";
+                if !is_generic {
+                    raw_t
+                } else {
+                    let is_ap = |c: &str| {
+                        c == accounts::ACCOUNTS_PAYABLE
+                            || staged
+                                .accounts
+                                .iter()
+                                .any(|a| a.code == c && a.role.as_deref() == Some("payable"))
+                    };
+                    let is_ar = |c: &str| {
+                        c == accounts::ACCOUNTS_RECEIVABLE
+                            || staged
+                                .accounts
+                                .iter()
+                                .any(|a| a.code == c && a.role.as_deref() == Some("receivable"))
+                    };
+                    let is_bank_or_cc = |c: &str| {
+                        c == accounts::CASH
+                            || staged.accounts.iter().any(|a| {
+                                a.code == c
+                                    && matches!(
+                                        a.role.as_deref(),
+                                        Some("bank" | "credit_card" | "undeposited_funds")
+                                    )
+                            })
+                    };
+                    let credits_ap = lines.iter().any(|l| l.credit > Decimal::ZERO && is_ap(l.account.as_str()));
+                    let debits_ap = lines.iter().any(|l| l.debit > Decimal::ZERO && is_ap(l.account.as_str()));
+                    let debits_ar = lines.iter().any(|l| l.debit > Decimal::ZERO && is_ar(l.account.as_str()));
+                    let credits_ar = lines.iter().any(|l| l.credit > Decimal::ZERO && is_ar(l.account.as_str()));
+                    let credits_bank = lines.iter().any(|l| l.credit > Decimal::ZERO && is_bank_or_cc(l.account.as_str()));
+                    let debits_bank = lines.iter().any(|l| l.debit > Decimal::ZERO && is_bank_or_cc(l.account.as_str()));
+                    if credits_ap && !debits_bank {
+                        "BILL".to_string()
+                    } else if debits_ap && credits_bank {
+                        "BILLPMT".to_string()
+                    } else if debits_ap {
+                        "VENDOR CREDIT".to_string()
+                    } else if debits_ar && !credits_bank {
+                        "INVOICE".to_string()
+                    } else if credits_ar && debits_bank {
+                        "PAYMENT".to_string()
+                    } else if credits_ar {
+                        "CREDIT MEMO".to_string()
+                    } else if credits_bank && !debits_bank {
+                        "CHECK".to_string()
+                    } else {
+                        raw_t
+                    }
+                }
+            };
+            if diff.is_zero() && !effective_type.is_empty() {
+                stage_iif_subledger_doc(
+                    &effective_type,
+                    &je_id,
+                    &first_num,
+                    &first_name,
+                    first_memo,
+                    posting_date,
+                    "",
+                    "",
+                    options.currency,
+                    Decimal::ONE,
+                    &lines,
+                    staged,
+                );
+            }
+
             staged.journals.push(JournalEntry {
                 id: je_id,
                 company: options.company.clone(),
@@ -6347,6 +6428,11 @@ fn finalize_and_maybe_commit(
     let has_ar_docs = !staged.invoices.is_empty()
         || !staged.invoice_payments.is_empty()
         || staged.credit_notes.iter().any(|c| c.is_ar);
+    let is_tb_opening_only = !staged.journals.is_empty()
+        && staged
+            .journals
+            .iter()
+            .all(|j| j.id.starts_with("QB-CSV-TB-") || j.id.starts_with("QB-TB-"));
     if has_ar_docs {
         let ar_invoiced: Decimal = staged.invoices.iter().map(|i| i.grand_total).sum();
         let ar_credits: Decimal = staged
@@ -6363,6 +6449,19 @@ fn finalize_and_maybe_commit(
                 "AR subledger open balance ({staged_ar_open}) does not tie out to GL Accounts Receivable ({gl_ar_net})"
             ));
         }
+    } else if !gl_ar_net.is_zero() && !is_tb_opening_only {
+        tied_out_to_source = false;
+        let ar_refs: Vec<String> = staged
+            .journals
+            .iter()
+            .filter(|j| j.lines.iter().any(|l| is_ar_code(l.account.as_str())))
+            .map(|j| j.id.clone())
+            .take(5)
+            .collect();
+        staged.errors.push(format!(
+            "GL Accounts Receivable carries an open balance ({gl_ar_net}) without hydrated AR invoice/credit documents (journals: {}); supply invoice transaction types or customer detail so open receivables reconcile",
+            ar_refs.join(", ")
+        ));
     }
 
     let has_ap_docs = !staged.bills.is_empty()
@@ -6384,6 +6483,19 @@ fn finalize_and_maybe_commit(
                 "AP subledger open balance ({staged_ap_open}) does not tie out to GL Accounts Payable ({gl_ap_net})"
             ));
         }
+    } else if !gl_ap_net.is_zero() && !is_tb_opening_only {
+        tied_out_to_source = false;
+        let ap_refs: Vec<String> = staged
+            .journals
+            .iter()
+            .filter(|j| j.lines.iter().any(|l| is_ap_code(l.account.as_str())))
+            .map(|j| j.id.clone())
+            .take(5)
+            .collect();
+        staged.errors.push(format!(
+            "GL Accounts Payable carries an open balance ({gl_ap_net}) without hydrated AP bill/credit documents (journals: {}); supply bill transaction types or vendor detail so open payables reconcile",
+            ap_refs.join(", ")
+        ));
     }
 
     // Refuse hydrating a second bill, invoice, or check under a journal_entry_id that is already
