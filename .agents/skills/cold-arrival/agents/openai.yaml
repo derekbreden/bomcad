@@ -1,0 +1,3 @@
+interface:
+  display_name: "Cold Arrival"
+  short_description: "Clickable external-threshold walkthroughs (Google, App Store, Play, invites, installers) shared by Derek and blind evaluator agents"
