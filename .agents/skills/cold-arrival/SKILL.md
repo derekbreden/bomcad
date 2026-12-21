@@ -70,6 +70,7 @@ Google Search:
 | `cold-arrival add <slug> ...` | Scaffold a new documented arrival under `arrivals/<slug>/`. |
 | `cold-arrival sync` | Deterministically regenerate `references/index.md` and `gallery.html` from `arrivals/`. |
 | `cold-arrival validate` | Verify schema, `public_safe`, verbatim Derek quotes, step images, spoiler-free rendered HTML, and synced index/gallery freshness. Exits `0` on pass, `2` on failure. |
+| `cold-arrival publish [--check \| --push]` | Confirm every `.agents/arrivals.json` declaration across public repos (Git-tracked, zero broken local assets, spoiler-free), bundle its latest static assets into `derekbreden.com/site/arrivals/<slug>/`, prune retired arrivals, update `arrivals.json`, and optionally push live to `https://derekbreden.com/arrivals/`. |
 
 ## Procedure 1 — Build and hand a Cold Arrival to Derek
 
@@ -126,7 +127,11 @@ bar across a new channel):
    ```sh
    cold-arrival sync
    cold-arrival validate
+   cold-arrival publish --push   # publishes live static bundles to https://derekbreden.com/arrivals/
    craft-mount sync --all-under ~/Developer
    ```
-5. Commit and push in `~/Developer/harness` (with verbatim `Derek:` trailers)
+5. Register the arrival in the source repo's `.agents/arrivals.json` (with
+   `public_safe: true`) so `cold-arrival publish` and the nightly GitHub sync
+   keep `https://derekbreden.com/arrivals/` automatically updated and pruned.
+6. Commit and push in `~/Developer/harness` (with verbatim `Derek:` trailers)
    and commit any updated `references/index.md` in mounted repos.
