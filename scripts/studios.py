@@ -94,6 +94,7 @@ def home():
         <a class="text-link" data-kept="stock-count" href="parts-inventory/">Stock counts</a>
         <a class="text-link" data-kept="oee-shift" href="oee-calculator/">OEE shifts</a>
         <a class="text-link" data-kept="batch-traveler" href="batch-traveler/">Job travelers</a>
+        <a class="text-link" data-kept="print-cost-shop" href="3d-printing-cost-calculator/">3D print cost</a>
         <a class="text-link" data-kept="machining-quote" href="machining-quote/">Machining quotes</a>
         <a class="text-link" data-kept="fit-check" href="step-viewer/">Fit checks</a>
         <a class="text-link" data-kept="plate" href="mounting-plate/">Mounting plates</a>
@@ -136,7 +137,7 @@ def directory(prefix, expanded=False):
     add("books", "reference/quickbooks-pcmars/#at-tax-time", "Equipment and depreciation", "assets fixed equipment depreciation loans tax")
     add("books", "reference/quickbooks-pcmars/#bringing-your-prior-books-in", "Bring in prior books", "import migrate QuickBooks PcMars CSV")
     add("sales", "reference/sap-crosswalk/#sales-crm-pricing--3d-configurator", "Find customer accounts and contacts", "customers contacts accounts CRM SAP")
-    add("cad", "reference/print/", "Estimate a 3D print", "print printing 3d slicing filament 3mf cost gcode")
+    add("cad", "reference/print/", "3D print CLI & file reference", "print printing 3d slicing filament 3mf gcode cli reference")
     add("cad", "reference/fit/", "Check a fit", "clearance interference fits tolerances")
     return f"""<div class="directory">
     <label class="task-search" hidden>

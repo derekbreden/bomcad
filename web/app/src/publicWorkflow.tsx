@@ -57,6 +57,17 @@ async function workflow(target: HTMLElement) {
       const { BatchTraveler } = await import("./areas/operations/guest/BatchTraveler");
       return <BatchTraveler/>;
     }
+    case "3d-printing-cost-calculator": {
+      const { PrintCostCalculator } = await import("./areas/operations/printCost/PrintCostCalculator");
+      const intro = target.previousElementSibling;
+      if (intro instanceof HTMLElement) intro.hidden = true;
+      const defaultTitle = document.title;
+      return <PrintCostCalculator
+        onShellChange={({ hasFleet, title }) => {
+          document.documentElement.dataset.printFleet = hasFleet ? "1" : "";
+          document.title = hasFleet && title ? `${title} · Bomcad` : defaultTitle;
+        }}/>;
+    }
     case "delivery-check": {
       const { PackingSlipCheck } = await import("./areas/operations/PackingSlipCheck");
       return <PackingSlipCheck/>;

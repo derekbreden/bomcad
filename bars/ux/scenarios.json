@@ -609,5 +609,22 @@
       "description": "Build a multi-op job routing, adjust transfer-batch send-ahead size, check bottleneck and cost, and print a QR job traveler PDF. No sign-up."
     },
     "question": "Can a shop owner see the exact hours saved by transfer-batch overlap and carry the routing into Bomcad Shop?"
+  },
+  {
+    "key": "3d-printing-cost-calculator",
+    "query": "3d printing cost calculator",
+    "device": "desktop",
+    "expectation": "Price a single print right away from a .gcode.3mf, slicer grams and time, or rough size, then drop a Bambu print folder or spools.json to see printer hours over time, link a filament price or product URL for monthly spend, and map filenames to parts and routings.",
+    "hosting": {
+      "start": "shop",
+      "page": "3d-printing-cost-calculator",
+      "ads": [
+        "Free 3D printing cost calculator",
+        "Price one print or drop a Bambu folder for hours & spend"
+      ],
+      "follow": "Add a $/kg price or product URL to an imported PETG spool to see weekly and monthly spend, then paste a 2-column filename-to-part list to calculate part unit costs.",
+      "description": "Calculate 3D print cost from .gcode.3mf, .stl, or slicer numbers, or drop Bambu spools.json and print logs locally for printer hours and monthly filament spend. No sign-up."
+    },
+    "question": "Does the single-print arrival feel zero-chrome and immediate, and does dropping Bambu logs deliver an immediate full-width utilization chart that turns into live spend once one filament price or URL is entered?"
   }
 ]

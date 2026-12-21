@@ -2,6 +2,9 @@ use axum::http::{HeaderName, StatusCode};
 use bomcad_copilots::actor_sign_off;
 use bomcad_erp_core::{Authorizer, Permission};
 use bomcad_integrations::adapters::payments::NachaFileRequest;
+use bomcad_integrations::product_url::{
+    ProductUrlMetadata, ProductUrlRequest, fetch_product_url_metadata,
+};
 use bomcad_integrations::service::{
     CreatePaymentLinkInput, IntegrationError, IntegrationSyncInput, JiraExportEcoInput,
     NachaBatchOutput, NexusEvaluateInput, UpsertCredentialInput, compute_nexus_summary,
@@ -13,7 +16,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 
-use crate::caller::{SignedWebhookContext, TenantContext};
+use crate::caller::{Session, SignedWebhookContext, TenantContext};
 use crate::envelope::{
     ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiOkOrBinary, ApiOkOrBinaryResult, ApiResult,
     BinaryReply, JsonBody, OptionalJsonBody, PathParams, QueryParams, RawBody,
@@ -148,6 +151,34 @@ impl ApiSchema for JiraExportEcoInput {
                 ("external_issue_key", String::schema(r), false),
                 ("stamp_issue_key", bool::schema(r), false),
                 ("base_url", String::schema(r), false),
+            ])
+        })
+    }
+}
+
+impl ApiSchema for ProductUrlRequest {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("ProductUrlRequest", |r| {
+            object_schema(vec![("url", String::schema(r), true)])
+        })
+    }
+}
+
+impl ApiSchema for ProductUrlMetadata {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("ProductUrlMetadata", |r| {
+            object_schema(vec![
+                ("url", String::schema(r), true),
+                ("canonical_url", String::schema(r), true),
+                ("title", Option::<String>::schema(r), false),
+                ("vendor", Option::<String>::schema(r), false),
+                ("price", Option::<String>::schema(r), false),
+                ("currency", Option::<String>::schema(r), false),
+                ("spool_grams", Option::<u32>::schema(r), false),
+                ("material", Option::<String>::schema(r), false),
+                ("color", Option::<String>::schema(r), false),
+                ("image_url", Option::<String>::schema(r), false),
+                ("source", String::schema(r), true),
             ])
         })
     }
@@ -424,6 +455,16 @@ pub async fn post_jira_export_eco(
         "actor": ctx.actor().id,
     }));
     Ok(ApiOk::ok(result).with_tenant(ctx.tenant()))
+}
+
+pub async fn post_product_url(
+    _session: Session,
+    JsonBody(req): JsonBody<ProductUrlRequest>,
+) -> ApiResult<ProductUrlMetadata> {
+    let metadata = fetch_product_url_metadata(&req.url)
+        .await
+        .map_err(map_integration_err)?;
+    Ok(ApiOk::ok(metadata))
 }
 
 pub async fn post_tenant_webhook(

@@ -90,6 +90,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/integrations/product-url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Fetch safe product metadata from a supplier or store URL */
+        post: operations["fetch_product_url_metadata"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/openapi.json": {
         parameters: {
             query?: never;
@@ -5821,6 +5838,7 @@ export type components = {
             reason?: string;
         };
         CapabilityMap: {
+            can_adjust_stock: boolean;
             can_approve_eco: boolean;
             can_approve_po: boolean;
             can_close_period: boolean;
@@ -5838,6 +5856,7 @@ export type components = {
             can_manage_members: boolean;
             can_manage_procurement: boolean;
             can_manage_quality: boolean;
+            can_override_price: boolean;
             can_post_invoice: boolean;
             can_post_journal: boolean;
             can_post_stock: boolean;
@@ -5859,6 +5878,7 @@ export type components = {
             preprinted_stock?: boolean;
         };
         ClosePeriodBody: {
+            bank_reconciliation_waiver_reason?: string;
             company?: string;
             require_bank_reconciliation?: boolean;
         };
@@ -7521,6 +7541,22 @@ export type components = {
         };
         /** @enum {string} */
         Priority: "lowest" | "low" | "medium" | "high" | "highest";
+        ProductUrlMetadata: {
+            canonical_url: string;
+            color?: string | null;
+            currency?: string | null;
+            image_url?: string | null;
+            material?: string | null;
+            price?: string | null;
+            source: string;
+            spool_grams?: number | null;
+            title?: string | null;
+            url: string;
+            vendor?: string | null;
+        };
+        ProductUrlRequest: {
+            url: string;
+        };
         ProjectMetrics: {
             avg_cycle_hours?: number | null;
             by_category: {
@@ -8798,6 +8834,41 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
                         data?: components["schemas"]["RegisterReply"];
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    fetch_product_url_metadata: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProductUrlRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["ProductUrlMetadata"];
                     };
                 };
             };

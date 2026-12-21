@@ -769,6 +769,8 @@ components:
       type: object
     ClosePeriodBody:
       properties:
+        bank_reconciliation_waiver_reason:
+          type: string
         company:
           type: string
         require_bank_reconciliation:
@@ -913,22 +915,10 @@ components:
       type: object
     ConfirmWorkOrderBody:
       properties:
-        actual_labor_minutes:
-          oneOf:
-            - type: number
-            - type: string
-        actual_machine_minutes:
-          oneOf:
-            - type: number
-            - type: string
-        actual_run_minutes:
-          oneOf:
-            - type: number
-            - type: string
-        actual_setup_minutes:
-          oneOf:
-            - type: number
-            - type: string
+        actual_labor_minutes: {}
+        actual_machine_minutes: {}
+        actual_run_minutes: {}
+        actual_setup_minutes: {}
         company:
           type: string
         confirmed_at:
@@ -937,16 +927,10 @@ components:
           format: uint64
           minimum: 0
           type: integer
-        good_qty:
-          oneOf:
-            - type: number
-            - type: string
+        good_qty: {}
         scrap_category:
           type: string
-        scrap_qty:
-          oneOf:
-            - type: number
-            - type: string
+        scrap_qty: {}
         scrap_reason:
           type: string
         scrap_reason_code:
@@ -4946,6 +4930,60 @@ components:
         - high
         - highest
       type: string
+    ProductUrlMetadata:
+      properties:
+        canonical_url:
+          type: string
+        color:
+          anyOf:
+            - type: string
+            - type: "null"
+        currency:
+          anyOf:
+            - type: string
+            - type: "null"
+        image_url:
+          anyOf:
+            - type: string
+            - type: "null"
+        material:
+          anyOf:
+            - type: string
+            - type: "null"
+        price:
+          anyOf:
+            - type: string
+            - type: "null"
+        source:
+          type: string
+        spool_grams:
+          anyOf:
+            - format: uint32
+              minimum: 0
+              type: integer
+            - type: "null"
+        title:
+          anyOf:
+            - type: string
+            - type: "null"
+        url:
+          type: string
+        vendor:
+          anyOf:
+            - type: string
+            - type: "null"
+      required:
+        - url
+        - canonical_url
+        - source
+      type: object
+    ProductUrlRequest:
+      properties:
+        url:
+          type: string
+      required:
+        - url
+      type: object
     ProjectMetrics:
       properties:
         avg_cycle_hours:
@@ -5208,28 +5246,8 @@ components:
           type: string
         force_direct_expense:
           type: boolean
-        fx_rate_to_functional:
-          type: string
         lines:
-          items:
-            type: object
-            properties:
-              po_line_no:
-                type: integer
-                format: uint32
-              quantity_received:
-                oneOf:
-                  - type: number
-                  - type: string
-              storage_location:
-                type: string
-              lot_id:
-                type: string
-              force_direct_expense:
-                type: boolean
-            required:
-              - po_line_no
-              - quantity_received
+          items: {}
           type: array
         posting_date:
           type: string
@@ -7914,6 +7932,43 @@ paths:
         - auth
       x-bomcad-access:
         kind: public
+  /api/integrations/product-url:
+    post:
+      operationId: fetch_product_url_metadata
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/ProductUrlRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        $ref: "#/components/schemas/ProductUrlMetadata"
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Fetch safe product metadata from a supplier or store URL
+      tags:
+        - integrations
+      x-bomcad-access:
+        allow_agent: true
+        allow_pinned: true
+        kind: signed_in
   /api/openapi.json:
     get:
       operationId: openapi_json

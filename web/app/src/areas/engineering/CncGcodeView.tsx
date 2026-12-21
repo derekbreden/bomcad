@@ -16,6 +16,7 @@ import { formatEnumLabel } from "../../lib/enumLabels";
 import { arrayBufferToBase64, countOf, formatMoney } from "../../lib/format";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { TenantFileMeta } from "../../types/domain";
+import { materialSpecFor } from "../operations/printCost/printMaterials";
 
 interface NcToolRow {
   tool: string;
@@ -69,43 +70,24 @@ interface FffMaterialSpec {
   uvWeatherproof: string;
 }
 
+function fffSpec(code: FffMaterialCode): FffMaterialSpec {
+  const spec = materialSpecFor(code);
+  return {
+    code,
+    name: spec.name,
+    densityGcm3: spec.densityGcm3,
+    costPerKgUsd: spec.costPerKgUsd,
+    nozzleTempC: spec.nozzleTempC,
+    bedTempC: spec.bedTempC,
+    uvWeatherproof: spec.useNote,
+  };
+}
+
 const FFF_MATERIALS: Record<FffMaterialCode, FffMaterialSpec> = {
-  ASA: {
-    code: "ASA",
-    name: "ASA Weatherproof UV-Stable",
-    densityGcm3: 1.07,
-    costPerKgUsd: 32.0,
-    nozzleTempC: 255,
-    bedTempC: 100,
-    uvWeatherproof: "Outdoor / UV Rated",
-  },
-  PETG: {
-    code: "PETG",
-    name: "PETG Chemical-Resistant",
-    densityGcm3: 1.27,
-    costPerKgUsd: 24.0,
-    nozzleTempC: 240,
-    bedTempC: 80,
-    uvWeatherproof: "Indoor / Splash",
-  },
-  PLA: {
-    code: "PLA",
-    name: "PLA Rapid Prototype",
-    densityGcm3: 1.24,
-    costPerKgUsd: 20.0,
-    nozzleTempC: 210,
-    bedTempC: 60,
-    uvWeatherproof: "Indoor Prototype",
-  },
-  "PA12-CF": {
-    code: "PA12-CF",
-    name: "PA12-CF Carbon-Filled Nylon",
-    densityGcm3: 1.15,
-    costPerKgUsd: 95.0,
-    nozzleTempC: 290,
-    bedTempC: 100,
-    uvWeatherproof: "Structural / High-Temp",
-  },
+  ASA: fffSpec("ASA"),
+  PETG: fffSpec("PETG"),
+  PLA: fffSpec("PLA"),
+  "PA12-CF": fffSpec("PA12-CF"),
 };
 
 interface FffPrintEstimate {

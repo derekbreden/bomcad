@@ -153,6 +153,7 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/integrations/nexus/evaluate", post(integrations::post_evaluate_nexus), gate::tenant_read(), doc("integrations", "evaluate_nexus_sales", "Evaluate explicit state sales records against economic nexus rules"))
         .route("/api/tenants/{tenant}/integrations/payments/link", post(integrations::post_payment_link), gate::tenant_human_any(integrations::PERMS_POST_INVOICE), doc("integrations", "create_payment_link", "Create a live Stripe or Square checkout payment link"))
         .route("/api/tenants/{tenant}/integrations/jira/export-eco", post(integrations::post_jira_export_eco), gate::tenant_human_write(), doc("integrations", "export_eco_to_jira", "Format an ECO Jira issue payload, link an external key, or deliver via webhook"))
+        .route("/api/integrations/product-url", post(integrations::post_product_url), gate::signed_in(), doc("integrations", "fetch_product_url_metadata", "Fetch safe product metadata from a supplier or store URL"))
         .route("/api/tenants/{tenant}/webhooks/{provider}", post(integrations::post_tenant_webhook), gate::signed_webhook(), doc("webhooks", "receive_tenant_webhook", "Receive a cryptographically signed tenant webhook"))
         .route("/api/webhooks/{provider}", post(integrations::post_global_webhook), gate::signed_webhook(), doc("webhooks", "receive_global_webhook", "Receive and route a cryptographically signed global webhook"))
         // SAP HANA Full-Copy Sandbox

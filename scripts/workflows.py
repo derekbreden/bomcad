@@ -71,7 +71,7 @@ STUDIOS = {
             ("clearance", "Clearance", "Preview a second core. The two housings sit 4 mm apart at the clamp centers. Try 74 mm between centers to see where they overlap. Save the layout or send the measurement for review."),
             ("cad-bom", "Parts list", "Open the BOM beside the design. The sealed core and clamp each appear once in the finished unit."),
         ),
-        (("reference/formats/", "Export from SolidWorks"), ("reference/fit/", "Check a fit"), ("reference/print/", "Estimate a 3D print")),
+        (("3d-printing-cost-calculator/", "3D printing cost calculator"), ("reference/formats/", "Export from SolidWorks"), ("reference/fit/", "Check a fit"), ("reference/print/", "3D print file reference")),
     ),
     "shop": Studio(
         "Shop",
@@ -82,7 +82,7 @@ STUDIOS = {
             ("cad-adapter-time", "Cycle times & cost", "Compare quoted setup and run time against actual shop floor minutes before the job ships."),
             ("ops-planning", "Shortages & OEE", "Check Availability, Performance, Quality and the Six Big Losses alongside open builds."),
         ),
-        (("batch-traveler/", "Job routing & transfer-batch traveler"), ("oee-calculator/", "OEE & shift loss calculator"), ("samples/#redstone", "Inside a machine shop")),
+        (("3d-printing-cost-calculator/", "3D printing cost calculator"), ("batch-traveler/", "Job routing & transfer-batch traveler"), ("oee-calculator/", "OEE & shift loss calculator"), ("samples/#redstone", "Inside a machine shop")),
     ),
     "books": Studio(
         "Books",
@@ -199,6 +199,12 @@ WORKFLOWS = {
         "Lay out operations, slide the transfer batch to compare sequential vs. overlapped lead time, check quoted job cost, and print a QR shop traveler.",
         "job traveler routing transfer batch send ahead overlap lead time shop floor manufacturing calculator bottleneck pdf qr",
         (), start="shop", tool="batch-traveler", image="ops-shop",
+    ),
+    "3d-printing-cost-calculator": Workflow(
+        "shop", "3D printing cost calculator", "3D printing cost calculator",
+        "Price a single 3D print from a .gcode.3mf, .stl, or slicer numbers, or drop a Bambu spools.json or print log folder to track printer hours, filament spend, and part costs locally.",
+        "3d printing cost calculator filament spool price bambu lab spools.json 3mf gcode stl printer hours petg pla spend routing manufacturing",
+        (), start="shop", tool="3d-printing-cost-calculator", image="ops-shop",
     ),
     "engineering-change-orders": Workflow(
         "bom", "Engineering change order tracker for review", "Check open ECOs before review",

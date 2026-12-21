@@ -6,7 +6,10 @@
 //!   Avalara/TaxJar/Stripe Tax + Economic Nexus, Gusto/ADP + 1099 IRIS, Shopify/WooCommerce,
 //!   EasyPost/ShipStation, Resend/Twilio, and live statutory e-invoice transports.
 
+//! - [`product_url`]: SSRF-safe product URL metadata fetcher and filament attribute extractor.
+
 pub mod adapters;
 pub mod migrate;
+pub mod product_url;
 pub mod service;
 pub mod vault;
