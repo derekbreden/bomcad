@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowLeft, Check, Copy, FolderUp, Sparkles, Upload } from "lucide-react";
+import { ArrowLeft, Check, ChevronRight, Copy, FolderUp, Sparkles, Upload } from "lucide-react";
 import { formatMoney } from "../../../lib/format";
 import {
   IDEA_PRESETS,
@@ -186,20 +186,25 @@ export function SinglePrintBench({
         </div>
 
         {!hasFleet && (
-          <div className="pc-more-band">
-            <div>
-              <h2>Have more prints or spools? Drop a Bambu folder, <code>spools.json</code>, or print log CSV</h2>
-              <p>See printer hours &amp; filament usage over time right away — runs locally in your browser, no account needed.</p>
+          <details className="pc-more-disclosure">
+            <summary>
+              <ChevronRight size={14} className="pc-more-chev" aria-hidden="true" />
+              <span>Have more prints or spools?</span>
+            </summary>
+            <div className="pc-more-body">
+              <p>
+                Drop a Bambu folder, <code>spools.json</code>, or print log CSV to see printer hours &amp; filament usage over time — runs locally in your browser, no account needed.
+              </p>
+              <div className="pc-more-actions">
+                <button type="button" className="btn btn-primary" onClick={onTrySampleFleetDrop}>
+                  <Sparkles size={14} /> Try sample Bambu drop →
+                </button>
+                <button type="button" className="btn" onClick={onChooseFleetFiles}>
+                  <FolderUp size={14} /> Choose files…
+                </button>
+              </div>
             </div>
-            <div className="pc-more-actions">
-              <button type="button" className="btn btn-primary" onClick={onTrySampleFleetDrop}>
-                <Sparkles size={14} /> Try sample Bambu drop →
-              </button>
-              <button type="button" className="btn" onClick={onChooseFleetFiles}>
-                <FolderUp size={14} /> Choose files…
-              </button>
-            </div>
-          </div>
+          </details>
         )}
       </div>
     );
@@ -454,20 +459,25 @@ export function SinglePrintBench({
           )}
 
           {!hasFleet && (
-            <div className="pc-more-band compact">
-              <div>
-                <h3>Have more prints or spools?</h3>
-                <p>Drop a Bambu folder, <code>spools.json</code>, or print log CSV for printer hours and monthly spend.</p>
+            <details className="pc-more-disclosure compact">
+              <summary>
+                <ChevronRight size={14} className="pc-more-chev" aria-hidden="true" />
+                <span>Have more prints or spools?</span>
+              </summary>
+              <div className="pc-more-body">
+                <p>
+                  Drop a Bambu folder, <code>spools.json</code>, or print log CSV for printer hours and monthly spend.
+                </p>
+                <div className="pc-more-actions">
+                  <button type="button" className="btn btn-primary" onClick={onTrySampleFleetDrop}>
+                    Try sample Bambu drop →
+                  </button>
+                  <button type="button" className="btn" onClick={onChooseFleetFiles}>
+                    Choose files…
+                  </button>
+                </div>
               </div>
-              <div className="pc-more-actions">
-                <button type="button" className="btn btn-primary" onClick={onTrySampleFleetDrop}>
-                  Try sample Bambu drop →
-                </button>
-                <button type="button" className="btn" onClick={onChooseFleetFiles}>
-                  Choose files…
-                </button>
-              </div>
-            </div>
+            </details>
           )}
         </div>
 

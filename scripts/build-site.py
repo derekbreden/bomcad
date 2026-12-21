@@ -86,10 +86,11 @@ def wordmark():
     return WORDMARK.format(paths=group.replace('fill="#1F2629"', 'fill="currentColor"').replace("\n", ""))
 
 
-def header(prefix, current, route=None, tool=False):
+def header(prefix, current, route=None, tool=False, show_workflows=True):
     brand = f'<a class="brand" href="{prefix or "./"}"><img src="{prefix}brand/mark.svg" width="28" height="28" alt="">{wordmark()}<span class="visually-hidden">Bomcad home</span></a>'
     if tool:
-        return f'<header class="tool-site"><div class="bar">{brand}<a href="{prefix}erp/">All workflows</a>{studios.feedback()}</div></header>'
+        workflows = f'<a href="{prefix}erp/">All workflows</a>' if show_workflows else ""
+        return f'<header class="tool-site"><div class="bar">{brand}{workflows}{studios.feedback()}</div></header>'
 
     def item(href, label, key):
         here = ' aria-current="page"' if key == current else ""
@@ -143,7 +144,7 @@ def footer(prefix, current, route=None, tool=False):
     )
 
 
-def page(title, description, prefix, current, body, extra="", route=None, tool=False):
+def page(title, description, prefix, current, body, extra="", route=None, tool=False, show_workflows=True):
     tool_assets = f' data-tool-assets="{prefix}try/"' if tool else ""
     return f"""<!doctype html>
 <html lang="en"{tool_assets}>
@@ -158,7 +159,7 @@ def page(title, description, prefix, current, body, extra="", route=None, tool=F
 </head>
 <body>
 <a class="skip" href="#content">Skip to content</a>
-{header(prefix, current, route, tool)}
+{header(prefix, current, route, tool, show_workflows=show_workflows)}
 {body}
 {footer(prefix, current, route, tool)}
 </body>

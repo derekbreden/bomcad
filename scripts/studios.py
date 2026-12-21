@@ -715,7 +715,10 @@ def write_pages(docs, page):
             extra += f'<link rel="stylesheet" href="{prefix}studios.css">\n<script type="module" src="{prefix}studios.js"></script>'
         if path == "machining-quote/":
             extra += '\n<script type="module" src="./saved-quote.js"></script>'
-        (out / "index.html").write_text(page(title, description, prefix, current, body, extra, route, standalone))
+        show_workflows = path != "3d-printing-cost-calculator/"
+        (out / "index.html").write_text(
+            page(title, description, prefix, current, body, extra, route, standalone, show_workflows=show_workflows)
+        )
         routes.append(path)
 
     publish("", "Bomcad · Free software for design, jobs, inventory, sales and bookkeeping",

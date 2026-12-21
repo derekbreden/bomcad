@@ -292,11 +292,14 @@ describe("PrintCostCalculator end-to-end UI flow", () => {
   it("opens zero-chrome, drops Bambu data into Whisper Rail + Hero Chart, prices a spool, maps filenames, and expands Bomcad", async () => {
     render(<PrintCostCalculator />);
 
-    // Beat 1: zero sidebar, three clear doors
+    // Beat 1: zero sidebar, three clear doors, "Have more prints or spools?" tucked in closed disclosure
     expect(await screen.findByRole("heading", { name: /what do you have for your print/i })).toBeTruthy();
     expect(screen.queryByRole("navigation", { name: /print shop navigation/i })).toBeNull();
+    const disclosureSummary = screen.getByText(/have more prints or spools\?/i);
+    expect(disclosureSummary.closest("details")?.open).toBe(false);
 
-    // Beat 2: click Try sample Bambu drop -> Whisper Rail + full-width 12-week Hero Chart
+    // Beat 2: disclose and click Try sample Bambu drop -> Whisper Rail + full-width 12-week Hero Chart
+    fireEvent.click(disclosureSummary);
     fireEvent.click(screen.getByRole("button", { name: /try sample bambu drop/i }));
     expect(await screen.findByRole("navigation", { name: /print shop navigation/i })).toBeTruthy();
     expect(screen.getAllByText("ImportedPrinterBambuH2C_001").length).toBeGreaterThan(0);
