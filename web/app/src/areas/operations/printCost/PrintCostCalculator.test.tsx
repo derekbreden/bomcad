@@ -26,6 +26,7 @@ import {
   type FileLike,
 } from "./printParsers";
 import { parseProductUrlOffline, resolveProductUrl } from "./productUrl";
+import { safeEvaluateAdaptExpr } from "./adaptExpr";
 import { readTable } from "../../../lib/table/table";
 
 afterEach(() => {
@@ -324,5 +325,57 @@ describe("PrintCostCalculator end-to-end UI flow", () => {
     fireEvent.click(screen.getByRole("button", { name: /all of bomcad/i }));
     expect(await screen.findByText(/books & files/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: /save pdf/i })).toBeTruthy();
+  });
+
+  it("evaluates adaptive workbench expressions safely and updates Gear-1 live from host state", async () => {
+    expect(safeEvaluateAdaptExpr("round(offer - host.total - (magnet * host.qty), 2)", {
+      offer: 35,
+      magnet: 1.5,
+      host: { total: 13.1, qty: 5 },
+    })).toEqual({ ok: true, value: 14.4 });
+    expect(safeEvaluateAdaptExpr("10 / 0", {})).toEqual({ ok: true, value: 0 });
+    expect(safeEvaluateAdaptExpr("host.__proto__", { host: {} })).toEqual({ ok: true, value: 0 });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          turn_id: "turn_test_1",
+          tool: "extend_workbench",
+          summary: "Added magnets and Etsy fee linked live to your 5-piece print cost.",
+          payload: {
+            title: "5-piece Etsy quote",
+            host_patches: { qty: 5 },
+            controls: [
+              { id: "magnet_each", label: "Magnets / piece", type: "number", value: 1.5, prefix: "$" },
+              { id: "offer", label: "Buyer offer", type: "number", value: 35, prefix: "$" },
+            ],
+            lines: [
+              { id: "print_cost", label: "Print cost", expr: "host.total", format: "currency", private: true },
+              { id: "net_keep", label: "What you keep", expr: "offer - host.total - (magnet_each * host.qty)", format: "currency", emphasis: "good", private: true },
+            ],
+            headline: { label: "Net keep", expr: "net_keep", format: "currency" },
+            buyer_reply: { title: "Message for your buyer", template: "5 pieces total ${offer} (cost {print_cost} / {host.total})." },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    render(<PrintCostCalculator />);
+    fireEvent.click(await screen.findByRole("button", { name: /numbers from my slicer/i }));
+    fireEvent.click(screen.getByRole("button", { name: /fill 127 g/i }));
+    expect(screen.getByText("$2.62")).toBeTruthy();
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const adaptInput = screen.getByLabelText(/describe a different detail or job/i);
+    fireEvent.change(adaptInput, { target: { value: "add $1.50 magnets for 5 at $35" } });
+    fireEvent.click(screen.getByRole("button", { name: /adapt view/i }));
+
+    expect(await screen.findByText("5-piece Etsy quote")).toBeTruthy();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const replyEl = screen.getByText(/5 pieces total/i);
+    expect(replyEl.textContent).toContain("$35.00");
+    expect(replyEl.textContent).not.toContain("$13.10");
   });
 });

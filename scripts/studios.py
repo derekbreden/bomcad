@@ -362,9 +362,7 @@ def screenshot(file, alt, *, full=False, eager=False, prefix="../"):
     return f"""<a class="screen" href="{path}-light.webp" aria-label="Enlarge {escape(alt)}"
     style="--x:{left};--y:{top};--w:{width};--h:{height};--trim:{trim}">
     <picture>
-      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="{path}-mobile-dark.webp">
       <source media="(max-width:40rem)" srcset="{path}-mobile-light.webp">
-      <source media="(prefers-color-scheme:dark)" srcset="{path}-dark.webp">
       <img src="{path}-light.webp" width="1600" height="1000" {loading} alt="{escape(alt)}">
     </picture>
     <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
@@ -716,8 +714,9 @@ def write_pages(docs, page):
         if path == "machining-quote/":
             extra += '\n<script type="module" src="./saved-quote.js"></script>'
         show_workflows = path != "3d-printing-cost-calculator/"
+        html_attrs = ' data-print-solo="1"' if path == "3d-printing-cost-calculator/" else ""
         (out / "index.html").write_text(
-            page(title, description, prefix, current, body, extra, route, standalone, show_workflows=show_workflows)
+            page(title, description, prefix, current, body, extra, route, standalone, show_workflows=show_workflows, html_attrs=html_attrs)
         )
         routes.append(path)
 

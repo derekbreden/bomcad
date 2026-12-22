@@ -10,14 +10,13 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Bomcad">
-<meta name="theme-color" content="#fcfdfd" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0e171c" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#fcfdfd">
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/icon-192.png">
 <style>
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --ink: #152429;
   --soft: #4e6267;
   --ground: #fcfdfd;
@@ -31,24 +30,6 @@
   --warn: #b45309;
   --danger: #b42318;
   --shadow: 0 0 0 1px rgb(20 43 55 / 9%), 0 3px 6px rgb(13 38 44 / 7%), 0 16px 34px -9px rgb(13 42 49 / 14%);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --ink: #f2f7f7;
-    --soft: #aec2c4;
-    --ground: #0e171c;
-    --panel: #172428;
-    --sunk: #1a2a2e;
-    --rule: rgb(209 239 235 / 17%);
-    --link: #70decf;
-    --action: #69dfcb;
-    --action-ink: #063b3a;
-    --shine: #113c3e;
-    --warn: #f59e0b;
-    --danger: #f87171;
-    --shadow: 0 0 0 1px rgb(205 238 240 / 11%), 0 3px 5px #0003, 0 22px 48px -16px #0009;
-  }
 }
 
 * { box-sizing: border-box; }

@@ -100,6 +100,7 @@ export function PrintCostCalculator({ onShellChange }: PrintCostCalculatorProps 
   const singleInputRef = useRef<HTMLInputElement>(null);
   const fleetInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
+  const queryHydratedRef = useRef(false);
 
   const work = kept.opened?.work;
   const currentRef = useRef<PrintWork | undefined>(work);
@@ -113,6 +114,40 @@ export function PrintCostCalculator({ onShellChange }: PrintCostCalculatorProps 
     if (!workspace) return;
     onShellChange?.({ hasFleet, title: printCostShops.title(workspace) });
   }, [hasFleet, workspace, onShellChange]);
+
+  useEffect(() => {
+    if (queryHydratedRef.current || !workspace || hasFleet || workspace.single.door !== "start") return;
+    queryHydratedRef.current = true;
+    if (typeof window === "undefined" || !window.location.search) return;
+    const params = new URLSearchParams(window.location.search);
+    const grams = Number(params.get("g"));
+    const hours = Number(params.get("h"));
+    const mins = Number(params.get("m"));
+    const price = Number(params.get("price"));
+    const spool = Number(params.get("spool"));
+    const mat = params.get("mat");
+    const hasSeed = (Number.isFinite(grams) && grams > 0)
+      || (Number.isFinite(hours) && hours > 0)
+      || (Number.isFinite(mins) && mins > 0);
+    if (!hasSeed) return;
+    const patch: Partial<SinglePrintInput> = {
+      door: "slicer",
+      grams: Number.isFinite(grams) && grams > 0 ? grams : workspace.single.grams,
+      hours: Number.isFinite(hours) && hours >= 0 ? Math.round(hours) : workspace.single.hours,
+      mins: Number.isFinite(mins) && mins >= 0 ? Math.min(59, Math.round(mins)) : workspace.single.mins,
+    };
+    if (mat) {
+      const spec = materialSpecFor(mat);
+      patch.material = spec.code;
+      patch.color = spec.color;
+      patch.spoolPrice = spec.costPerKgUsd;
+      patch.spoolGrams = spec.defaultSpoolGrams;
+      patch.isSpecialtyPrice = !spec.primarySwatch;
+    }
+    if (Number.isFinite(price) && price >= 0) patch.spoolPrice = price;
+    if (Number.isFinite(spool) && spool >= 100) patch.spoolGrams = Math.round(spool);
+    updateSingle(patch);
+  }, [hasFleet, workspace]);
 
   useEffect(() => {
     if (!work) return;
@@ -496,9 +531,11 @@ export function PrintCostCalculator({ onShellChange }: PrintCostCalculatorProps 
           )}
 
           <div className="pc-solo-foot">
-            <span className="pc-local-pill">Saved locally on this device · No account needed</span>
+            <span>3D printing cost calculator · USD · runs locally; uploaded files stay on your device.</span>
             <div className="pc-solo-foot-links">
-              <button type="button" className="btn-link" onClick={() => setSection(section === "saved" ? "calc" : "saved")}>
+              <a href="https://howmuchshouldichargefor.com/3d-prints">Selling price &amp; quote</a>
+              <a href="https://howmuchshouldichargefor.com/3d-print-time-calculator">Print time schedule</a>
+              <button type="button" onClick={() => setSection(section === "saved" ? "calc" : "saved")}>
                 {section === "saved" ? "Calculator" : "Saved work"}
               </button>
               <OpenWorkFile label="Open PDF" onOpen={file => void openKeptOrUrl(file)} />
@@ -854,7 +891,12 @@ export function PrintCostCalculator({ onShellChange }: PrintCostCalculatorProps 
                                     <span className="pc-swatch" style={{ background: fil.color }} />
                                     <div>
                                       <strong>{fil.label}</strong>
-                                      <div className="pc-sub-meta mono">{fil.id}{fil.amsSlot ? ` · ${fil.amsSlot}` : ""}</div>
+                                      <div className="pc-sub-meta mono">
+                                        {fil.id}{fil.amsSlot ? ` · ${fil.amsSlot}` : ""}
+                                        <span className="pc-fil-mobile-price">
+                                          {priced ? ` · ${formatMoney(fil.pricePerKg ?? 0)}/kg` : " · + $ / URL"}
+                                        </span>
+                                      </div>
                                     </div>
                                   </div>
                                 </td>

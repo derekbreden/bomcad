@@ -144,10 +144,10 @@ def footer(prefix, current, route=None, tool=False):
     )
 
 
-def page(title, description, prefix, current, body, extra="", route=None, tool=False, show_workflows=True):
+def page(title, description, prefix, current, body, extra="", route=None, tool=False, show_workflows=True, html_attrs=""):
     tool_assets = f' data-tool-assets="{prefix}try/"' if tool else ""
     return f"""<!doctype html>
-<html lang="en"{tool_assets}>
+<html lang="en" data-theme="light"{html_attrs}{tool_assets}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

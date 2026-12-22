@@ -249,6 +249,13 @@ function normalizeBounds(raw: unknown): BomcadViewerBounds | undefined {
   return { min, max };
 }
 
+function readDocumentTheme(): ThemeMode {
+  if (typeof document !== "undefined" && document.documentElement.dataset.theme === "dark") {
+    return "dark";
+  }
+  return "light";
+}
+
 function ensureToolbarStyleRule(): void {
   if (typeof document === "undefined") return;
   if (document.querySelector('style[data-bomcad-viewer-host-style="true"]')) return;
@@ -386,6 +393,23 @@ export function BomcadViewer3D({
   const [scriptError, setScriptError] = useState<string | null>(null);
   const [loadingRemote, setLoadingRemote] = useState<boolean>(false);
   const [loadedSolids, setLoadedSolids] = useState<string[]>([]);
+  const [documentTheme, setDocumentTheme] = useState<ThemeMode>(readDocumentTheme);
+
+  useEffect(() => {
+    if (theme !== "auto" || typeof document === "undefined") return;
+    setDocumentTheme(readDocumentTheme());
+    if (typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(() => {
+      setDocumentTheme(readDocumentTheme());
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    return () => observer.disconnect();
+  }, [theme]);
+
+  const resolvedTheme: ThemeMode = theme === "auto" ? documentTheme : theme;
 
   const resolvedSrc = useMemo(() => {
     if (src && src.trim().length > 0) return src.trim();
@@ -707,7 +731,7 @@ export function BomcadViewer3D({
         file: fileName,
         measure: onMeasure ? "" : undefined,
         mode,
-        theme,
+        theme: resolvedTheme,
         transparent: transparent ? "" : undefined,
         "data-hide-toolbar": hideBuiltinToolbar || !hasModelSource ? "true" : undefined,
         "data-testid": "bomcad-viewer-3d",

@@ -9,6 +9,16 @@
   min-height: 100dvh;
 }
 
+[data-print-solo="1"] body {
+  background: #FBF9F4;
+  color: #111315;
+}
+
+[data-print-solo="1"] .tool-site {
+  background: #FBF9F4;
+  border-color: #DAD2C2;
+}
+
 .tool-site {
   border-bottom: 1px solid var(--line-default, var(--rule));
 }

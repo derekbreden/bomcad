@@ -61,10 +61,12 @@ async function workflow(target: HTMLElement) {
       const { PrintCostCalculator } = await import("./areas/operations/printCost/PrintCostCalculator");
       const intro = target.previousElementSibling;
       if (intro instanceof HTMLElement) intro.hidden = true;
+      document.documentElement.dataset.printSolo = "1";
       const defaultTitle = document.title;
       return <PrintCostCalculator
         onShellChange={({ hasFleet, title }) => {
           document.documentElement.dataset.printFleet = hasFleet ? "1" : "";
+          document.documentElement.dataset.printSolo = hasFleet ? "" : "1";
           document.title = hasFleet && title ? `${title} · Bomcad` : defaultTitle;
         }}/>;
     }
@@ -96,12 +98,7 @@ async function workflow(target: HTMLElement) {
 const target = document.querySelector<HTMLElement>("[data-public-workflow]");
 if (target) {
   contact?.render(<WriteToDerek tool={document.title.split(" · ")[0]} />);
-  const appearance = window.matchMedia("(prefers-color-scheme: dark)");
-  const applyAppearance = () => {
-    document.documentElement.dataset.theme = appearance.matches ? "dark" : "light";
-  };
-  applyAppearance();
-  appearance.addEventListener("change", applyAppearance);
+  document.documentElement.dataset.theme = "light";
 
   void workflow(target)
     .then(content => {

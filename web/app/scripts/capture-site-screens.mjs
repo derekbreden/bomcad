@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Captures the pictures of the app that bomcad.com shows (docs/images/app/) from the app as it is
-// now: the five sample companies opened the way the desktop app opens them, light and dark, 1280
+// now: the five sample companies opened the way the desktop app opens them, light, 1280
 // wide and phone.
 //
 //   (cd web/app && npm run build) && cargo build -p bomcad
@@ -125,7 +125,7 @@ try {
   }
 
   async function shoot(name, viewport, route, tenant, { settle = 0, before, studio } = {}) {
-    for (const theme of ["light", "dark"]) {
+    for (const theme of ["light"]) {
       const file = `${name}-${theme}`;
       if (!wanted(name) && !wanted(file) && !wanted(name.replace(/-mobile$/, ""))) continue;
       const { context, page } = await open(viewport, theme, route, tenant, studio);
@@ -162,7 +162,7 @@ try {
 
   async function sequence(names, route, tenant, studio, run) {
     for (const viewport of [DESKTOP, PHONE]) {
-      for (const theme of ["light", "dark"]) {
+      for (const theme of ["light"]) {
         const device = viewport === PHONE ? "-mobile" : "";
         const suffix = `${device}-${theme}`;
         const needs = name => wanted(name) || wanted(name + device) || wanted(name + suffix);
@@ -344,7 +344,7 @@ try {
     settle: 500,
   });
   for (const viewport of [DESKTOP, PHONE]) {
-    for (const theme of ["light", "dark"]) {
+    for (const theme of ["light"]) {
       const suffix = `${viewport === PHONE ? "-mobile" : ""}-${theme}`;
       const needs = name => wanted(name) || wanted(name + suffix);
       if (!["change-price", "change-review", "change-build", "change-cost", "change-margin"].some(needs)) continue;
