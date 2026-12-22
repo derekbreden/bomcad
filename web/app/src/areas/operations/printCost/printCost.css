@@ -1077,15 +1077,19 @@
   .pc-chart-plot { height: 176px; }
   .pc-chart-x span:nth-child(even) { visibility: hidden; }
   .pc-map-paste-row { grid-template-columns: 1fr; }
-  .pc-map-table thead { display: none; }
-  .pc-map-table, .pc-map-table tbody { display: block; width: 100%; }
-  .pc-map-table tr {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
-    padding: 10px 0; border-bottom: 1px solid var(--line-default);
+  .pc-map-table-wrap { overflow-x: visible; border: 0; }
+  .pc-map-table.data-table thead { display: none; }
+  .pc-map-table.data-table, .pc-map-table.data-table tbody { display: block; width: 100%; }
+  .pc-map-table.data-table tbody tr {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 8px;
+    height: auto; padding: 12px 0; border-bottom: 1px solid var(--line-default); cursor: default;
   }
-  .pc-map-table td { display: grid; gap: 3px; padding: 0; border: 0; min-width: 0 !important; }
-  .pc-map-table td:first-child { grid-column: 1 / -1; }
-  .pc-map-table td::before {
+  .pc-map-table.data-table tbody td {
+    display: grid; gap: 4px; padding: 0; border: 0; min-width: 0 !important; height: auto;
+  }
+  .pc-map-table.data-table tbody td:first-child { grid-column: 1 / -1; }
+  .pc-map-table.data-table tbody td .input { width: 100%; min-width: 0; box-sizing: border-box; }
+  .pc-map-table.data-table tbody td::before {
     content: attr(data-label); font-size: 10.5px; font-weight: 600; color: var(--ink-muted);
   }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ExternalLink, Link2, Sparkles, X } from "lucide-react";
 import { formatMoney } from "../../../lib/format";
 import { SPOOL_WEIGHT_OPTIONS } from "./printMaterials";
@@ -47,10 +47,14 @@ export function FilamentInspector({
   const [urlDraft, setUrlDraft] = useState("");
   const [fetching, setFetching] = useState(false);
   const [statusNote, setStatusNote] = useState("");
+  const asideRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     setUrlDraft(filament?.productUrl ?? "");
     setStatusNote("");
+    if (filament?.id) {
+      asideRef.current?.focus({ preventScroll: true });
+    }
   }, [filament?.id, filament?.productUrl]);
 
   useEffect(() => {
@@ -131,7 +135,14 @@ export function FilamentInspector({
   }
 
   return (
-    <aside className="pc-inspector" aria-label={`${filament.label} material inspector`}>
+    <>
+      <div className="pc-inspector-backdrop" aria-hidden="true" onClick={onClose} />
+      <aside
+        ref={asideRef}
+        tabIndex={-1}
+        className="pc-inspector"
+        aria-label={`${filament.label} material inspector`}
+      >
       <div className="pc-insp-head">
         <div>
           <span className="pc-insp-kicker">Material Inspector</span>
@@ -275,5 +286,6 @@ export function FilamentInspector({
         </button>
       </div>
     </aside>
+    </>
   );
 }

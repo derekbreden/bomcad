@@ -167,8 +167,8 @@ export function PartMappingDrawer({
 
         {error && <p className="banner banner-error" role="alert">{error}</p>}
 
-        <div className="table-wrap">
-          <table className="data-table">
+        <div className="table-wrap pc-map-table-wrap">
+          <table className="data-table pc-map-table">
             <thead>
               <tr>
                 <th>Filename or pattern</th>
@@ -181,7 +181,7 @@ export function PartMappingDrawer({
             <tbody>
               {draftRows.map((row, idx) => (
                 <tr key={`${row.pattern}-${idx}`}>
-                  <td>
+                  <td data-label="Filename or pattern">
                     <input
                       type="text"
                       className="input mono"
@@ -190,7 +190,7 @@ export function PartMappingDrawer({
                       onChange={e => updateRow(idx, { pattern: e.currentTarget.value })}
                     />
                   </td>
-                  <td>
+                  <td data-label="Part ID">
                     <input
                       type="text"
                       className="input mono"
@@ -200,7 +200,7 @@ export function PartMappingDrawer({
                       onChange={e => updateRow(idx, { partId: e.currentTarget.value })}
                     />
                   </td>
-                  <td>
+                  <td data-label="Part name">
                     <input
                       type="text"
                       className="input"
@@ -210,7 +210,7 @@ export function PartMappingDrawer({
                       onChange={e => updateRow(idx, { partName: e.currentTarget.value })}
                     />
                   </td>
-                  <td>
+                  <td data-label="Routing operation">
                     <input
                       type="text"
                       className="input"
@@ -219,7 +219,7 @@ export function PartMappingDrawer({
                       onChange={e => updateRow(idx, { routingOp: e.currentTarget.value })}
                     />
                   </td>
-                  <td>
+                  <td data-label="Setup (m)">
                     <input
                       type="number"
                       className="input mono"
