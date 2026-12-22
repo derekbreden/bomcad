@@ -1,0 +1,21 @@
+{
+  "arrivals": [
+    {
+      "slug": "bomcad-3d-printing-search",
+      "title": "Bomcad 3D Printing Cost Calculator — Google Search → Sponsored Ad → Calculator → Shop",
+      "channel": "google-search",
+      "trigger": "3d printing cost calculator",
+      "device": "desktop",
+      "root": "bars/ux/arrivals/3d-printing-cost-calculator",
+      "entry": "search.html",
+      "summary": "An offline Google Search SERP for '3d printing cost calculator' placing Bomcad's Sponsored ad above Prusa, Omni Calculator, Formlabs, and Reddit, clicking straight into bomcad.com/3d-printing-cost-calculator/ (zero-chrome 3-door arrival that grows into a 12-week Bambu utilization/spend ledger and Shop Studio bridge).",
+      "steps": [
+        "Google Search SERP",
+        "Sponsored Ad Click",
+        "3-Door Zero-Chrome Arrival",
+        "Post-Drop Print Ledger → Shop"
+      ],
+      "public_safe": true
+    }
+  ]
+}
