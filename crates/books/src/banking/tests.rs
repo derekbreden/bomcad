@@ -63,6 +63,7 @@ fn books(tmp: &TempDir, name: &str) -> BooksWorkspace {
                     name: acct_name.into(),
                     account_type: acct_type,
                     role,
+                    parent_code: None,
                     tax_line_hint: None,
                     sign_off: owner(),
                 },
@@ -401,10 +402,12 @@ fn undeposited_funds_many_to_one_batch_deposit_and_unmatch_works() {
                     quantity: dec("1"),
                     unit_price: dec("65.00"),
                     is_service: true,
+                    ..Default::default()
                 }],
                 tax_amount: None,
                 tax_note: String::new(),
                 sign_off: owner(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -418,6 +421,7 @@ fn undeposited_funds_many_to_one_batch_deposit_and_unmatch_works() {
                 deposit_account: accounts::UNDEPOSITED_FUNDS.into(),
                 reference: format!("Homeowner check #{i}"),
                 sign_off: owner(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -963,6 +967,7 @@ fn paper_reconciled_check_turns_cleared_and_blocks_void_until_reopened() {
                 dimensions: None,
             }],
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();

@@ -64,7 +64,7 @@ fn print_confirmation_is_separate_from_a_pdf_clearance_and_voiding() {
     let tmp = TempDir::new().unwrap();
     let ws = books(&tmp);
     let issue = |method: &str| {
-        write_check(&ws, serde_json::from_value::<crate::checks::WriteCheckV2Request>(serde_json::json!({
+        write_check(&ws, serde_json::from_value::<crate::checks::WriteCheckRequest>(serde_json::json!({
             "issue_method": method,
             "bank_account_code": "1100",
             "date": "2026-06-10",
@@ -156,6 +156,7 @@ fn write_auto_sequenced_split_checks_clear_via_qbo_checknum_and_void_reverses_cl
                 },
             ],
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -182,6 +183,7 @@ fn write_auto_sequenced_split_checks_clear_via_qbo_checknum_and_void_reverses_cl
                 dimensions: None,
             }],
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -305,7 +307,7 @@ fn write_auto_sequenced_split_checks_clear_via_qbo_checknum_and_void_reverses_cl
 
 mod void;
 
-fn two_bills() -> (TempDir, BooksWorkspace, WriteCheckV2Request) {
+fn two_bills() -> (TempDir, BooksWorkspace, WriteCheckRequest) {
     let dir = tempfile::tempdir().unwrap();
     let ws = testing::books(
         dir.path().join("ap-check-v2"),
@@ -356,12 +358,13 @@ fn two_bills() -> (TempDir, BooksWorkspace, WriteCheckV2Request) {
             vendor_id: "V-COOP".into(),
             vendor_name: "Central Valley Co-op".into(),
             printed_reference: String::new(),
-            amount: dec("1200.00"),
+            amount: Some(dec("1200.00")),
             offset_account: Some("6400".into()),
             description: "Off-road diesel fuel".into(),
             receipt_id: None,
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -374,17 +377,18 @@ fn two_bills() -> (TempDir, BooksWorkspace, WriteCheckV2Request) {
             vendor_id: "V-COOP".into(),
             vendor_name: "Central Valley Co-op".into(),
             printed_reference: String::new(),
-            amount: dec("800.00"),
+            amount: Some(dec("800.00")),
             offset_account: Some("6320".into()),
             description: "Shop & planter parts".into(),
             receipt_id: None,
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
 
-    let payment = WriteCheckV2Request {
+    let payment = WriteCheckRequest {
         issue_method: None,
         check_id: Some("CHK-COOP-BOTH".into()),
         check_number: None,
@@ -416,9 +420,9 @@ fn two_bills() -> (TempDir, BooksWorkspace, WriteCheckV2Request) {
 }
 
 #[test]
-fn write_check_v2_settles_multiple_ap_bills_renders_pdf_and_traces_cash_basis_pnl() {
+fn write_check_settles_multiple_ap_bills_renders_pdf_and_traces_cash_basis_pnl() {
     let (_dir, ws, payment) = two_bills();
-    let wrong_vendor = WriteCheckV2Request {
+    let wrong_vendor = WriteCheckRequest {
         payee_vendor_id: Some("V-FUEL".into()),
         ..payment.clone()
     };
@@ -470,18 +474,19 @@ fn write_check_v2_settles_multiple_ap_bills_renders_pdf_and_traces_cash_basis_pn
             vendor_id: "V-COOP".into(),
             vendor_name: "Central Valley Co-op".into(),
             printed_reference: String::new(),
-            amount: dec("350.00"),
+            amount: Some(dec("350.00")),
             offset_account: Some("6320".into()),
             description: "Hydraulic hoses".into(),
             receipt_id: None,
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
     crate::purchasing::pay_vendor_bill(
         &ws,
-        crate::purchasing::PayBillV2Request {
+        crate::purchasing::PayBillRequest {
             payment_id: "AP-CHK-103".into(),
             bill_id: "COOP-103".into(),
             vendor_id: Some("V-COOP".into()),
@@ -543,6 +548,7 @@ fn check_amount_in_words_has_zero_duplicate_dollars_and_supports_batch_print() {
                 dimensions: None,
             }],
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -568,6 +574,7 @@ fn check_amount_in_words_has_zero_duplicate_dollars_and_supports_batch_print() {
                 dimensions: None,
             }],
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -619,6 +626,7 @@ fn void_ap_check_reopens_applied_bills_and_hydrates_vendor_address_on_direct_che
             payee_name: "Heartland Farmers Co-op".into(), memo: "Shop supplies".into(),
             lines: vec![CheckSplitLine { account_code: "6320".into(), amount: dec("150.00"), memo: "Filter kit".into(), dimensions: None }],
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -631,15 +639,15 @@ fn void_ap_check_reopens_applied_bills_and_hydrates_vendor_address_on_direct_che
         crate::purchasing::RecordBillRequest {
             bill_id: "COOP-501".into(), date: d(2026, 6, 10), due_date: Some(d(2026, 7, 10)),
             vendor_id: "V-COOP".into(), vendor_name: "Heartland Farmers Co-op".into(),
-            printed_reference: "INV-501".into(), amount: dec("900.00"),
+            printed_reference: "INV-501".into(), amount: Some(dec("900.00")),
             offset_account: Some("6320".into()), description: "Seed treatment".into(),
-            receipt_id: None, attachment_id: None, sign_off: owner(),
+            receipt_id: None, attachment_id: None, sign_off: owner(), ..Default::default()
         },
     )
     .unwrap();
     let ap_chk = write_check(
         &ws,
-        WriteCheckV2Request {
+        WriteCheckRequest {
             issue_method: None,
             check_id: None, check_number: None, bank_account_code: "1100".into(),
             date: d(2026, 6, 12), payee_vendor_id: Some("V-COOP".into()),

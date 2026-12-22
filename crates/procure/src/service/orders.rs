@@ -2,8 +2,8 @@
 //! reschedule, and cancel.
 
 use bomcad_erp_core::{
-    Currency, ErpError, EventEnvelope, EventStore, PartId, Permission, PlantId, Unit, VendorId,
-    WbsId,
+    CompanyCode, Currency, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore,
+    InMemoryEventStore, PartId, Permission, PlantId, Unit, VendorId, WbsId,
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, company_currency, default_plant_for_company, enforce_write, enforce_write_any,
@@ -26,7 +26,7 @@ use crate::{PoLine, PoLineUpdate, PoStatus, PurchaseOrder, PurchaseOrderUpdate};
 use super::{
     PERMS_PO_DRAFT_OR_EXPEDITE, ProcureCaller, ProcureOutcome, ProcureServiceError,
     ProcureServiceResult, default_unit_ea, ensure_po_in_event_store, lookup_po_scope_readonly,
-    next_po_id,
+    next_po_id_in_tx,
 };
 
 #[derive(Debug, Deserialize)]
@@ -156,14 +156,29 @@ pub struct CancelPoRequest {
     pub reason: Option<String>,
 }
 
-/// Creates a Purchase Order (Draft or Issued), enforcing plant material status blocks
-/// on stock lines, deriving currency from request, vendor, or company, and syncing both
-/// `MasterStore` and `EventStore`.
-pub fn create_po(
+pub(crate) struct ValidatedPoPlan {
+    pub explicit_id: Option<String>,
+    pub company: CompanyCode,
+    pub plant: PlantId,
+    pub vendor_id: VendorId,
+    pub po_currency: Currency,
+    pub functional_currency: Currency,
+    pub fx_rate: Decimal,
+    pub order_date: chrono::NaiveDate,
+    pub expected_date: Option<chrono::NaiveDate>,
+    pub required_date: Option<chrono::NaiveDate>,
+    pub is_draft: bool,
+    pub is_subcontract: bool,
+    pub parent_wo_id: Option<String>,
+    pub po_lines: Vec<PoLine>,
+    pub master_lines: Vec<PoLineRecord>,
+}
+
+pub(crate) fn validate_po_plan(
     db: &TenantDb,
     caller: ProcureCaller<'_>,
     req: CreatePoRequest,
-) -> ProcureServiceResult<ProcureOutcome> {
+) -> ProcureServiceResult<ValidatedPoPlan> {
     let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
     let plant = match req
@@ -229,10 +244,12 @@ pub fn create_po(
     let expected_date = parse_date_opt(req.expected_date.as_deref(), "expected_date")?;
     let required_date =
         parse_date_opt(req.required_date.as_deref(), "required_date")?.or(expected_date);
-    let po_id = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(explicit) => explicit.to_string(),
-        None => next_po_id(db, &company, order_date)?,
-    };
+    let explicit_id = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     let mut po_lines = Vec::with_capacity(req.lines.len());
     let mut master_lines = Vec::with_capacity(req.lines.len());
@@ -353,32 +370,18 @@ pub fn create_po(
             )));
         }
     };
-    let mut po = PurchaseOrder::draft(
-        &po_id,
-        company.clone(),
-        plant.clone(),
-        vendor_id.clone(),
+    Ok(ValidatedPoPlan {
+        explicit_id,
+        company,
+        plant,
+        vendor_id,
         po_currency,
         functional_currency,
         fx_rate,
-        None,
-        po_lines,
-        caller.actor,
-        db,
-        "procure",
-    )?;
-    if !is_draft {
-        po.approve(caller.actor, db, "procure")?;
-    }
-
-    let master_po = PurchaseOrderRecord {
-        id: po_id.clone(),
-        company: company.clone(),
-        plant_id: plant,
-        vendor_id,
         order_date,
         expected_date,
-        currency: po_currency,
+        required_date,
+        is_draft,
         is_subcontract: req.is_subcontract,
         parent_wo_id: req
             .parent_wo_id
@@ -386,31 +389,89 @@ pub fn create_po(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
-        status: if is_draft {
+        po_lines,
+        master_lines,
+    })
+}
+
+pub(crate) fn commit_po_plan_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    caller: ProcureCaller<'_>,
+    plan: ValidatedPoPlan,
+    extra_events: &[EventEnvelope],
+) -> ErpResult<(PurchaseOrder, PurchaseOrderRecord)> {
+    let po_id = match plan.explicit_id {
+        Some(id) => id,
+        None => next_po_id_in_tx(tx, &plan.company, plan.order_date)?,
+    };
+    let staging = InMemoryEventStore::new();
+    let mut po = PurchaseOrder::draft(
+        &po_id,
+        plan.company.clone(),
+        plan.plant.clone(),
+        plan.vendor_id.clone(),
+        plan.po_currency,
+        plan.functional_currency,
+        plan.fx_rate,
+        None,
+        plan.po_lines,
+        caller.actor,
+        &staging,
+        "procure",
+    )?;
+    if !plan.is_draft {
+        po.approve(caller.actor, &staging, "procure")?;
+    }
+    let mut events = staging.query(&EventFilter::default())?;
+    events.extend(extra_events.iter().cloned());
+
+    let master_po = PurchaseOrderRecord {
+        id: po_id.clone(),
+        company: plan.company,
+        plant_id: plan.plant,
+        vendor_id: plan.vendor_id,
+        order_date: plan.order_date,
+        expected_date: plan.expected_date,
+        currency: plan.po_currency,
+        is_subcontract: plan.is_subcontract,
+        parent_wo_id: plan.parent_wo_id,
+        status: if plan.is_draft {
             PurchaseOrderStatus::Draft
         } else {
             PurchaseOrderStatus::Issued
         },
-        lines: master_lines,
-        required_date,
+        lines: plan.master_lines,
+        required_date: plan.required_date,
         vendor_confirmed_date: None,
         vendor_ack_status: None,
         carrier: None,
         tracking_number: None,
         expedite_notes: Vec::new(),
     };
-    db.with_writer_tx(|tx| {
-        MasterStore::create(tx, &master_po)?;
-        if !is_draft {
-            keep_supplier_prices(tx, &master_po)?;
-        }
-        Ok(())
-    })?;
+    TenantDb::append_expected_in_tx(tx, &[("po", &po_id, 0u64)], &events)?;
+    MasterStore::create(tx, &master_po)?;
+    if !plan.is_draft {
+        keep_supplier_prices(tx, &master_po)?;
+    }
+    Ok((po, master_po))
+}
+
+/// Creates a Purchase Order (Draft or Issued) atomically inside one SQLite write transaction,
+/// enforcing plant material status blocks on stock lines, deriving currency from request,
+/// vendor, or company, and syncing both `EventStore` and `MasterStore`.
+pub fn create_po(
+    db: &TenantDb,
+    caller: ProcureCaller<'_>,
+    req: CreatePoRequest,
+) -> ProcureServiceResult<ProcureOutcome> {
+    let plan = validate_po_plan(db, caller, req)?;
+    let company = plan.company.clone();
+    let (po, master_po) = db.with_writer_tx(|tx| commit_po_plan_in_tx(tx, caller, plan, &[]))?;
 
     let event = json!({
         "kind": "po.created",
         "company": company.as_str(),
-        "po_id": po_id,
+        "po_id": master_po.id,
         "status": master_po.status.as_str(),
         "actor": caller.actor.id,
     });

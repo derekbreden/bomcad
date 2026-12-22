@@ -754,7 +754,7 @@ mod tests {
 
     use super::*;
     use crate::builds_sales::{
-        CreateInvoiceRequest, CreateInvoiceV2Request, InvoiceLineInput, PaymentLinkRequest,
+        CreateInvoiceRequest, InvoiceLineInput, PaymentLinkRequest,
         create_customer_invoice, create_payment_link,
     };
     use crate::crm_service::{UpsertServiceCustomerRequest, upsert_service_customer};
@@ -1067,26 +1067,27 @@ mod tests {
         .unwrap();
 
         let sign = ActionSignOff::owner_confirmed("owen");
-        let mut request: CreateInvoiceV2Request = CreateInvoiceRequest {
-                invoice_id: "INV-2026-501".into(),
-                date: nd(2026, 6, 1),
-                due_date: Some(nd(2026, 7, 1)),
-                customer_id: "CUST-AERO".into(),
-                customer_name: "AeroActuator Systems Inc.".into(),
-                estimate_id: None,
-                revenue_account: None,
-                lines: vec![InvoiceLineInput {
-                    part_id: "AA-7075-HSG".into(),
-                    description: "CNC Machined Actuator Gimbal Housing".into(),
-                    quantity: dec("10"),
-                    unit_price: dec("185.00"),
-                    is_service: false,
-                }],
-                tax_amount: Some(dec("0.00")),
-                tax_note: "B2B resale exempt on file.".into(),
-                sign_off: sign.clone(),
-            }
-            .into();
+        let mut request = CreateInvoiceRequest {
+            invoice_id: "INV-2026-501".into(),
+            date: nd(2026, 6, 1),
+            due_date: Some(nd(2026, 7, 1)),
+            customer_id: "CUST-AERO".into(),
+            customer_name: "AeroActuator Systems Inc.".into(),
+            estimate_id: None,
+            revenue_account: None,
+            lines: vec![InvoiceLineInput {
+                part_id: "AA-7075-HSG".into(),
+                description: "CNC Machined Actuator Gimbal Housing".into(),
+                quantity: dec("10"),
+                unit_price: dec("185.00"),
+                is_service: false,
+                ..Default::default()
+            }],
+            tax_amount: Some(dec("0.00")),
+            tax_note: "B2B resale exempt on file.".into(),
+            sign_off: sign.clone(),
+            ..Default::default()
+        };
         request.customer_po = Some("PO-AA-90210".into());
         create_customer_invoice(&ws, request).unwrap();
 
@@ -1203,26 +1204,27 @@ mod tests {
             },
         )
         .unwrap();
-        let request: CreateInvoiceV2Request = CreateInvoiceRequest {
-                invoice_id: "INV-1042".into(),
-                date: nd(2026, 4, 20),
-                due_date: Some(nd(2026, 5, 5)),
-                customer_id: "CUST-OAKRIDGE".into(),
-                customer_name: "Oakridge Dental Plaza".into(),
-                estimate_id: None,
-                revenue_account: None,
-                lines: vec![InvoiceLineInput {
-                    part_id: String::new(),
-                    description: "Spring hardwood mulch refresh (8 cu yd)".into(),
-                    quantity: dec("1"),
-                    unit_price: dec("1280.00"),
-                    is_service: true,
-                }],
-                tax_amount: Some(dec("0.00")),
-                tax_note: String::new(),
-                sign_off: ActionSignOff::owner_confirmed("dana"),
-            }
-            .into();
+        let request = CreateInvoiceRequest {
+            invoice_id: "INV-1042".into(),
+            date: nd(2026, 4, 20),
+            due_date: Some(nd(2026, 5, 5)),
+            customer_id: "CUST-OAKRIDGE".into(),
+            customer_name: "Oakridge Dental Plaza".into(),
+            estimate_id: None,
+            revenue_account: None,
+            lines: vec![InvoiceLineInput {
+                part_id: String::new(),
+                description: "Spring hardwood mulch refresh (8 cu yd)".into(),
+                quantity: dec("1"),
+                unit_price: dec("1280.00"),
+                is_service: true,
+                ..Default::default()
+            }],
+            tax_amount: Some(dec("0.00")),
+            tax_note: String::new(),
+            sign_off: ActionSignOff::owner_confirmed("dana"),
+            ..Default::default()
+        };
         create_customer_invoice(&ws, request).unwrap();
         let text =
             extract_pdf_text(&render_domestic_invoice_pdf(&ws, "INV-1042").expect("render invoice"));

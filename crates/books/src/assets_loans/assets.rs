@@ -5,9 +5,8 @@ use super::*;
 /// Registers a fixed asset or livestock basis record (idempotent by `asset_id`).
 pub fn register_fixed_asset(
     ws: &BooksWorkspace,
-    req: impl Into<RegisterFixedAssetV2Request>,
+    req: RegisterFixedAssetRequest,
 ) -> ErpResult<FixedAsset> {
-    let req: RegisterFixedAssetV2Request = req.into();
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.assets.register")?;
@@ -137,6 +136,11 @@ pub fn register_fixed_asset(
                 return Err(ErpError::Validation(format!(
                     "section_179_election ({r}) must be within 0..={cost_basis}"
                 )));
+            }
+            if resolved_method == DepreciationMethod::StraightLine && r > Decimal::ZERO {
+                return Err(ErpError::Validation(
+                    "Section 179 immediate expensing cannot be combined with StraightLine book depreciation; choose a MACRS tax method or set section_179_election to 0.00".into(),
+                ));
             }
             if is_real_property && r > Decimal::ZERO {
                 return Err(ErpError::Validation(
@@ -821,14 +825,14 @@ pub fn compute_asset_year_depreciation(
 /// depreciation for `tax_year` and posts ONE balanced depreciation journal entry with `DimensionTags`.
 pub fn post_depreciation_run(
     ws: &BooksWorkspace,
-    req: impl Into<PostDepreciationRunV2Request>,
+    req: PostDepreciationRunRequest,
 ) -> ErpResult<DepreciationRunResult> {
-    post_reviewed_depreciation(ws, req.into(), None)
+    post_reviewed_depreciation(ws, req, None)
 }
 
 pub fn preview_depreciation(
     ws: &BooksWorkspace,
-    req: &PostDepreciationRunV2Request,
+    req: &PostDepreciationRunRequest,
 ) -> ErpResult<DepreciationRunResult> {
     let run_id = req.run_id.trim();
     if run_id.is_empty() {
@@ -1067,7 +1071,9 @@ pub fn preview_depreciation(
 
         let (allowed_179_opt, elected_basis_reduction, line_carryforward) =
             if req.tax_year == asset.in_service_date.year() && !same_year_personal_disposal {
-                let desired_179 = if asset.method == DepreciationMethod::Section179 {
+                let desired_179 = if asset.method == DepreciationMethod::StraightLine {
+                    Decimal::ZERO
+                } else if asset.method == DepreciationMethod::Section179 {
                     if as_of_asset.section_179_election > Decimal::ZERO {
                         as_of_asset.section_179_election
                     } else {
@@ -1233,7 +1239,7 @@ pub fn preview_depreciation(
 
 pub(crate) fn post_reviewed_depreciation(
     ws: &BooksWorkspace,
-    req: PostDepreciationRunV2Request,
+    req: PostDepreciationRunRequest,
     reviewed: Option<DepreciationRunResult>,
 ) -> ErpResult<DepreciationRunResult> {
     let actor = req

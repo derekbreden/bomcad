@@ -25,14 +25,11 @@ import {
   type VendorRecord,
   type WorkCenterRecord,
 } from "../../types/domain";
-import { useOpenRecord } from "../../components/RecordLink";
-import { NewPurchaseOrder } from "./purchasing/NewPurchaseOrder";
-import type { PurchaseOrderStart } from "./purchasing/orderDraft";
-import { usePurchasingRights } from "./purchasing/purchaseOrders";
 import { itemCatalog } from "./shelfData";
 import { MrpItemMasterModal } from "./MrpItemMasterModal";
 
-type MasterViewTab = MasterEntitySlug | "accounts";
+type MasterEntityTab = Exclude<MasterEntitySlug, "purchase-orders">;
+type MasterViewTab = MasterEntityTab | "accounts";
 type MasterWriteAction = "create" | "update" | "archive" | "restore";
 
 const MASTER_DATA_SLUGS = new Set<MasterViewTab>([
@@ -52,7 +49,6 @@ const TRANSACTIONAL_DOC_SLUGS = new Set<MasterViewTab>([
   "sales-orders",
   "quotes",
   "work-orders",
-  "purchase-orders",
   "requisitions",
   "planned-orders",
 ]);
@@ -83,7 +79,6 @@ const OPS_TRANSACTIONAL_TABS: Array<{ slug: MasterViewTab; label: string }> = [
   "sales-orders",
   "quotes",
   "work-orders",
-  "purchase-orders",
   "requisitions",
   "planned-orders",
 ]
@@ -575,13 +570,10 @@ function normalizeCustomerTierValue(rawTier: unknown): string {
   return matched ? matched.value : s;
 }
 
-/** The kinds of record written here; purchase orders are written in Purchasing's drawer. */
-type WrittenKind = Exclude<MasterEntitySlug, "purchase-orders">;
-
 /**
  * The fields of each kind of record written here, matching `crates/master/src/types.rs`.
  */
-const ENTITY_FORM_SCHEMA: Record<WrittenKind, EntityFormSchema> = {
+const ENTITY_FORM_SCHEMA: Record<MasterEntityTab, EntityFormSchema> = {
   companies: {
     codeLabel: "Company Code",
     codePlaceholder: "US02",
@@ -1657,13 +1649,13 @@ const ENTITY_FORM_SCHEMA: Record<WrittenKind, EntityFormSchema> = {
   },
 };
 
-function formSchema(kind: MasterEntitySlug): EntityFormSchema | undefined {
-  return kind === "purchase-orders" ? undefined : ENTITY_FORM_SCHEMA[kind];
+function formSchema(kind: MasterEntityTab): EntityFormSchema {
+  return ENTITY_FORM_SCHEMA[kind];
 }
 
-function defaultFieldValuesForKind(kind: MasterEntitySlug, defaultPlant: string): Record<string, string | boolean> {
+function defaultFieldValuesForKind(kind: MasterEntityTab, defaultPlant: string): Record<string, string | boolean> {
   const out: Record<string, string | boolean> = {};
-  for (const field of formSchema(kind)?.extraFields ?? []) {
+  for (const field of formSchema(kind).extraFields) {
     if (field.key === "plant_id") {
       out[field.key] = defaultPlant;
     } else if (field.input === "date") {
@@ -1883,18 +1875,12 @@ export function MasterDataView() {
     navigate("ops.mes");
   };
 
-  const { canApprovePo } = usePurchasingRights();
-  const openRecord = useOpenRecord();
-  const [ordering, setOrdering] = useState<PurchaseOrderStart | null>(null);
-
   const canTabAction = (tab: MasterViewTab, action: MasterWriteAction): boolean => {
     if (tab === "work-orders") {
       return false;
     }
     // Quotes are written and revised in Quotes or Money In, which keep their history.
     if (tab === "quotes" && action !== "archive" && action !== "restore") return false;
-    // Purchase orders are written in Purchasing's drawer and changed in Purchasing.
-    if (tab === "purchase-orders" && action === "update") return false;
     if (!isLiveServerConnected || caps.is_admin) return true;
     switch (tab) {
       case "items":
@@ -1919,13 +1905,6 @@ export function MasterDataView() {
         return caps.can_post_stock || caps.can_edit_planning_params;
       case "vendors":
         return caps.can_manage_procurement || caps.can_manage_finance_master;
-      case "purchase-orders":
-        return action === "archive" || action === "restore"
-          ? caps.can_manage_procurement || caps.can_approve_po
-          : caps.can_manage_procurement ||
-              caps.can_approve_po ||
-              caps.can_edit_planning_params ||
-              caps.can_create_draft_po;
       case "customers":
       case "sales-orders":
       case "quotes":
@@ -2039,7 +2018,7 @@ export function MasterDataView() {
   const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
 
   const isAccountsTab = activeTab === "accounts";
-  const kind: MasterEntitySlug = isAccountsTab ? "customers" : activeTab;
+  const kind: MasterEntityTab = isAccountsTab ? "customers" : activeTab;
   const canCreateCurrentTab = canTabAction(activeTab, "create");
   const canUpdateCurrentTab = canTabAction(activeTab, "update");
   const canArchiveCurrentTab = canTabAction(activeTab, "archive");
@@ -2098,12 +2077,19 @@ export function MasterDataView() {
   // Reactive navigation hints (`⌘K` MM02/CS02/CA02, live SKU click, or `"Edit BOM"` button)
   useNavHintListener(() => {
     const hintKind = consumeNavHint("bomcad.master.kind");
+    const focus = consumeNavHint("bomcad.master.focusId");
+    if (hintKind === "purchase-orders") {
+      if (focus) {
+        emitNavHints({ "bomcad.purchasing.focusPoId": focus });
+      }
+      navigate("ops.purchasing");
+      return;
+    }
     if (hintKind === "accounts") {
       setActiveTab("accounts");
     } else if (hintKind && MASTER_ENTITY_KINDS.some((k) => k.slug === hintKind)) {
-      setActiveTab(hintKind as MasterEntitySlug);
+      setActiveTab(hintKind as MasterEntityTab);
     }
-    const focus = consumeNavHint("bomcad.master.focusId");
     if (focus) {
       setPendingFocusId(focus);
     }
@@ -2732,24 +2718,18 @@ export function MasterDataView() {
             <div onClick={(e) => e.stopPropagation()}>
               <RowActionMenu
                 primary={
-                  kind === "purchase-orders"
+                  canUpdateCurrentTab
                     ? {
-                        label: "Open in Purchasing",
-                        testId: `md-open-po-btn-${row.original.id}`,
-                        onClick: () => openRecord("purchase_order", row.original.id),
+                        label:
+                          kind === "items"
+                            ? caps.can_edit_engineering_master || !isLiveServerConnected
+                              ? "Edit"
+                              : "Edit MRP"
+                            : "Edit",
+                        testId: `md-edit-btn-${row.original.id}`,
+                        onClick: () => openEditDrawer(row.original),
                       }
-                    : canUpdateCurrentTab
-                      ? {
-                          label:
-                            kind === "items"
-                              ? caps.can_edit_engineering_master || !isLiveServerConnected
-                                ? "Edit"
-                                : "Edit MRP"
-                              : "Edit",
-                          testId: `md-edit-btn-${row.original.id}`,
-                          onClick: () => openEditDrawer(row.original),
-                        }
-                      : undefined
+                    : undefined
                 }
                 overflow={
                   canArchiveCurrentTab
@@ -2794,7 +2774,6 @@ export function MasterDataView() {
       canUpdateCurrentTab,
       canArchiveCurrentTab,
       canRestoreCurrentTab,
-      openRecord,
       caps.can_edit_engineering_master,
       navigate,
     ],
@@ -3892,16 +3871,10 @@ export function MasterDataView() {
               type="button"
               className="btn btn-primary"
               data-testid="md-new-record-btn"
-              onClick={() => (kind === "purchase-orders" ? setOrdering({ lines: [] }) : setCreateDrawerOpen(true))}
+              onClick={() => setCreateDrawerOpen(true)}
             >
               <Plus size={14} />
-              <span>
-                {kind !== "purchase-orders"
-                  ? `New ${currentTabMeta.label}`
-                  : canApprovePo
-                    ? "New Purchase Order"
-                    : "New Draft PO"}
-              </span>
+              <span>{`New ${currentTabMeta.label}`}</span>
             </button>
           )}
         </div>
@@ -3954,8 +3927,6 @@ export function MasterDataView() {
           )}
         </select>
       </div>
-
-      {ordering && <NewPurchaseOrder start={ordering} onClose={() => setOrdering(null)} />}
 
       {/* Modal: Create Record (for non-Item entities, keeping the catalog table clean above the fold) */}
       <DrawerModal

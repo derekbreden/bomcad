@@ -34,8 +34,8 @@ CREATE TABLE IF NOT EXISTS _schema_migrations (
 );
 "#;
 
-/// Migration v1: canonical event log, checkpoints, and atomic CQRS materialized projection tables.
-pub const MIGRATION_V1_SQL: &str = r#"
+/// Migration 1: canonical event log, checkpoints, and atomic CQRS materialized projection tables.
+pub const MIGRATION_01_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS events (
     seq            INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id       TEXT    NOT NULL UNIQUE,
@@ -251,10 +251,10 @@ CREATE TABLE IF NOT EXISTS proj_sequences (
 );
 "#;
 
-/// Migration v2: indexed PO/WO/SO/PR projections, MRP companion tables (STOs, PIRs, source lists,
+/// Migration 2: indexed PO/WO/SO/PR projections, MRP companion tables (STOs, PIRs, source lists,
 /// quota arrangements, exception triage), persisted ECOs, tenant SHA-256 file vault metadata,
 /// webhook idempotency ledger, and SAP HANA baseline master-data snapshot.
-pub const MIGRATION_V2_SQL: &str = r#"
+pub const MIGRATION_02_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS proj_purchase_orders (
     po_id                  TEXT    PRIMARY KEY,
     company                TEXT    NOT NULL,
@@ -483,10 +483,10 @@ CREATE INDEX IF NOT EXISTS idx_tenant_files_company_linked
     ON tenant_files(company, linked_entity_id);
 "#;
 
-/// Migration v3: configurable ECO approval workflows, sign-offs, checklists, comments,
+/// Migration 3: configurable ECO approval workflows, sign-offs, checklists, comments,
 /// CAD fit clearance rules & run history, drawing inspection balloons, and PDM columns
 /// on `tenant_files`.
-pub const MIGRATION_V3_SQL: &str = r#"
+pub const MIGRATION_03_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS eco_workflows (
     workflow_id             TEXT    PRIMARY KEY,
     company                 TEXT    NOT NULL,
@@ -622,17 +622,17 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
         name: "v1_canonical_events_and_cqrs_projections",
-        sql: MIGRATION_V1_SQL,
+        sql: MIGRATION_01_SQL,
     },
     Migration {
         version: 2,
         name: "v2_execution_mrp_files_and_hana_snapshot",
-        sql: MIGRATION_V2_SQL,
+        sql: MIGRATION_02_SQL,
     },
     Migration {
         version: 3,
         name: "v3_eco_workflows_cad_fit_balloons_and_pdm",
-        sql: MIGRATION_V3_SQL,
+        sql: MIGRATION_03_SQL,
     },
     Migration {
         version: 4,

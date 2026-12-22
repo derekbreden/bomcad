@@ -25,12 +25,13 @@ fn bill(id: &str, cents: i64) -> RecordBillRequest {
         date: day(),
         due_date: None,
         printed_reference: id.into(),
-        amount: Decimal::new(cents, 2),
+        amount: Some(Decimal::new(cents, 2)),
         offset_account: Some("6400".into()),
         description: "Printing".into(),
         receipt_id: None,
         attachment_id: None,
         sign_off: owner(),
+        ..Default::default()
     }
 }
 
@@ -60,6 +61,7 @@ fn payment(id: &str, cents: i64) -> PayBillRequest {
         pay_from_account: "1100".into(),
         reference: id.into(),
         sign_off: owner(),
+        ..Default::default()
     }
 }
 
@@ -540,7 +542,7 @@ fn a_bill_settles_the_procurement_receipt_its_buyer_can_see() {
 
     let bill = record_vendor_bill(
         &ws,
-        serde_json::from_value::<RecordBillV2Request>(serde_json::json!({
+        serde_json::from_value::<RecordBillRequest>(serde_json::json!({
             "bill_id": "INV-7731", "date": "2026-06-05", "vendor_id": "V-BOARDS", "vendor_name": "",
             "receipt_id": "GR-PO-1",
             "lines": [{"account_code": "2110", "amount": "1485.00"}],
@@ -564,7 +566,7 @@ fn a_bill_settles_the_procurement_receipt_its_buyer_can_see() {
 
     let unseen = record_vendor_bill(
         &ws,
-        serde_json::from_value::<RecordBillV2Request>(serde_json::json!({
+        serde_json::from_value::<RecordBillRequest>(serde_json::json!({
             "bill_id": "INV-7732", "date": "2026-06-05", "vendor_id": "V-BOARDS",
             "receipt_id": "GR-PO-9", "amount": "10.00", "sign_off": owner()
         }))
@@ -599,9 +601,10 @@ fn ag_farm_default_bill_expense_resolves_to_farm_supplies_never_6320_checkoff() 
             receipt_id: None,
             offset_account: None,
             description: "Baling twine & fencing staples".into(),
-            amount: dec("415.00"),
+            amount: Some(dec("415.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -662,7 +665,7 @@ fn eur_final_receipt_match_creates_zero_fictitious_profit_and_isolates_fx_varian
 
     record_vendor_bill(
         &ws,
-        serde_json::from_value::<RecordBillV2Request>(serde_json::json!({
+        serde_json::from_value::<RecordBillRequest>(serde_json::json!({
             "bill_id": "BILL-EUR-1", "date": "2026-01-15", "vendor_id": "V-VALVE",
             "vendor_name": "Euro Valve GmbH", "receipt_id": "GR-EUR-1",
             "currency": "EUR", "fx_rate_to_functional": "1.20",
@@ -720,7 +723,7 @@ fn eur_final_receipt_match_creates_zero_fictitious_profit_and_isolates_fx_varian
     .unwrap();
     record_vendor_bill(
         &ws,
-        serde_json::from_value::<RecordBillV2Request>(serde_json::json!({
+        serde_json::from_value::<RecordBillRequest>(serde_json::json!({
             "bill_id": "BILL-EUR-2", "date": "2026-01-20", "vendor_id": "V-VALVE",
             "vendor_name": "Euro Valve GmbH", "receipt_id": "GR-EUR-2",
             "currency": "EUR", "fx_rate_to_functional": "1.25",

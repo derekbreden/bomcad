@@ -994,6 +994,8 @@ components:
           type: string
         expected_date:
           type: string
+        fx_rate_to_functional:
+          type: string
         order_date:
           type: string
         requisition_ids:

@@ -54,10 +54,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{
-    JobQuoteCostModel, JobQuoteCostModelV2, SalesOrder, SalesOrderLine,
-    evaluate_qty_break_matrix, evaluate_qty_break_matrix_v2,
-};
+use crate::{JobQuoteCostModel, SalesOrder, SalesOrderLine, evaluate_qty_break_matrix};
 
 use super::{
     PERMS_CREATE_QUOTE, PERMS_WRITE_OR_CANCEL_SALES, SalesOrdersCaller, SalesOrdersError,
@@ -135,13 +132,13 @@ pub struct QuotePdfQuery {
     pub company: Option<String>,
 }
 
-/// Evaluates mutually exclusive quantity-break tiers (e.g. Qty 1 / 5 / 10 / 25) using either
-/// the extended cost model (FAI NRE, unattended spindle rates, tooling wear, and multi-step
-/// outside processing) or the standard job cost model without summing across tiers.
+/// Evaluates mutually exclusive quantity-break tiers (e.g. Qty 1 / 5 / 10 / 25) using the
+/// job-shop cost model (setup, FAI NRE, unattended spindle rates, tooling wear, and outside
+/// processing) without summing across tiers.
 pub fn evaluate_quote_matrix(
     db: &TenantDb,
     caller: SalesOrdersCaller<'_>,
-    mut payload: Value,
+    payload: Value,
 ) -> SalesOrdersResult<SalesOrdersOutcome> {
     let lc = caller.as_ledger_caller();
     let req_co = payload
@@ -157,50 +154,9 @@ pub fn evaluate_quote_matrix(
         .filter(|q| !q.is_empty())
         .unwrap_or_else(default_qty_breaks);
 
-    let use_extended_model = payload.as_object().is_some_and(|obj| {
-        obj.contains_key("outside_process_min_lot_charge")
-            || obj.contains_key("material_scrap_factor")
-            || obj.contains_key("fai_nre_flat")
-            || obj.contains_key("unattended_spindle_minutes_per_pc")
-            || obj.contains_key("unattended_spindle_rate_per_hr")
-            || obj.contains_key("tooling_cost_per_part")
-            || obj.contains_key("extra_outside_processes")
-            || obj
-                .get("model_version")
-                .and_then(Value::as_str)
-                .is_some_and(|v| v.eq_ignore_ascii_case("v2"))
-    });
-
-    if use_extended_model {
-        if let Some(obj) = payload.as_object_mut() {
-            if !obj.contains_key("outside_process_min_lot_charge")
-                && let Some(v) = obj.get("outside_process_min_lot").cloned()
-            {
-                obj.insert("outside_process_min_lot_charge".to_string(), v);
-            }
-            if !obj.contains_key("material_scrap_factor") {
-                let pct = obj
-                    .get("scrap_allowance_pct")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<Decimal>().ok())
-                    .unwrap_or(Decimal::ZERO);
-                obj.insert(
-                    "material_scrap_factor".to_string(),
-                    Value::String((pct / Decimal::from(100)).to_string()),
-                );
-            }
-        }
-        let extended_model: JobQuoteCostModelV2 = serde_json::from_value(payload)
-            .map_err(|e| SalesOrdersError::Validation(format!("invalid extended quote cost model payload: {e}")))?;
-        let matrix = evaluate_qty_break_matrix_v2(&extended_model, &quantities)?;
-        let value = serde_json::to_value(matrix)
-            .map_err(|e| SalesOrdersError::Internal(format!("serializing quote matrix: {e}")))?;
-        return Ok(SalesOrdersOutcome::ok(value));
-    }
-
-    let basic_model: JobQuoteCostModel = serde_json::from_value(payload)
+    let model: JobQuoteCostModel = serde_json::from_value(payload)
         .map_err(|e| SalesOrdersError::Validation(format!("invalid JobQuoteCostModel payload: {e}")))?;
-    let matrix = evaluate_qty_break_matrix(&basic_model, &quantities)?;
+    let matrix = evaluate_qty_break_matrix(&model, &quantities)?;
     let value = serde_json::to_value(matrix)
         .map_err(|e| SalesOrdersError::Internal(format!("serializing quote matrix: {e}")))?;
     Ok(SalesOrdersOutcome::ok(value))

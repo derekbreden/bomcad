@@ -1,11 +1,11 @@
 import Foundation
 
-public struct BooksVaultEntry: Identifiable, Equatable, Hashable, Sendable, Codable {
+public struct BooksCompanyEntry: Identifiable, Equatable, Hashable, Sendable, Codable {
     public var id: String { slug }
     public let slug: String
-    public let summary: BooksVaultSummary?
+    public let summary: BooksCompanySummary?
 
-    public init(slug: String, summary: BooksVaultSummary? = nil) {
+    public init(slug: String, summary: BooksCompanySummary? = nil) {
         self.slug = slug
         self.summary = summary
     }
@@ -26,8 +26,8 @@ public struct BooksVaultEntry: Identifiable, Equatable, Hashable, Sendable, Coda
     }
 }
 
-public struct BooksVaultSummary: Equatable, Hashable, Sendable, Codable {
-    public let meta: BooksVaultMeta?
+public struct BooksCompanySummary: Equatable, Hashable, Sendable, Codable {
+    public let meta: BooksCompanyMeta?
     public let legalName: String?
     public let companyCode: String?
     public let currency: String?
@@ -52,7 +52,7 @@ public struct BooksVaultSummary: Equatable, Hashable, Sendable, Codable {
     }
 }
 
-public struct BooksVaultMeta: Equatable, Hashable, Sendable, Codable {
+public struct BooksCompanyMeta: Equatable, Hashable, Sendable, Codable {
     public let legalName: String?
     public let companyCode: String?
     public let currency: String?
@@ -67,7 +67,7 @@ public struct BooksVaultMeta: Equatable, Hashable, Sendable, Codable {
 /// Request body for `POST /api/tenants/{tenant}/books/op/books.receipts.ingest`.
 /// Preserves owner confirmation (`confirmed: true`) and server-side RBAC sign-off.
 public struct BooksReceiptIngestRequest: Equatable, Sendable, Encodable {
-    public let vault: String
+    public let tenantSlug: String
     public let filename: String
     public let mimeType: String
     public let contentBase64: String?
@@ -76,7 +76,7 @@ public struct BooksReceiptIngestRequest: Equatable, Sendable, Encodable {
     public let confirmed: Bool
 
     public init(
-        vault: String,
+        tenantSlug: String,
         filename: String,
         mimeType: String,
         contentData: Data?,
@@ -84,7 +84,7 @@ public struct BooksReceiptIngestRequest: Equatable, Sendable, Encodable {
         searchStatementAccount: String? = nil,
         confirmed: Bool
     ) {
-        self.vault = vault
+        self.tenantSlug = tenantSlug
         self.filename = WebNavigationPolicy.sanitizeFilename(filename, mimeType: mimeType, fallbackBase: "receipt")
         self.mimeType = mimeType
         self.contentBase64 = contentData?.base64EncodedString()
@@ -96,7 +96,6 @@ public struct BooksReceiptIngestRequest: Equatable, Sendable, Encodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case vault
         case filename
         case mimeType = "mime_type"
         case contentBase64 = "content_base64"

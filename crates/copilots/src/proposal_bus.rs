@@ -30,7 +30,7 @@ use uuid::Uuid;
 use bomcad_books::{
     AccountRole, ActionSignOff, BankSplitLineInput, BatchInvoicingMode, BatchInvoicingRequest,
     BillLineInput, BooksWorkspace, CreateFromLineRequest, CreateInvoiceV3Request,
-    CreateSplitFromLineRequest, InvoiceLineInput, InvoiceLineV2, RecordBillV2Request,
+    CreateSplitFromLineRequest, InvoiceLineInput, RecordBillRequest,
     create_and_match_from_statement, create_customer_invoice,
     create_split_and_match_from_statement, dispatch_json, list_service_customers,
     list_statement_lines, load_accounts_catalog,
@@ -5769,7 +5769,7 @@ fn execute_bus_proposal_internal(
                 }
                 let recorded = record_vendor_bill(
                     ws,
-                    RecordBillV2Request {
+                    RecordBillRequest {
                         bill_id: bill_id.clone(),
                         date: bill_date,
                         due_date: Some(due_date),
@@ -6244,7 +6244,7 @@ fn execute_bus_proposal_internal(
                     preferred_rev.to_string()
                 };
 
-                let mut inv_lines: Vec<InvoiceLineV2> = Vec::new();
+                let mut inv_lines: Vec<InvoiceLineInput> = Vec::new();
                 let mut subtotal = Decimal::ZERO;
                 if !inv.lines.is_empty() {
                     for l in &inv.lines {
@@ -6267,7 +6267,7 @@ fn execute_bus_proposal_internal(
                             base_dims.clone(),
                             l.dimensions.as_ref().and_then(parse_dimensions_value),
                         );
-                        inv_lines.push(InvoiceLineV2 {
+                        inv_lines.push(InvoiceLineInput {
                             part_id: l
                                 .part_id
                                 .clone()
@@ -6310,7 +6310,7 @@ fn execute_bus_proposal_internal(
                         )));
                     }
                     subtotal = ext;
-                    inv_lines.push(InvoiceLineV2 {
+                    inv_lines.push(InvoiceLineInput {
                         part_id: inv.property_id.clone().unwrap_or_default(),
                         description: inv
                             .service_description
@@ -6444,7 +6444,7 @@ fn execute_bus_proposal_internal(
                     };
                     entry.validate_balanced()?;
                     let basic_lines: Vec<InvoiceLineInput> =
-                        inv_lines.iter().map(InvoiceLineV2::to_basic).collect();
+                        inv_lines.iter().map(InvoiceLineInput::to_basic).collect();
                     extra_events.push(EventEnvelope::new(
                         proposal.company.clone(),
                         None,

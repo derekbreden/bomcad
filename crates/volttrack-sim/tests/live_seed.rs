@@ -1,7 +1,7 @@
 //! End-to-end integration tests for [`bomcad_volttrack_sim::seed_volttrack_tenant`]:
 //! proves live SQLite WAL `TenantDb` + `MasterStore` + `StockLedger` + `EventStore` seeding
 //! with zero frozen `state/erp_state.json` files on disk, hydrating cleanly into
-//! `bomcad_mrp::run_mrp_v2` and `bomcad_wire::TenantDbODataProvider`.
+//! `bomcad_mrp::run_mrp` and `bomcad_wire::TenantDbODataProvider`.
 
 use std::fs;
 use std::path::Path;
@@ -16,7 +16,7 @@ use bomcad_master::{
     WorkOrderRecord,
 };
 use bomcad_mrp::{
-    Md04ElementKind, PlannedOrderKind, PlantPartKey, run_fast_multiplant_mrp_v2, run_mrp_v2,
+    Md04ElementKind, PlannedOrderKind, PlantPartKey, run_fast_multiplant_mrp, run_mrp,
     schedule_finite_capacity,
 };
 use bomcad_platform_db::TenantRegistry;
@@ -148,12 +148,12 @@ fn tenant_planning_observes_sales_orders_entered_through_odata() {
         assert_eq!(sum.available, dec(expected_unrestr));
     }
 
-    // 6. Hydrate into `bomcad_mrp::run_mrp_v2` + `run_fast_multiplant_mrp_v2` + APS!
+    // 6. Hydrate into `bomcad_mrp::run_mrp` + `run_fast_multiplant_mrp` + APS!
     let hydrated_before =
         hydrate_volttrack_mrp(db.as_ref(), as_of).expect("hydrate_volttrack_mrp");
-    let mrp_before = run_mrp_v2(&hydrated_before.planning).expect("run_mrp_v2");
+    let mrp_before = run_mrp(&hydrated_before.planning).expect("run_mrp");
     let fast_before =
-        run_fast_multiplant_mrp_v2(&hydrated_before.planning).expect("run_fast_multiplant_mrp_v2");
+        run_fast_multiplant_mrp(&hydrated_before.planning).expect("run_fast_multiplant_mrp");
     assert_eq!(fast_before.planned_orders, mrp_before.planned_orders);
 
     // Check strict multi-plant MD04 stock isolation & SOBSL=40 STO propagation.
@@ -211,7 +211,7 @@ fn tenant_planning_observes_sales_orders_entered_through_odata() {
     assert!(!aps.operations.is_empty());
 
     // 7. Hydrate into live `bomcad_wire::TenantDbODataProvider` AND verify live OData mutation
-    //    flows immediately back into `SalesOrder::replay_from_store` AND `run_mrp_v2`!
+    //    flows immediately back into `SalesOrder::replay_from_store` AND `run_mrp`!
     let odata = TenantDbODataProvider::new(Arc::clone(&db)).expect("TenantDbODataProvider::new");
     assert_eq!(odata.list_products().expect("A_Product").len(), 16);
     assert_eq!(odata.list_boms().expect("MaterialBOM").len(), 6);
@@ -266,7 +266,7 @@ fn tenant_planning_observes_sales_orders_entered_through_odata() {
     // Re-hydrate MRP directly from TenantDb: the 5-unit OData SO increases US-01 planned Make qty by +5!
     let hydrated_after =
         hydrate_volttrack_mrp(db.as_ref(), as_of).expect("re-hydrate after OData SO");
-    let mrp_after = run_mrp_v2(&hydrated_after.planning).expect("run_mrp_v2 after OData SO");
+    let mrp_after = run_mrp(&hydrated_after.planning).expect("run_mrp after OData SO");
     let after_mcr600_planned: Decimal = mrp_after
         .planned_orders
         .iter()
@@ -276,6 +276,6 @@ fn tenant_planning_observes_sales_orders_entered_through_odata() {
     assert_eq!(
         after_mcr600_planned,
         baseline_mcr600_planned + dec("5"),
-        "live OData POST A_SalesOrder must propagate immediately into run_mrp_v2 planned orders!"
+        "live OData POST A_SalesOrder must propagate immediately into run_mrp planned orders!"
     );
 }

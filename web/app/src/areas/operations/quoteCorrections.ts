@@ -10,19 +10,13 @@ export type Correction = {
   original: IssueRecord;
   latest: IssueRecord;
   draft?: QuoteStudy;
-  replacement?: UnifiedQuoteRow;
 };
-
-export function follows(quote: UnifiedQuoteRow) {
-  const id = quote.lines[0]?.configuration_json?.replaces_quote_id;
-  return typeof id === "string" ? id : undefined;
-}
 
 function correctionText(line: string, before: string, after: string) {
   return line.replace("Proposed revision " + before + " ·", "Proposed revision " + after + " ·");
 }
 
-export function quoteCorrection(quote: UnifiedQuoteRow, tickets: IssueRecord[], quotes: UnifiedQuoteRow[]): Correction | undefined {
+export function quoteCorrection(quote: UnifiedQuoteRow, tickets: IssueRecord[]): Correction | undefined {
   const study = studyOf(quote);
   if (!study || quote.convertedSoId || quote.status === "superseded") return;
   const original = tickets.find(i => (!study.ticketId || i.key === study.ticketId) && reviewMatches(i, study));
@@ -42,13 +36,11 @@ export function quoteCorrection(quote: UnifiedQuoteRow, tickets: IssueRecord[], 
     latest = next;
   }
   const changed = reviewedStudy(latest)!;
-  const replacement = quotes.find(q => q.customerId === quote.customerId && follows(q) === quote.id &&
-    studyOf(q)?.ticketId === latest.key && reviewMatches(latest, studyOf(q)!));
-  const draft = !replacement && latest !== original && approvedChange(latest, changed) ? {
+  const draft = latest !== original && approvedChange(latest, changed) ? {
     ...changed, ticketId: latest.key, targetMargin: study.targetMargin, unitPrice: quote.lines[0].unit_price,
     description: correctionText(quote.lines[0].description, study.toRevision, changed.toRevision),
   } : undefined;
-  return { original, latest, replacement, draft };
+  return { original, latest, draft };
 }
 
 export function useQuoteCorrections(tenant: string, company: string, quotes: UnifiedQuoteRow[], enabled: boolean) {
@@ -65,7 +57,7 @@ export function useQuoteCorrections(tenant: string, company: string, quotes: Uni
   for (const q of open) {
     const result = results[parts.indexOf(studyOf(q)!.partId)];
     if (!result.data || result.error) continue;
-    const correction = quoteCorrection(q, result.data, quotes);
+    const correction = quoteCorrection(q, result.data);
     if (correction) changes.set(q.id, correction);
   }
   return changes;
@@ -77,7 +69,7 @@ export async function checkCorrection(tenant: string, original: UnifiedQuoteRow,
     throw Error("Reopen this quote in the original company.");
   }
   const tickets = await assemblyReviews(tenant, study.partId);
-  const current = quoteCorrection(original, tickets, []);
+  const current = quoteCorrection(original, tickets);
   const decision = current?.draft?.ticketId === study.ticketId && await reviewForStudy(tenant, study, tickets);
   if (!decision || !approvedChange(decision.issue, study)) {
     throw Error("The engineering decision changed. Reopen the original quote to check the revision.");

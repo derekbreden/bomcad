@@ -120,12 +120,12 @@ public struct AreaCapabilities: Equatable, Sendable {
         return visibleAreas.first ?? .operations
     }
 
-    /// Render a Books company switcher chevron ONLY when more than one vault/company exists.
-    public static func canSwitchBooksCompany(vaultCount: Int) -> Bool {
-        vaultCount > 1
+    /// Render a Books company switcher chevron only when more than one company exists.
+    public static func canSwitchBooksCompany(companyCount: Int) -> Bool {
+        companyCount > 1
     }
 
-    /// Render an Operations company filter switcher ONLY when more than one company exists.
+    /// Render an Operations company filter switcher only when more than one company exists.
     public static func canSwitchOperationsCompany(companyCount: Int) -> Bool {
         companyCount > 1
     }

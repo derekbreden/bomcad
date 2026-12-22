@@ -7,8 +7,8 @@ use tempfile::TempDir;
 use bomcad_erp_core::*;
 use bomcad_platform_db::TenantDb;
 
-struct DummyUpcasterV1ToV2;
-impl EventUpcaster for DummyUpcasterV1ToV2 {
+struct DummyUpcaster;
+impl EventUpcaster for DummyUpcaster {
     fn event_type(&self) -> &str {
         "stock.received"
     }
@@ -151,7 +151,7 @@ fn jsonl_sqlite_sharding_git_rebuild_and_upcast() {
     // Delete SQLite index (simulating fresh git clone) and reopen with upcaster
     std::fs::remove_file(dir.path().join(".bomcad/ledger.sqlite")).unwrap();
     let mut reg = UpcasterRegistry::new();
-    reg.register(DummyUpcasterV1ToV2);
+    reg.register(DummyUpcaster);
     let reopened = JsonlSqliteStore::open_with_upcasters(dir.path(), reg).unwrap();
     let events = reopened.query(&EventFilter::default()).unwrap();
     assert_eq!(events.len(), 2);

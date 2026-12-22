@@ -28,43 +28,81 @@ use crate::order::{SalesOrder, SalesOrderLine, SalesOrderStatus};
 const MINUTES_PER_HOUR: i64 = 60;
 const SHOP_HOURS_PER_DAY: i64 = 8;
 
+/// One additional outside-processing vendor step (e.g., heat-treat, Type III hard anodize,
+/// passivate, NDT) with its own minimum lot floor and per-piece rate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutsideProcessStep {
+    pub name: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub min_lot_charge: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub per_pc_rate: Decimal,
+    #[serde(default)]
+    pub lead_days: u32,
+}
+
 /// Parametric job-shop cost model for quoting a machined/fabricated part across quantity breaks.
+///
+/// Covers dedicated setup rate, unattended/lights-out spindle rate, consumable carbide tooling cost
+/// per part, outside-process minimum lot floors (primary + multi-step), explicit material scrap
+/// factor, and AS9102 FAI NRE.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobQuoteCostModel {
     pub part_id: PartId,
     pub revision: Revision,
-    /// Raw material cost per piece including bar-stock saw kerf / bar-end drop.
+    #[serde(default = "default_usd")]
+    pub currency: Currency,
+    /// Raw material cost per piece including bar-stock saw kerf / drop.
     #[serde(with = "rust_decimal::serde::str")]
     pub material_per_pc_with_kerf: Decimal,
-    /// Fixed machine setup hours per production lot.
+    /// Fixed machine setup hours per lot.
     #[serde(with = "rust_decimal::serde::str")]
     pub setup_hours: Decimal,
-    /// Fully burdened setup labor & machine rate per hour.
+    /// Dedicated setup programmer/technician hourly rate.
     #[serde(with = "rust_decimal::serde::str")]
     pub setup_rate_per_hr: Decimal,
-    /// Flat one-time CAM programming / fixturing NRE cost.
+    /// Flat one-time CAM programming / soft-jaw fixturing NRE cost.
     #[serde(with = "rust_decimal::serde::str")]
     pub cam_nre_flat: Decimal,
-    /// Spindle / cycle time in minutes per piece.
+    /// Optional AS9102 First Article Inspection / CMM programming flat NRE cost.
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub fai_nre_flat: Decimal,
+    /// Attended machining cycle minutes per piece.
     #[serde(with = "rust_decimal::serde::str")]
     pub cycle_minutes_per_pc: Decimal,
-    /// Machine run rate per hour.
+    /// Attended machine + operator run rate per hour.
     #[serde(with = "rust_decimal::serde::str")]
     pub machine_rate_per_hr: Decimal,
-    /// Outside process (anodize, heat treat, passivate) minimum lot charge.
+    /// Lights-out / unattended spindle minutes per piece (e.g. bar-feeder or pallet pool).
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub unattended_spindle_minutes_per_pc: Decimal,
+    /// Lights-out / unattended spindle hourly rate (machine overhead without dedicated operator).
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub unattended_spindle_rate_per_hr: Decimal,
+    /// Consumable tooling / carbide insert wear cost per piece.
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub tooling_cost_per_part: Decimal,
+    /// Primary outside process minimum lot charge (e.g. `$150` anodize min lot).
     #[serde(with = "rust_decimal::serde::str")]
-    pub outside_process_min_lot: Decimal,
-    /// Outside process per-piece rate (lot charge is `max(min_lot, N * per_pc)`).
+    pub outside_process_min_lot_charge: Decimal,
+    /// Primary outside process per-piece rate.
     #[serde(with = "rust_decimal::serde::str")]
     pub outside_process_per_pc: Decimal,
-    /// Scrap allowance percentage points in `[0, 100)` (e.g. `5` = 5%).
+    /// Optional additional outside-process steps (e.g. heat-treat + passivate).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_outside_processes: Vec<OutsideProcessStep>,
+    /// Fractional scrap factor in `[0, 1)` (e.g., `0.05` = 5% scrap/yield allowance).
     #[serde(with = "rust_decimal::serde::str")]
-    pub scrap_allowance_pct: Decimal,
-    /// Target gross margin percentage points in `[0, 100)` (e.g. `35` = 35% gross margin).
+    pub material_scrap_factor: Decimal,
+    /// Target gross margin percentage points in `[0, 100)` (e.g., `35` = 35%).
     #[serde(with = "rust_decimal::serde::str")]
     pub target_margin_pct: Decimal,
-    /// Base lead time in calendar/business days (material procurement + outside process turnaround).
+    /// Base lead time in business/calendar days.
     pub lead_days_base: u32,
+}
+
+fn default_usd() -> Currency {
+    Currency::USD
 }
 
 impl JobQuoteCostModel {
@@ -80,30 +118,52 @@ impl JobQuoteCostModel {
                 "JobQuoteCostModel.revision must not be empty".into(),
             ));
         }
-        let non_negative_fields = [
+        let non_neg = [
             ("material_per_pc_with_kerf", self.material_per_pc_with_kerf),
             ("setup_hours", self.setup_hours),
             ("setup_rate_per_hr", self.setup_rate_per_hr),
             ("cam_nre_flat", self.cam_nre_flat),
+            ("fai_nre_flat", self.fai_nre_flat),
             ("cycle_minutes_per_pc", self.cycle_minutes_per_pc),
             ("machine_rate_per_hr", self.machine_rate_per_hr),
-            ("outside_process_min_lot", self.outside_process_min_lot),
+            (
+                "unattended_spindle_minutes_per_pc",
+                self.unattended_spindle_minutes_per_pc,
+            ),
+            (
+                "unattended_spindle_rate_per_hr",
+                self.unattended_spindle_rate_per_hr,
+            ),
+            ("tooling_cost_per_part", self.tooling_cost_per_part),
+            (
+                "outside_process_min_lot_charge",
+                self.outside_process_min_lot_charge,
+            ),
             ("outside_process_per_pc", self.outside_process_per_pc),
         ];
-        for (name, val) in non_negative_fields {
+        for (name, val) in non_neg {
             if val < Decimal::ZERO {
                 return Err(ErpError::Validation(format!(
                     "JobQuoteCostModel.{name} cannot be negative, got {val}"
                 )));
             }
         }
-        let hundred = Decimal::from(100);
-        if self.scrap_allowance_pct < Decimal::ZERO || self.scrap_allowance_pct >= hundred {
+        for step in &self.extra_outside_processes {
+            if step.min_lot_charge < Decimal::ZERO || step.per_pc_rate < Decimal::ZERO {
+                return Err(ErpError::Validation(format!(
+                    "outside process step '{}' charges cannot be negative",
+                    step.name
+                )));
+            }
+        }
+        if self.material_scrap_factor < Decimal::ZERO || self.material_scrap_factor >= Decimal::ONE
+        {
             return Err(ErpError::Validation(format!(
-                "JobQuoteCostModel.scrap_allowance_pct must be in [0, 100), got {}",
-                self.scrap_allowance_pct
+                "JobQuoteCostModel.material_scrap_factor must be in [0, 1), got {}",
+                self.material_scrap_factor
             )));
         }
+        let hundred = Decimal::from(100);
         if self.target_margin_pct < Decimal::ZERO || self.target_margin_pct >= hundred {
             return Err(ErpError::Validation(format!(
                 "JobQuoteCostModel.target_margin_pct must be in [0, 100), got {}",
@@ -114,75 +174,63 @@ impl JobQuoteCostModel {
     }
 }
 
-/// Independently evaluated pricing and cost breakdown for a single mutually exclusive quantity tier.
+/// Independently evaluated pricing and detailed cost breakdown for one mutually exclusive tier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QtyBreakTier {
     pub qty: u32,
-    /// Fixed setup + CAM NRE cost for this lot (`setup_hours * setup_rate_per_hr + cam_nre_flat`).
     #[serde(with = "rust_decimal::serde::str")]
     pub nre_cost_total: Decimal,
-    /// Amortized setup + CAM NRE cost per piece (`nre_cost_total / qty`).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub fai_nre_cost: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub setup_and_nre_cost_per_pc: Decimal,
-    /// Direct material cost per piece (with kerf).
     #[serde(with = "rust_decimal::serde::str")]
     pub material_cost_per_pc: Decimal,
-    /// Machining run cost per piece (`(cycle_minutes_per_pc / 60) * machine_rate_per_hr`).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub attended_machining_cost_per_pc: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unattended_spindle_cost_per_pc: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub machining_cost_per_pc: Decimal,
-    /// Total outside process lot charge (`max(outside_process_min_lot, qty * outside_process_per_pc)`).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub tooling_cost_per_pc: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub outside_process_lot_total: Decimal,
-    /// Effective outside process cost per piece (`outside_process_lot_total / qty`).
     #[serde(with = "rust_decimal::serde::str")]
     pub outside_process_cost_per_pc: Decimal,
-    /// Scrap allowance cost per piece applied to variable production costs.
     #[serde(with = "rust_decimal::serde::str")]
     pub scrap_cost_per_pc: Decimal,
-    /// Variable production cost per piece (material + machining + outside process + scrap).
     #[serde(with = "rust_decimal::serde::str")]
     pub variable_unit_cost: Decimal,
-    /// Full amortized all-in unit cost (`variable_unit_cost + setup_and_nre_cost_per_pc`), 4dp.
     #[serde(with = "rust_decimal::serde::str")]
     pub unit_cost: Decimal,
-    /// Total lot cost (`production_lot_cost + nre_cost_total`), 2dp.
     #[serde(with = "rust_decimal::serde::str")]
     pub total_cost: Decimal,
-    /// Priced production unit price (excluding NRE, booked to GL `4000` on award), 2dp.
     #[serde(with = "rust_decimal::serde::str")]
     pub production_unit_price: Decimal,
-    /// Extended production line total (`production_unit_price * qty`, GL `4000`), 2dp.
     #[serde(with = "rust_decimal::serde::str")]
     pub production_line_total: Decimal,
-    /// Separate priced NRE setup & CAM line total (booked to GL `4300` on award), 2dp.
     #[serde(with = "rust_decimal::serde::str")]
     pub nre_charge_total: Decimal,
-    /// All-in effective unit price (`tier_total / qty`) for cross-tier quote comparison, 2dp.
     #[serde(with = "rust_decimal::serde::str")]
     pub unit_price: Decimal,
-    /// Exact total price for THIS tier option alone (`production_line_total + nre_charge_total`), 2dp.
     #[serde(with = "rust_decimal::serde::str")]
     pub tier_total: Decimal,
-    /// Realized gross margin percentage `((tier_total - total_cost) / tier_total) * 100`, 2dp.
     #[serde(with = "rust_decimal::serde::str")]
     pub gross_margin_pct: Decimal,
-    /// Estimated lead time in days for this lot size.
     pub lead_days: u32,
 }
 
-/// Complete multi-quantity RFQ quote matrix where every tier is a **mutually exclusive option**.
+/// Complete multi-quantity RFQ quote matrix where every tier is a mutually exclusive option.
 ///
-/// By construction, this struct contains NO combined cross-tier total so mutually exclusive
-/// quantity breaks can never be summed into a bogus quote total.
+/// Contains no combined cross-tier total so mutually exclusive quantity breaks cannot be summed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QtyBreakQuoteMatrix {
     pub part_id: PartId,
     pub revision: Revision,
     pub currency: Currency,
-    /// Always `true`: tiers are mutually exclusive purchase options and must never be summed.
     pub mutually_exclusive_options: bool,
     pub cost_model: JobQuoteCostModel,
-    /// Ordered ascending by `qty`.
     pub tiers: Vec<QtyBreakTier>,
 }
 
@@ -320,14 +368,9 @@ impl AwardedJobSalesOrder {
     }
 }
 
-/// Evaluates a multi-quantity job-shop RFQ matrix where every tier in `qtys` is priced
-/// **independently as a mutually exclusive option**.
-///
-/// - Fixed setup (`setup_hours * setup_rate_per_hr`) and `cam_nre_flat` amortize over `N`.
-/// - Outside process is priced per lot as `max(outside_process_min_lot, N * outside_process_per_pc)`.
-/// - Scrap allowance (`scrap_allowance_pct`) scales variable production cost (`material + machining + outside`).
-/// - Target gross margin (`target_margin_pct`) computes selling price as `cost / (1 - margin_pct / 100)`.
-/// - Tiers are sorted ascending and NEVER summed together.
+/// Evaluates a multi-quantity CNC/job-shop quote matrix with dedicated setup rate, unattended
+/// lights-out spindle rate, consumable tooling per part, primary + multi-step outside-process
+/// minimum lot floors, material scrap factor, and AS9102 FAI NRE.
 pub fn evaluate_qty_break_matrix(
     model: &JobQuoteCostModel,
     qtys: &[u32],
@@ -336,476 +379,6 @@ pub fn evaluate_qty_break_matrix(
     if qtys.is_empty() {
         return Err(ErpError::Validation(
             "evaluate_qty_break_matrix requires at least one quantity break".into(),
-        ));
-    }
-
-    let mut unique_qtys = BTreeSet::new();
-    for &q in qtys {
-        if q == 0 {
-            return Err(ErpError::Validation(
-                "quantity break tier must be greater than 0".into(),
-            ));
-        }
-        if !unique_qtys.insert(q) {
-            return Err(ErpError::Validation(format!(
-                "duplicate quantity break tier {q}"
-            )));
-        }
-    }
-
-    let hundred = Decimal::from(100);
-    let margin_divisor = (hundred - model.target_margin_pct)
-        .checked_div(hundred)
-        .ok_or_else(|| ErpError::Validation("margin divisor calculation overflow".into()))?;
-    if margin_divisor <= Decimal::ZERO {
-        return Err(ErpError::Validation(
-            "target_margin_pct must be strictly less than 100".into(),
-        ));
-    }
-
-    let setup_cost = model
-        .setup_hours
-        .checked_mul(model.setup_rate_per_hr)
-        .ok_or_else(|| ErpError::Validation("setup cost overflow".into()))?;
-    let nre_cost_total_raw = setup_cost
-        .checked_add(model.cam_nre_flat)
-        .ok_or_else(|| ErpError::Validation("setup + CAM NRE overflow".into()))?;
-
-    let cycle_hours_per_pc = model
-        .cycle_minutes_per_pc
-        .checked_div(Decimal::from(MINUTES_PER_HOUR))
-        .ok_or_else(|| ErpError::Validation("cycle hours per piece overflow".into()))?;
-    let machining_cost_per_pc_raw = cycle_hours_per_pc
-        .checked_mul(model.machine_rate_per_hr)
-        .ok_or_else(|| ErpError::Validation("machining cost per piece overflow".into()))?;
-
-    let scrap_rate = model
-        .scrap_allowance_pct
-        .checked_div(hundred)
-        .ok_or_else(|| ErpError::Validation("scrap rate overflow".into()))?;
-
-    let mut tiers = Vec::with_capacity(unique_qtys.len());
-    for qty in unique_qtys {
-        let qty_dec = Decimal::from(qty);
-
-        let outside_var_total = qty_dec
-            .checked_mul(model.outside_process_per_pc)
-            .ok_or_else(|| ErpError::Validation("outside process variable cost overflow".into()))?;
-        let outside_lot_raw = model.outside_process_min_lot.max(outside_var_total);
-        let outside_per_pc_raw = outside_lot_raw
-            .checked_div(qty_dec)
-            .ok_or_else(|| ErpError::Validation("outside process per-pc division overflow".into()))?;
-
-        let base_var_per_pc = model
-            .material_per_pc_with_kerf
-            .checked_add(machining_cost_per_pc_raw)
-            .and_then(|v| v.checked_add(outside_per_pc_raw))
-            .ok_or_else(|| ErpError::Validation("variable unit cost overflow".into()))?;
-
-        let scrap_per_pc_raw = base_var_per_pc
-            .checked_mul(scrap_rate)
-            .ok_or_else(|| ErpError::Validation("scrap cost overflow".into()))?;
-        let variable_unit_cost_raw = base_var_per_pc
-            .checked_add(scrap_per_pc_raw)
-            .ok_or_else(|| ErpError::Validation("variable cost + scrap overflow".into()))?;
-
-        let setup_nre_per_pc_raw = nre_cost_total_raw
-            .checked_div(qty_dec)
-            .ok_or_else(|| ErpError::Validation("NRE amortization overflow".into()))?;
-
-        let unit_cost_raw = variable_unit_cost_raw
-            .checked_add(setup_nre_per_pc_raw)
-            .ok_or_else(|| ErpError::Validation("unit cost overflow".into()))?;
-
-        let production_lot_cost_raw = variable_unit_cost_raw
-            .checked_mul(qty_dec)
-            .ok_or_else(|| ErpError::Validation("production lot cost overflow".into()))?;
-        let total_cost_raw = production_lot_cost_raw
-            .checked_add(nre_cost_total_raw)
-            .ok_or_else(|| ErpError::Validation("total tier cost overflow".into()))?;
-
-        let production_unit_price_raw = variable_unit_cost_raw
-            .checked_div(margin_divisor)
-            .ok_or_else(|| ErpError::Validation("production unit price margin overflow".into()))?;
-        let production_unit_price = round_dp(production_unit_price_raw, 2);
-        let production_line_total = round_dp(
-            production_unit_price
-                .checked_mul(qty_dec)
-                .ok_or_else(|| ErpError::Validation("production line total overflow".into()))?,
-            2,
-        );
-
-        let nre_charge_total = if nre_cost_total_raw.is_zero() {
-            Decimal::ZERO.round_dp(2)
-        } else {
-            round_dp(
-                nre_cost_total_raw
-                    .checked_div(margin_divisor)
-                    .ok_or_else(|| ErpError::Validation("NRE charge margin overflow".into()))?,
-                2,
-            )
-        };
-
-        let tier_total = production_line_total
-            .checked_add(nre_charge_total)
-            .ok_or_else(|| ErpError::Validation("tier total overflow".into()))?;
-        let unit_price = round_dp(
-            tier_total
-                .checked_div(qty_dec)
-                .ok_or_else(|| ErpError::Validation("effective unit price overflow".into()))?,
-            2,
-        );
-        let total_cost = round_dp(total_cost_raw, 2);
-
-        let gross_margin_pct = if tier_total > Decimal::ZERO {
-            let profit = tier_total - total_cost;
-            let ratio = profit
-                .checked_div(tier_total)
-                .and_then(|r| r.checked_mul(hundred))
-                .ok_or_else(|| ErpError::Validation("gross margin percentage overflow".into()))?;
-            round_dp(ratio, 2)
-        } else {
-            Decimal::ZERO
-        };
-
-        // Shop capacity lead-day scaling: first 8h shift is covered by `lead_days_base`;
-        // additional full/partial 8h shifts increment lead time monotonically with lot size.
-        let run_hours = cycle_hours_per_pc
-            .checked_mul(qty_dec)
-            .ok_or_else(|| ErpError::Validation("total run hours overflow".into()))?;
-        let total_shop_hours = model
-            .setup_hours
-            .checked_add(run_hours)
-            .ok_or_else(|| ErpError::Validation("total shop hours overflow".into()))?;
-        let shop_days_dec = (total_shop_hours / Decimal::from(SHOP_HOURS_PER_DAY)).ceil();
-        let shop_days = shop_days_dec.to_u32().unwrap_or(u32::MAX);
-        let lead_days = model
-            .lead_days_base
-            .saturating_add(shop_days.saturating_sub(1));
-
-        tiers.push(QtyBreakTier {
-            qty,
-            nre_cost_total: round_dp(nre_cost_total_raw, 2),
-            setup_and_nre_cost_per_pc: round_dp(setup_nre_per_pc_raw, 4),
-            material_cost_per_pc: round_dp(model.material_per_pc_with_kerf, 4),
-            machining_cost_per_pc: round_dp(machining_cost_per_pc_raw, 4),
-            outside_process_lot_total: round_dp(outside_lot_raw, 2),
-            outside_process_cost_per_pc: round_dp(outside_per_pc_raw, 4),
-            scrap_cost_per_pc: round_dp(scrap_per_pc_raw, 4),
-            variable_unit_cost: round_dp(variable_unit_cost_raw, 4),
-            unit_cost: round_dp(unit_cost_raw, 4),
-            total_cost,
-            production_unit_price,
-            production_line_total,
-            nre_charge_total,
-            unit_price,
-            tier_total,
-            gross_margin_pct,
-            lead_days,
-        });
-    }
-
-    Ok(QtyBreakQuoteMatrix {
-        part_id: model.part_id.clone(),
-        revision: model.revision.clone(),
-        currency: Currency::USD,
-        mutually_exclusive_options: true,
-        cost_model: model.clone(),
-        tiers,
-    })
-}
-
-/// One additional outside-processing vendor step (e.g., heat-treat, Type III hard anodize,
-/// passivate, NDT) with its own minimum lot floor and per-piece rate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutsideProcessStep {
-    pub name: String,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub min_lot_charge: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub per_pc_rate: Decimal,
-    #[serde(default)]
-    pub lead_days: u32,
-}
-
-/// Job shop costs by operation, including outside processes and quantity breaks.
-///
-/// Adds dedicated setup rate, unattended/lights-out spindle rate, consumable carbide tooling cost
-/// per part, outside-process minimum lot floors (primary + multi-step), explicit material scrap
-/// factor, and AS9102 FAI NRE.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JobQuoteCostModelV2 {
-    pub part_id: PartId,
-    pub revision: Revision,
-    #[serde(default = "default_usd")]
-    pub currency: Currency,
-    /// Raw material cost per piece including bar-stock saw kerf / drop.
-    #[serde(with = "rust_decimal::serde::str")]
-    pub material_per_pc_with_kerf: Decimal,
-    /// Fixed machine setup hours per lot.
-    #[serde(with = "rust_decimal::serde::str")]
-    pub setup_hours: Decimal,
-    /// Dedicated setup programmer/technician hourly rate.
-    #[serde(with = "rust_decimal::serde::str")]
-    pub setup_rate_per_hr: Decimal,
-    /// Flat one-time CAM programming / soft-jaw fixturing NRE cost.
-    #[serde(with = "rust_decimal::serde::str")]
-    pub cam_nre_flat: Decimal,
-    /// Optional AS9102 First Article Inspection / CMM programming flat NRE cost.
-    #[serde(default, with = "rust_decimal::serde::str")]
-    pub fai_nre_flat: Decimal,
-    /// Attended machining cycle minutes per piece.
-    #[serde(with = "rust_decimal::serde::str")]
-    pub cycle_minutes_per_pc: Decimal,
-    /// Attended machine + operator run rate per hour.
-    #[serde(with = "rust_decimal::serde::str")]
-    pub machine_rate_per_hr: Decimal,
-    /// Lights-out / unattended spindle minutes per piece (e.g. bar-feeder or pallet pool).
-    #[serde(default, with = "rust_decimal::serde::str")]
-    pub unattended_spindle_minutes_per_pc: Decimal,
-    /// Lights-out / unattended spindle hourly rate (machine overhead without dedicated operator).
-    #[serde(default, with = "rust_decimal::serde::str")]
-    pub unattended_spindle_rate_per_hr: Decimal,
-    /// Consumable tooling / carbide insert wear cost per piece.
-    #[serde(default, with = "rust_decimal::serde::str")]
-    pub tooling_cost_per_part: Decimal,
-    /// Primary outside process minimum lot charge (e.g. `$150` anodize min lot).
-    #[serde(with = "rust_decimal::serde::str")]
-    pub outside_process_min_lot_charge: Decimal,
-    /// Primary outside process per-piece rate.
-    #[serde(with = "rust_decimal::serde::str")]
-    pub outside_process_per_pc: Decimal,
-    /// Optional additional outside-process steps (e.g. heat-treat + passivate).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extra_outside_processes: Vec<OutsideProcessStep>,
-    /// Fractional scrap factor in `[0, 1)` (e.g., `0.05` = 5% scrap/yield allowance).
-    #[serde(with = "rust_decimal::serde::str")]
-    pub material_scrap_factor: Decimal,
-    /// Target gross margin percentage points in `[0, 100)` (e.g., `35` = 35%).
-    #[serde(with = "rust_decimal::serde::str")]
-    pub target_margin_pct: Decimal,
-    /// Base lead time in business/calendar days.
-    pub lead_days_base: u32,
-}
-
-fn default_usd() -> Currency {
-    Currency::USD
-}
-
-impl From<JobQuoteCostModel> for JobQuoteCostModelV2 {
-    fn from(v1: JobQuoteCostModel) -> Self {
-        Self {
-            part_id: v1.part_id,
-            revision: v1.revision,
-            currency: Currency::USD,
-            material_per_pc_with_kerf: v1.material_per_pc_with_kerf,
-            setup_hours: v1.setup_hours,
-            setup_rate_per_hr: v1.setup_rate_per_hr,
-            cam_nre_flat: v1.cam_nre_flat,
-            fai_nre_flat: Decimal::ZERO,
-            cycle_minutes_per_pc: v1.cycle_minutes_per_pc,
-            machine_rate_per_hr: v1.machine_rate_per_hr,
-            unattended_spindle_minutes_per_pc: Decimal::ZERO,
-            unattended_spindle_rate_per_hr: Decimal::ZERO,
-            tooling_cost_per_part: Decimal::ZERO,
-            outside_process_min_lot_charge: v1.outside_process_min_lot,
-            outside_process_per_pc: v1.outside_process_per_pc,
-            extra_outside_processes: Vec::new(),
-            material_scrap_factor: v1.scrap_allowance_pct / Decimal::from(100),
-            target_margin_pct: v1.target_margin_pct,
-            lead_days_base: v1.lead_days_base,
-        }
-    }
-}
-
-impl JobQuoteCostModelV2 {
-    pub fn validate(&self) -> ErpResult<()> {
-        if self.part_id.as_str().trim().is_empty() {
-            return Err(ErpError::Validation(
-                "JobQuoteCostModelV2.part_id must not be empty".into(),
-            ));
-        }
-        if self.revision.as_str().trim().is_empty() {
-            return Err(ErpError::Validation(
-                "JobQuoteCostModelV2.revision must not be empty".into(),
-            ));
-        }
-        let non_neg = [
-            ("material_per_pc_with_kerf", self.material_per_pc_with_kerf),
-            ("setup_hours", self.setup_hours),
-            ("setup_rate_per_hr", self.setup_rate_per_hr),
-            ("cam_nre_flat", self.cam_nre_flat),
-            ("fai_nre_flat", self.fai_nre_flat),
-            ("cycle_minutes_per_pc", self.cycle_minutes_per_pc),
-            ("machine_rate_per_hr", self.machine_rate_per_hr),
-            ("unattended_spindle_minutes_per_pc", self.unattended_spindle_minutes_per_pc),
-            ("unattended_spindle_rate_per_hr", self.unattended_spindle_rate_per_hr),
-            ("tooling_cost_per_part", self.tooling_cost_per_part),
-            ("outside_process_min_lot_charge", self.outside_process_min_lot_charge),
-            ("outside_process_per_pc", self.outside_process_per_pc),
-        ];
-        for (name, val) in non_neg {
-            if val < Decimal::ZERO {
-                return Err(ErpError::Validation(format!(
-                    "JobQuoteCostModelV2.{name} cannot be negative, got {val}"
-                )));
-            }
-        }
-        for step in &self.extra_outside_processes {
-            if step.min_lot_charge < Decimal::ZERO || step.per_pc_rate < Decimal::ZERO {
-                return Err(ErpError::Validation(format!(
-                    "outside process step '{}' charges cannot be negative",
-                    step.name
-                )));
-            }
-        }
-        if self.material_scrap_factor < Decimal::ZERO || self.material_scrap_factor >= Decimal::ONE {
-            return Err(ErpError::Validation(format!(
-                "JobQuoteCostModelV2.material_scrap_factor must be in [0, 1), got {}",
-                self.material_scrap_factor
-            )));
-        }
-        let hundred = Decimal::from(100);
-        if self.target_margin_pct < Decimal::ZERO || self.target_margin_pct >= hundred {
-            return Err(ErpError::Validation(format!(
-                "JobQuoteCostModelV2.target_margin_pct must be in [0, 100), got {}",
-                self.target_margin_pct
-            )));
-        }
-        Ok(())
-    }
-
-    /// Projects back to a v1 [`JobQuoteCostModel`] summary (useful for v1 award interop).
-    pub fn to_v1_model(&self) -> JobQuoteCostModel {
-        JobQuoteCostModel {
-            part_id: self.part_id.clone(),
-            revision: self.revision.clone(),
-            material_per_pc_with_kerf: self.material_per_pc_with_kerf,
-            setup_hours: self.setup_hours,
-            setup_rate_per_hr: self.setup_rate_per_hr,
-            cam_nre_flat: self.cam_nre_flat + self.fai_nre_flat,
-            cycle_minutes_per_pc: self.cycle_minutes_per_pc + self.unattended_spindle_minutes_per_pc,
-            machine_rate_per_hr: self.machine_rate_per_hr,
-            outside_process_min_lot: self.outside_process_min_lot_charge,
-            outside_process_per_pc: self.outside_process_per_pc,
-            scrap_allowance_pct: self.material_scrap_factor * Decimal::from(100),
-            target_margin_pct: self.target_margin_pct,
-            lead_days_base: self.lead_days_base,
-        }
-    }
-}
-
-/// Independently evaluated V2 pricing and detailed cost breakdown for one mutually exclusive tier.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QtyBreakTierV2 {
-    pub qty: u32,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub nre_cost_total: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub fai_nre_cost: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub setup_and_nre_cost_per_pc: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub material_cost_per_pc: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub attended_machining_cost_per_pc: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub unattended_spindle_cost_per_pc: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub machining_cost_per_pc: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub tooling_cost_per_pc: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub outside_process_lot_total: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub outside_process_cost_per_pc: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub scrap_cost_per_pc: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub variable_unit_cost: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub unit_cost: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub total_cost: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub production_unit_price: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub production_line_total: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub nre_charge_total: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub unit_price: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub tier_total: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub gross_margin_pct: Decimal,
-    pub lead_days: u32,
-}
-
-impl QtyBreakTierV2 {
-    pub fn to_v1_tier(&self) -> QtyBreakTier {
-        QtyBreakTier {
-            qty: self.qty,
-            nre_cost_total: self.nre_cost_total,
-            setup_and_nre_cost_per_pc: self.setup_and_nre_cost_per_pc,
-            material_cost_per_pc: self.material_cost_per_pc,
-            machining_cost_per_pc: self.machining_cost_per_pc,
-            outside_process_lot_total: self.outside_process_lot_total,
-            outside_process_cost_per_pc: self.outside_process_cost_per_pc,
-            scrap_cost_per_pc: self.scrap_cost_per_pc,
-            variable_unit_cost: self.variable_unit_cost,
-            unit_cost: self.unit_cost,
-            total_cost: self.total_cost,
-            production_unit_price: self.production_unit_price,
-            production_line_total: self.production_line_total,
-            nre_charge_total: self.nre_charge_total,
-            unit_price: self.unit_price,
-            tier_total: self.tier_total,
-            gross_margin_pct: self.gross_margin_pct,
-            lead_days: self.lead_days,
-        }
-    }
-}
-
-/// Complete V2 multi-quantity RFQ quote matrix where every tier is a mutually exclusive option.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QtyBreakQuoteMatrixV2 {
-    pub part_id: PartId,
-    pub revision: Revision,
-    pub currency: Currency,
-    pub mutually_exclusive_options: bool,
-    pub cost_model: JobQuoteCostModelV2,
-    pub tiers: Vec<QtyBreakTierV2>,
-}
-
-impl QtyBreakQuoteMatrixV2 {
-    pub fn tier_for_qty(&self, qty: u32) -> Option<&QtyBreakTierV2> {
-        self.tiers.iter().find(|t| t.qty == qty)
-    }
-
-    pub fn to_v1_matrix(&self) -> QtyBreakQuoteMatrix {
-        QtyBreakQuoteMatrix {
-            part_id: self.part_id.clone(),
-            revision: self.revision.clone(),
-            currency: self.currency,
-            mutually_exclusive_options: true,
-            cost_model: self.cost_model.to_v1_model(),
-            tiers: self.tiers.iter().map(QtyBreakTierV2::to_v1_tier).collect(),
-        }
-    }
-}
-
-/// Evaluates a V2 multi-quantity CNC/job-shop quote matrix with dedicated setup rate, unattended
-/// lights-out spindle rate, consumable tooling per part, primary + multi-step outside-process
-/// minimum lot floors, material scrap factor, and AS9102 FAI NRE.
-pub fn evaluate_qty_break_matrix_v2(
-    model: &JobQuoteCostModelV2,
-    qtys: &[u32],
-) -> ErpResult<QtyBreakQuoteMatrixV2> {
-    model.validate()?;
-    if qtys.is_empty() {
-        return Err(ErpError::Validation(
-            "evaluate_qty_break_matrix_v2 requires at least one quantity break".into(),
         ));
     }
 
@@ -920,7 +493,9 @@ pub fn evaluate_qty_break_matrix_v2(
         let production_unit_price = round_dp(
             variable_unit_cost_raw
                 .checked_div(margin_divisor)
-                .ok_or_else(|| ErpError::Validation("production unit price margin overflow".into()))?,
+                .ok_or_else(|| {
+                    ErpError::Validation("production unit price margin overflow".into())
+                })?,
             dp,
         );
         let production_line_total = round_dp(
@@ -977,7 +552,7 @@ pub fn evaluate_qty_break_matrix_v2(
             .saturating_add(extra_op_lead_days)
             .saturating_add(shop_days.saturating_sub(1));
 
-        tiers.push(QtyBreakTierV2 {
+        tiers.push(QtyBreakTier {
             qty,
             nre_cost_total: round_dp(nre_cost_total_raw, dp),
             fai_nre_cost: round_dp(model.fai_nre_flat, dp),
@@ -1003,7 +578,7 @@ pub fn evaluate_qty_break_matrix_v2(
         });
     }
 
-    Ok(QtyBreakQuoteMatrixV2 {
+    Ok(QtyBreakQuoteMatrix {
         part_id: model.part_id.clone(),
         revision: model.revision.clone(),
         currency: model.currency,
@@ -1223,15 +798,21 @@ mod tests {
         JobQuoteCostModel {
             part_id: PartId::new("BRKT-6061-042"),
             revision: Revision::new("C"),
+            currency: Currency::USD,
             material_per_pc_with_kerf: d("18.50"),
             setup_hours: d("2.5"),
             setup_rate_per_hr: d("95.00"),
             cam_nre_flat: d("175.00"),
+            fai_nre_flat: Decimal::ZERO,
             cycle_minutes_per_pc: d("12"),
             machine_rate_per_hr: d("110.00"),
-            outside_process_min_lot: d("150.00"),
+            unattended_spindle_minutes_per_pc: Decimal::ZERO,
+            unattended_spindle_rate_per_hr: Decimal::ZERO,
+            tooling_cost_per_part: Decimal::ZERO,
+            outside_process_min_lot_charge: d("150.00"),
             outside_process_per_pc: d("8.50"),
-            scrap_allowance_pct: d("5"),
+            extra_outside_processes: Vec::new(),
+            material_scrap_factor: d("0.05"),
             target_margin_pct: d("35"),
             lead_days_base: 10,
         }
@@ -1326,7 +907,7 @@ mod tests {
         assert!(awarded.bill_to.contains("Wichita"));
         assert!(awarded.ship_to.contains("Dock B"));
 
-        // SalesOrder subtotal equals ONLY the selected Qty 25 tier total (never summed across tiers!)
+        // SalesOrder subtotal equals only the selected Qty 25 tier total
         assert_eq!(awarded.sales_order.subtotal, t25.tier_total);
         assert_eq!(awarded.sales_order.lines.len(), 2);
 
@@ -1419,15 +1000,8 @@ mod tests {
     }
 
     #[test]
-    fn job_quote_cost_model_v2_supports_unattended_spindle_tooling_min_lot_and_v1_parity() {
-        let v1 = owen_bracket_model();
-        let m1 = evaluate_qty_break_matrix(&v1, &[1, 10, 50]).unwrap();
-        let v2_from_v1 = JobQuoteCostModelV2::from(v1.clone());
-        let m2_from_v1 = evaluate_qty_break_matrix_v2(&v2_from_v1, &[1, 10, 50]).unwrap();
-        assert_eq!(m2_from_v1.to_v1_matrix().tiers, m1.tiers);
-
-        // Now add unattended lights-out spindle time, carbide tooling/part, FAI NRE, and a 2nd outside op.
-        let mut rich = v2_from_v1;
+    fn job_quote_cost_model_supports_unattended_spindle_tooling_min_lot_and_extra_ops() {
+        let mut rich = owen_bracket_model();
         rich.unattended_spindle_minutes_per_pc = d("30");
         rich.unattended_spindle_rate_per_hr = d("40.00"); // $20/pc unattended spindle
         rich.tooling_cost_per_part = d("4.50");
@@ -1439,7 +1013,7 @@ mod tests {
             lead_days: 3,
         });
 
-        let m_rich = evaluate_qty_break_matrix_v2(&rich, &[1, 10, 100]).unwrap();
+        let m_rich = evaluate_qty_break_matrix(&rich, &[1, 10, 100]).unwrap();
         let t1 = m_rich.tier_for_qty(1).unwrap();
         let t100 = m_rich.tier_for_qty(100).unwrap();
         assert_eq!(t1.unattended_spindle_cost_per_pc, d("20.0000"));

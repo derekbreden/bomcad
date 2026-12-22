@@ -3207,17 +3207,17 @@ fn rt2_pdf_prev_xref_chain_and_filter_pipeline_validation() {
 
     // 1. Incremental update with /Prev xref chain: revision 1 embeds v1 XML, revision 2 overrides
     //    object 3 with v2 XML while inheriting all PDF/A-3b fonts, ICC, XMP, and Catalog from rev 1!
-    let v1_xml = b"<Invoice>revision-1-old</Invoice>";
-    let v2_xml = b"<Invoice>revision-2-authoritative</Invoice>";
+    let rev1_xml = b"<Invoice>revision-1-old</Invoice>";
+    let rev2_xml = b"<Invoice>revision-2-authoritative</Invoice>";
 
     let mut objs: Vec<Vec<u8>> = vec![Vec::new(); 3];
     objs[1] = b"<< /Type /Filespec /F (factur-x.xml) /UF (factur-x.xml) /AFRelationship /Alternative /EF << /F 3 0 R /UF 3 0 R >> >>".to_vec();
     let mut ef1 = format!(
         "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
-        v1_xml.len()
+        rev1_xml.len()
     )
     .into_bytes();
-    ef1.extend_from_slice(v1_xml);
+    ef1.extend_from_slice(rev1_xml);
     ef1.extend_from_slice(b"\nendstream");
     objs[2] = ef1;
     let (pages_id, oi_id, xmp_id) = append_synthetic_pdfa3_scaffolding(&mut objs, "factur-x.xml");
@@ -3255,11 +3255,11 @@ fn rt2_pdf_prev_xref_chain_and_filter_pipeline_validation() {
     inc_pdf.extend_from_slice(
         format!(
             "3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
-            v2_xml.len()
+            rev2_xml.len()
         )
         .as_bytes(),
     );
-    inc_pdf.extend_from_slice(v2_xml);
+    inc_pdf.extend_from_slice(rev2_xml);
     inc_pdf.extend_from_slice(b"\nendstream\nendobj\n");
     let rev2_xref_off = inc_pdf.len();
     inc_pdf.extend_from_slice(
@@ -3273,7 +3273,7 @@ fn rt2_pdf_prev_xref_chain_and_filter_pipeline_validation() {
     let (fname, extracted) = verify_pdfa3_facturx_container(&inc_pdf)
         .expect("incremental /Prev xref PDF/A-3b must merge older objects and prefer rev 2 overrides");
     assert_eq!(fname, "factur-x.xml");
-    assert_eq!(extracted, v2_xml);
+    assert_eq!(extracted, rev2_xml);
 
     // 2. Cyclic /Prev xref chain pointing to itself must return Err cleanly (no infinite loop).
     let mut cyclic_prev = b"%PDF-1.7\n".to_vec();
@@ -3581,7 +3581,7 @@ fn rt2_p0_01_pdf_dictionary_parser_blocks_comment_hex_escape_and_name_value_bypa
     // 4. Incremental trailer using hex-escaped `/Pr#65v %c\n <offset>` still resolves cleanly!
     {
         let (objs, _, _, _, _) = make_base();
-        let v2_xml = b"<?xml version=\"1.0\"?><CrossIndustryInvoice>prev-hex-ok</CrossIndustryInvoice>";
+        let rev2_xml = b"<?xml version=\"1.0\"?><CrossIndustryInvoice>prev-hex-ok</CrossIndustryInvoice>";
         let mut inc_pdf = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
         let mut rev1_offsets = Vec::with_capacity(objs.len());
         for (idx, body) in objs.iter().enumerate() {
@@ -3609,11 +3609,11 @@ fn rt2_p0_01_pdf_dictionary_parser_blocks_comment_hex_escape_and_name_value_bypa
         inc_pdf.extend_from_slice(
             format!(
                 "3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
-                v2_xml.len()
+                rev2_xml.len()
             )
             .as_bytes(),
         );
-        inc_pdf.extend_from_slice(v2_xml);
+        inc_pdf.extend_from_slice(rev2_xml);
         inc_pdf.extend_from_slice(b"\nendstream\nendobj\n");
         let rev2_xref = inc_pdf.len();
         inc_pdf.extend_from_slice(
@@ -3627,7 +3627,7 @@ fn rt2_p0_01_pdf_dictionary_parser_blocks_comment_hex_escape_and_name_value_bypa
         let (fname, extracted) = verify_pdfa3_facturx_container(&inc_pdf)
             .expect("hex-escaped `/Pr#65v` with comment and decoy `/X /Prev` must resolve");
         assert_eq!(fname, "factur-x.xml");
-        assert_eq!(extracted, v2_xml);
+        assert_eq!(extracted, rev2_xml);
     }
 }
 
@@ -4430,17 +4430,17 @@ fn rt3_p1_01_signed_plus_and_malformed_predictor_params_size_prev() {
             )
             .as_bytes(),
         );
-        // Append rev2 overriding obj 3 with uncompressed v2 XML and `/Prev +<rev1_xref>`!
-        let xml_v2 = b"<?xml version=\"1.0\"?><CrossIndustryInvoice>prev-plus</CrossIndustryInvoice>";
+        // Append rev2 overriding obj 3 with uncompressed rev2 XML and `/Prev +<rev1_xref>`
+        let xml_rev2 = b"<?xml version=\"1.0\"?><CrossIndustryInvoice>prev-plus</CrossIndustryInvoice>";
         let rev2_obj3 = rev1.len();
         rev1.extend_from_slice(
             format!(
                 "3 0 obj\n<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {} >>\nstream\n",
-                xml_v2.len()
+                xml_rev2.len()
             )
             .as_bytes(),
         );
-        rev1.extend_from_slice(xml_v2);
+        rev1.extend_from_slice(xml_rev2);
         rev1.extend_from_slice(b"\nendstream\nendobj\n");
         let rev2_xref = rev1.len();
         rev1.extend_from_slice(
@@ -4452,7 +4452,7 @@ fn rt3_p1_01_signed_plus_and_malformed_predictor_params_size_prev() {
         );
         let (_, extracted) = verify_pdfa3_facturx_container(&rev1)
             .expect("incremental update with signed +Prev and +startxref must pass");
-        assert_eq!(extracted, xml_v2);
+        assert_eq!(extracted, xml_rev2);
     }
 }
 

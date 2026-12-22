@@ -5997,6 +5997,7 @@ export type components = {
             company?: string;
             currency?: string;
             expected_date?: string;
+            fx_rate_to_functional?: string;
             order_date?: string;
             requisition_ids?: string[];
             vendor_id?: string;

@@ -54,6 +54,7 @@ fn fixed_assets_macrs7_combine_tradein_sec1245_and_raised_vs_purchased_breeding_
             serial_or_vin: Some("1H0S780S001".into()),
             notes: "Primary harvest combine".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -79,6 +80,7 @@ fn fixed_assets_macrs7_combine_tradein_sec1245_and_raised_vs_purchased_breeding_
             serial_or_vin: None,
             notes: "Home-raised cow-calf replacements".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -103,6 +105,7 @@ fn fixed_assets_macrs7_combine_tradein_sec1245_and_raised_vs_purchased_breeding_
             serial_or_vin: None,
             notes: "Purchased breeding bull".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -116,6 +119,7 @@ fn fixed_assets_macrs7_combine_tradein_sec1245_and_raised_vs_purchased_breeding_
             posting_date: d(2024, 12, 31),
             asset_ids: vec![],
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -131,6 +135,7 @@ fn fixed_assets_macrs7_combine_tradein_sec1245_and_raised_vs_purchased_breeding_
             posting_date: d(2025, 12, 31),
             asset_ids: vec![],
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -151,6 +156,7 @@ fn fixed_assets_macrs7_combine_tradein_sec1245_and_raised_vs_purchased_breeding_
             is_cattle_or_horse: false,
             notes: "Trade-in allowance toward S790".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -173,6 +179,7 @@ fn fixed_assets_macrs7_combine_tradein_sec1245_and_raised_vs_purchased_breeding_
             is_cattle_or_horse: true,
             notes: "Cull raised breeding cows".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -196,6 +203,7 @@ fn fixed_assets_macrs7_combine_tradein_sec1245_and_raised_vs_purchased_breeding_
             is_cattle_or_horse: true,
             notes: "Sold herd bull".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -444,9 +452,10 @@ fn form_1099_nec_and_misc_rent_exclude_cards_and_corporations() {
             receipt_id: None,
             offset_account: Some("6300".into()),
             description: "Cash rent 160 acres Saunders County".into(),
-            amount: dec("38000.00"),
+            amount: Some(dec("38000.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -461,6 +470,7 @@ fn form_1099_nec_and_misc_rent_exclude_cards_and_corporations() {
             pay_from_account: "1100".into(),
             reference: "CHECK #1045".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -478,9 +488,10 @@ fn form_1099_nec_and_misc_rent_exclude_cards_and_corporations() {
             receipt_id: None,
             offset_account: Some("6360".into()),
             description: "Custom combining".into(),
-            amount: dec("9700.00"),
+            amount: Some(dec("9700.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -495,6 +506,7 @@ fn form_1099_nec_and_misc_rent_exclude_cards_and_corporations() {
             pay_from_account: "1100".into(),
             reference: "ACH-882".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -509,6 +521,7 @@ fn form_1099_nec_and_misc_rent_exclude_cards_and_corporations() {
             pay_from_account: "2050".into(),
             reference: "VISA-882".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -667,7 +680,7 @@ fn macrs_mid_quarter_bonus_depreciation_sec179_guard_and_partial_herd_culling() 
     assert!(
         register_fixed_asset(
             &ws,
-            RegisterFixedAssetV2Request {
+            RegisterFixedAssetRequest {
                 asset_id: "BLDG-BAD".into(),
                 name: "Machine Shed".into(),
                 category: "buildings".into(),
@@ -703,7 +716,7 @@ fn macrs_mid_quarter_bonus_depreciation_sec179_guard_and_partial_herd_culling() 
     // 1. Register Q4 7-yr tractor ($100,000 placed in service Nov 10, 2026 -> >40% Q4 triggers Mid-Quarter!)
     let q4_tractor = register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "TRAC-Q4".into(),
             name: "Case IH Magnum 340".into(),
             category: "machinery".into(),
@@ -738,7 +751,7 @@ fn macrs_mid_quarter_bonus_depreciation_sec179_guard_and_partial_herd_culling() 
     // 2. Register opt-in §168(k) bonus depreciation asset (3-yr MACRS breeding hog / tractor unit, 20% in 2026!).
     let bonus_asset = register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "BOAR-3YR".into(),
             name: "Breeding Boar Herd (3-yr MACRS)".into(),
             category: "livestock".into(),
@@ -773,7 +786,7 @@ fn macrs_mid_quarter_bonus_depreciation_sec179_guard_and_partial_herd_culling() 
     // 3. Register purchased breeding cow herd of 10 head ($25,000 = $2,500/head) placed in service Jan 2024 (held > 24 months for §1231!).
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "HERD-ANGUS-10".into(),
             name: "Purchased Angus Cow Herd (10 Head)".into(),
             category: "livestock".into(),
@@ -811,7 +824,7 @@ fn macrs_mid_quarter_bonus_depreciation_sec179_guard_and_partial_herd_culling() 
     // Post 2026 depreciation run!
     let run = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "DEP-2026".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -834,7 +847,7 @@ fn macrs_mid_quarter_bonus_depreciation_sec179_guard_and_partial_herd_culling() 
     // depreciation guard MUST NOT double-depreciate!
     let cull = dispose_fixed_asset(
         &ws,
-        DisposeFixedAssetV2Request {
+        DisposeFixedAssetRequest {
             disposal_id: "CULL-2026-3HD".into(),
             asset_id: "HERD-ANGUS-10".into(),
             disposal_date: d(2026, 12, 31),
@@ -906,7 +919,7 @@ fn head_count_disposed_alias_performs_partial_breeding_herd_cull_and_macrs_alias
     let (_tmp, ws) = farm_books();
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "HERD-BREED-20".into(),
             name: "Purchased Breeding Cows (20 Head)".into(),
             category: "livestock".into(),
@@ -938,7 +951,7 @@ fn head_count_disposed_alias_performs_partial_breeding_herd_cull_and_macrs_alias
     .unwrap();
 
     // Deserialize payload using legacy/UI alias `head_count_disposed` instead of `culled_head_count`.
-    let req: DisposeFixedAssetV2Request = serde_json::from_value(serde_json::json!({
+    let req: DisposeFixedAssetRequest = serde_json::from_value(serde_json::json!({
         "disposal_id": "CULL-ALIAS-4HD",
         "asset_id": "HERD-BREED-20",
         "disposal_date": "2026-06-15",
@@ -1181,7 +1194,7 @@ fn farm_macrs_150db_tables_match_irs_pub_946_table_a14_and_obbba_limits() {
     let (_tmp, ws) = farm_books();
     let combine = register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "COMBINE-7YR".into(),
             name: "John Deere S780 Combine".into(),
             category: "machinery".into(),
@@ -1215,7 +1228,7 @@ fn farm_macrs_150db_tables_match_irs_pub_946_table_a14_and_obbba_limits() {
 
     let bin = register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "GRAINBIN-10YR".into(),
             name: "Single-Purpose Hog Barn".into(),
             category: "structures".into(),
@@ -1249,7 +1262,7 @@ fn farm_macrs_150db_tables_match_irs_pub_946_table_a14_and_obbba_limits() {
 
     let run_2025 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "DEP-150DB-2025".into(),
             tax_year: 2025,
             posting_date: d(2025, 12, 31),
@@ -1268,7 +1281,7 @@ fn farm_macrs_150db_tables_match_irs_pub_946_table_a14_and_obbba_limits() {
 
     let run_2026 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "DEP-150DB-2026".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -1680,7 +1693,7 @@ fn form_1099_misc_box6_vet_receipt_cash_only_quick_entry_and_post_tcja_farm_macr
     // pre-2018 7-yr equipment defaults to 150% DB; explicit 150% DB election is honored.
     let tractor_2026 = register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "TRACTOR-2026".into(),
             name: "Row Crop Tractor".into(),
             category: "machinery".into(),
@@ -1714,7 +1727,7 @@ fn form_1099_misc_box6_vet_receipt_cash_only_quick_entry_and_post_tcja_farm_macr
 
     let shed_2026 = register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "SHED-2026".into(),
             name: "Machine Shed".into(),
             category: "buildings".into(),
@@ -1748,7 +1761,7 @@ fn form_1099_misc_box6_vet_receipt_cash_only_quick_entry_and_post_tcja_farm_macr
 
     let pre_tcja_disk = register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "DISK-2017".into(),
             name: "2017 Field Disk".into(),
             category: "machinery".into(),
@@ -1782,7 +1795,7 @@ fn form_1099_misc_box6_vet_receipt_cash_only_quick_entry_and_post_tcja_farm_macr
 
     let dep_run = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "DEP-TCJA-2026".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),

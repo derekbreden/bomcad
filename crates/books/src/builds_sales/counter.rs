@@ -731,7 +731,7 @@ impl<'a> CounterCheckout<'a> {
         &self,
         staged: &InMemoryEventStore,
         issued: Vec<(Option<EventId>, ItemRecord)>,
-    ) -> ErpResult<(CounterStock, Vec<InvoiceLineV2>)> {
+    ) -> ErpResult<(CounterStock, Vec<InvoiceLineInput>)> {
         let mismatch =
             || ErpError::Validation("The items handed over differ from the receipt.".into());
         let req = self.req;
@@ -768,15 +768,15 @@ impl<'a> CounterCheckout<'a> {
                     taxable: line.taxable,
                     line_tax_rate: line.line_tax_rate,
                 });
-                let mut invoice_line: InvoiceLineV2 = InvoiceLineInput {
+                let invoice_line = InvoiceLineInput {
                     part_id: line.part_id.clone(),
                     description: item.name,
                     is_service: true,
                     quantity: line.quantity,
                     unit_price: line.unit_price,
-                }
-                .into();
-                invoice_line.revenue_account = item.revenue_account.map(|code| code.0);
+                    revenue_account: item.revenue_account.map(|code| code.0),
+                    ..Default::default()
+                };
                 lines.push(invoice_line);
                 continue;
             }
@@ -825,15 +825,15 @@ impl<'a> CounterCheckout<'a> {
                 taxable: line.taxable,
                 line_tax_rate: line.line_tax_rate,
             });
-            let mut invoice_line: InvoiceLineV2 = InvoiceLineInput {
+            let invoice_line = InvoiceLineInput {
                 part_id: line.part_id.clone(),
                 description: item.name,
                 is_service: false,
                 quantity: line.quantity,
                 unit_price: line.unit_price,
-            }
-            .into();
-            invoice_line.revenue_account = item.revenue_account.map(|code| code.0);
+                revenue_account: item.revenue_account.map(|code| code.0),
+                ..Default::default()
+            };
             lines.push(invoice_line);
         }
         let stock = if items.len() == 1 {
@@ -906,7 +906,7 @@ impl<'a> CounterCheckout<'a> {
             .lines
             .iter()
             .any(|l| l.taxable == Some(false) || l.line_tax_rate.is_some());
-        let request = CreateInvoiceV2Request {
+        let request = CreateInvoiceRequest {
             invoice_id: req.receipt_id.clone(),
             date: req.date,
             due_date: Some(req.date),

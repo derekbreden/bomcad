@@ -115,7 +115,7 @@ export function mount(root, tunnel, session = {}) {
 
   let paired = null;
 
-  const fetchV2 = createE2eeFetch({
+  const fetchApi = createE2eeFetch({
     tunnel,
     getProject: () => state.projectHandle,
     getTenant: () => state.activeTenant,
@@ -128,7 +128,7 @@ export function mount(root, tunnel, session = {}) {
     session,
     assets,
     toast,
-    fetchV2,
+    fetchApi,
     getEffectiveTheme,
     navigate: (viewObj, opts = {}) => navigateTo(viewObj, opts),
     openOnMac: (viewObj) => openOnMac(viewObj || currentMacView()),
@@ -951,7 +951,7 @@ export function mount(root, tunnel, session = {}) {
     if (areaId === "engineering") {
       if (state.projectHandle) {
         navigateToDestination("parts");
-      } else if (paired.scope?.v2) {
+      } else if (paired.scope?.tenants?.length > 0 || Boolean(paired.scope?.operations)) {
         paired.open(shell, "engineering", {
           projectName: "",
           hostName: state.hostName,
@@ -1094,7 +1094,7 @@ export function mount(root, tunnel, session = {}) {
           ? paired.scope.vault || activeTenantObj?.name || state.hostName
           : id === "operations"
             ? activeTenantObj?.name || project?.name || state.hostName
-            : project?.name || (paired.scope.v2 ? activeTenantObj?.name || state.hostName : "No CAD project open");
+            : project?.name || ((paired.scope.tenants?.length > 0 || Boolean(paired.scope.operations)) ? activeTenantObj?.name || state.hostName : "No CAD project open");
       sheet.appendChild(
         h(
           "button",

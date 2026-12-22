@@ -1,5 +1,5 @@
 use super::*;
-use crate::purchasing::{PayBillV2Request, pay_vendor_bill};
+use crate::purchasing::{PayBillRequest, pay_vendor_bill};
 use crate::reports::{ReverseJournalRequest, reverse_journal};
 use bomcad_platform_db::TenantDb;
 use std::sync::{Arc, Barrier};
@@ -86,7 +86,7 @@ fn interrupted_void_keeps_both_bills_paid_until_the_whole_void_commits() {
             balances(&ws, "48000", "0");
             assert_eq!(list_checks(&ws).unwrap()[0].status, CheckStatus::Issued);
             assert_eq!(history(&ws).len(), before);
-            let replacement = WriteCheckV2Request {
+            let replacement = WriteCheckRequest {
                 check_id: Some("replacement".into()),
                 date: d(2026, 5, 5),
                 ..payment
@@ -124,8 +124,8 @@ fn interrupted_void_keeps_both_bills_paid_until_the_whole_void_commits() {
     }
 }
 
-fn bill_payment() -> PayBillV2Request {
-    PayBillV2Request {
+fn bill_payment() -> PayBillRequest {
+    PayBillRequest {
         payment_id: "partial".into(),
         bill_id: "COOP-101".into(),
         vendor_id: Some("V-COOP".into()),
@@ -222,7 +222,7 @@ fn a_replacement_cannot_spend_the_same_payment_twice_in_a_prior_period() {
     let (_dir, ws, payment) = two_bills();
     let check = write_check(&ws, payment.clone()).unwrap();
     void_check(&ws, request(&check, 10)).unwrap();
-    let mut replacement = WriteCheckV2Request {
+    let mut replacement = WriteCheckRequest {
         check_id: Some("replacement".into()),
         date: d(2026, 5, 4),
         ..payment
@@ -241,7 +241,7 @@ fn two_checks_cannot_spend_the_same_bills() {
         .map(|id| {
             let desk = reopen(&dir);
             let start = start.clone();
-            let request = WriteCheckV2Request {
+            let request = WriteCheckRequest {
                 check_id: Some(id.into()),
                 ..payment.clone()
             };

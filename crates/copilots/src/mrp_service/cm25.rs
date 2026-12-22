@@ -9,7 +9,7 @@ use bomcad_master::{
 };
 use bomcad_mrp::{
     ApsConfig, ApsSchedule, PeggingLink, PlannedOrder, PlannedOrderKind, PmBreakdownOutage,
-    run_mrp_v2, schedule_finite_capacity,
+    run_mrp, schedule_finite_capacity,
 };
 use bomcad_ops::{OpsEngine, WorkCenterId, WorkOrderId};
 use bomcad_platform_db::TenantDb;
@@ -247,7 +247,7 @@ fn build_cm25_response(
     planning_date: NaiveDate,
     plant_filter: Option<&PlantId>,
 ) -> MrpResult<Value> {
-    let mrp_out = run_mrp_v2(&hydrated.mrp_input)?;
+    let mrp_out = run_mrp(&hydrated.mrp_input)?;
     let aps_opt = match &hydrated.aps_config {
         Some(cfg) => Some(schedule_finite_capacity_with_overrides(
             planning_date,
@@ -612,7 +612,7 @@ pub fn dispatch_cm25(
                 } else {
                     let hydrated =
                         hydrate_live_tenant_mrp(db, &company, None, planning_date, None)?;
-                    let live = run_mrp_v2(&hydrated.mrp_input)?;
+                    let live = run_mrp(&hydrated.mrp_input)?;
                     let plo = live
                         .planned_orders
                         .iter()

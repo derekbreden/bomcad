@@ -40,6 +40,10 @@ C_TOKENS = re.compile(
     r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`""", re.S
 )
 SWIFT_TOKENS = re.compile(r'''//[^\n]*|/\*.*?\*/|"""(?:.|\n)*?"""|"(?:\\.|[^"\\\n])*"''', re.S)
+PYTHON_TOKENS = re.compile(
+    r'''#[^\n]*|(?:(?<![A-Za-z0-9_])[rRbBuUfF]{1,2})?(?:"""(?:\\.|[^\\])*?"""|\'\'\'(?:\\.|[^\\])*?\'\'\'|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')''',
+    re.S,
+)
 NOT_NEWLINE = re.compile(r"[^\n]")
 
 
@@ -51,7 +55,12 @@ class Source:
         self.text = text
         self.ext = Path(rel).suffix
         self._starts = [0] + [m.end() for m in re.finditer(r"\n", text)]
-        tokens = RUST_TOKENS if self.ext == ".rs" else SWIFT_TOKENS if self.ext == ".swift" else C_TOKENS
+        tokens = (
+            RUST_TOKENS if self.ext == ".rs"
+            else SWIFT_TOKENS if self.ext == ".swift"
+            else PYTHON_TOKENS if self.ext == ".py"
+            else C_TOKENS
+        )
         code, uncommented, self.comments = [], [], []
         last = 0
         for m in tokens.finditer(text):
@@ -61,7 +70,7 @@ class Source:
             uncommented.append(gap)
             blank = NOT_NEWLINE.sub(" ", tok)
             code.append(blank)
-            if tok.startswith("//") or tok.startswith("/*"):
+            if tok.startswith(("//", "/*")) or (self.ext == ".py" and tok.startswith("#")):
                 uncommented.append(blank)
                 self.comments.append((self.line(m.start()), tok))
             else:
@@ -661,7 +670,7 @@ def measure_leftovers(tree: Tree, rust: Rust) -> list[Measure]:
     ]
 
 
-COMMENT_MARK = re.compile(r"^\s*(//[/!]?|/\*+!?|\*+/?)\s?")
+COMMENT_MARK = re.compile(r"^\s*(//[/!]?|/\*+!?|\*+/?|#)\s?")
 SHOUT = re.compile(r"\b(ZERO|NEVER|ALWAYS|MUST|HONEST(LY)?|FAKE)\b|\w[!]+\s*\)?\s*(\*/)?\s*$")
 RETELL = re.compile(
     r"\b(no longer (uses?|needed|required|supported|returns?)|instead of the old|formerly"

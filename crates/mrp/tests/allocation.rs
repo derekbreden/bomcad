@@ -4,7 +4,7 @@ use bomcad_mrp::sap_extensions::{
     allocate_by_quota_and_source_list, explode_date_effective_bom_with_alpgr,
 };
 use bomcad_mrp::{
-    BomEdge, DemandSource, IndependentDemand, MakeOrBuyV2, MrpPartV2, MrpV2Input, run_mrp_v2,
+    BomEdge, DemandSource, IndependentDemand, MakeOrBuy, MrpPart, MrpInput, run_mrp,
 };
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -54,18 +54,18 @@ fn shares(total: Decimal, quota: &QuotaArrangement) -> Vec<Decimal> {
 #[test]
 fn five_kits_have_the_same_purchase_plan_at_any_decimal_scale() {
     let day = |day| NaiveDate::from_ymd_opt(2026, 6, day).unwrap();
-    let mut input = MrpV2Input::new(day(1), BusinessCalendar::standard_mon_fri("US"))
-        .with_part(MrpPartV2::new(
+    let mut input = MrpInput::new(day(1), BusinessCalendar::standard_mon_fri("US"))
+        .with_part(MrpPart::new(
             "kit",
             "shop",
-            MakeOrBuyV2::Make,
+            MakeOrBuy::Make,
             2,
             Decimal::ZERO,
         ))
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "wire",
             "shop",
-            MakeOrBuyV2::Buy,
+            MakeOrBuy::Buy,
             2,
             qty("12.00"),
         ))
@@ -80,7 +80,7 @@ fn five_kits_have_the_same_purchase_plan_at_any_decimal_scale() {
     });
     for per_kit in ["2", "2.0", "2.00"] {
         input.bom_edges = vec![BomEdge::new("kit", "wire", qty(per_kit))];
-        let plan = run_mrp_v2(&input).unwrap();
+        let plan = run_mrp(&input).unwrap();
         let orders: Vec<_> = plan
             .planned_orders
             .iter()

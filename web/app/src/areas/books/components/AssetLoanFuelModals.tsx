@@ -250,7 +250,10 @@ export function RegisterFixedAssetModal({
       pushToast({ tone: "warn", title: "Enter a valid salvage value", detail: "Use standard US decimal format (e.g. 0.00)." });
       return;
     }
-    const sec179Str = sec179Election.trim() ? parseStrictDecimalString(sec179Election, 2) : "0.00";
+    const isBookStraightLine = method === "straight_line";
+    const sec179Str = !isBookStraightLine && sec179Election.trim()
+      ? parseStrictDecimalString(sec179Election, 2)
+      : "0.00";
     if (sec179Str === null || Number(sec179Str) < 0) {
       pushToast({ tone: "warn", title: "Enter a valid Section 179 election", detail: "Use standard US decimal format (e.g. 10000.00)." });
       return;
@@ -502,7 +505,8 @@ export function RegisterFixedAssetModal({
             <input
               id="fa-179"
               className="input mono num"
-              value={sec179Election}
+              disabled={method === "straight_line"}
+              value={method === "straight_line" ? "0.00" : sec179Election}
               onChange={(e) => setSec179Election(e.target.value)}
             />
           </div>

@@ -48,6 +48,7 @@ fn cash_basis_schedule_f_includes_manual_bs_to_pnl_adjusting_entries_without_sec
                         dimensions: None,
                         cost_center: None,
                         wbs: None,
+                        ..Default::default()
                     },
                     ManualJournalLineInput {
                         account: cr_acct.into(),
@@ -57,6 +58,7 @@ fn cash_basis_schedule_f_includes_manual_bs_to_pnl_adjusting_entries_without_sec
                         dimensions: None,
                         cost_center: None,
                         wbs: None,
+                        ..Default::default()
                     },
                 ],
                 sign_off: owner(),
@@ -179,6 +181,7 @@ fn reverse_journal_enforces_statement_match_and_paper_reconciliation_locks() {
                         dimensions: None,
                         cost_center: None,
                         wbs: None,
+                        ..Default::default()
                     },
                     ManualJournalLineInput {
                         account: "1100".into(),
@@ -188,6 +191,7 @@ fn reverse_journal_enforces_statement_match_and_paper_reconciliation_locks() {
                         dimensions: None,
                         cost_center: None,
                         wbs: None,
+                        ..Default::default()
                     },
                 ],
                 sign_off: owner(),
@@ -454,6 +458,7 @@ fn cash_basis_includes_owner_paid_receipts_manual_jes_and_zero_proceeds_asset_wr
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "3000".into(),
@@ -463,6 +468,7 @@ fn cash_basis_includes_owner_paid_receipts_manual_jes_and_zero_proceeds_asset_wr
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -490,6 +496,7 @@ fn cash_basis_includes_owner_paid_receipts_manual_jes_and_zero_proceeds_asset_wr
             serial_or_vin: None,
             notes: "Scrapped auger".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -506,6 +513,7 @@ fn cash_basis_includes_owner_paid_receipts_manual_jes_and_zero_proceeds_asset_wr
             is_cattle_or_horse: false,
             notes: "Zero-proceeds write-off".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -603,7 +611,7 @@ fn reverse_journal_on_check_voids_check_reopens_ap_bills_and_clears_1099() {
         Form1099Type, UpsertVendorTaxProfileRequest, VendorEntityType, compute_1099_summary,
         upsert_vendor_tax_profile,
     };
-    use crate::checks::{WriteCheckV2Request, write_check};
+    use crate::checks::{WriteCheckRequest, write_check};
 
     let dir = tempfile::tempdir().unwrap();
     let tenant_db = Arc::new(TenantDb::open(dir.path().join("workspace.sqlite")).unwrap());
@@ -665,7 +673,7 @@ fn reverse_journal_on_check_voids_check_reopens_ap_bills_and_clears_1099() {
 
     record_vendor_bill(
         &ws,
-        RecordBillV2Request {
+        RecordBillRequest {
             bill_id: "BILL-FENCE-1".into(),
             date: d(2026, 4, 1),
             due_date: Some(d(2026, 5, 1)),
@@ -694,7 +702,7 @@ fn reverse_journal_on_check_voids_check_reopens_ap_bills_and_clears_1099() {
 
     let chk = write_check(
         &ws,
-        WriteCheckV2Request {
+        WriteCheckRequest {
             issue_method: None,
             check_id: Some("CHK-1100-1001".into()),
             check_number: Some("1001".into()),
@@ -829,6 +837,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "4120".into(),
@@ -838,6 +847,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -861,6 +871,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "1100".into(),
@@ -870,6 +881,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -880,7 +892,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
     // Unpaid 2025 AR invoice ($18,000) and unpaid 2025 AP bill ($6,000).
     create_customer_invoice(
         &ws,
-        CreateInvoiceV2Request {
+        CreateInvoiceRequest {
             invoice_id: "INV-2025-DEF".into(),
             date: d(2025, 12, 20),
             due_date: Some(d(2026, 1, 20)),
@@ -889,7 +901,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
             estimate_id: None,
             customer_po: None,
             revenue_account: None,
-            lines: vec![InvoiceLineV2 {
+            lines: vec![InvoiceLineInput {
                 part_id: "CORN".into(),
                 description: "Deferred grain contract".into(),
                 quantity: dec("4000"),
@@ -908,7 +920,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
     .unwrap();
     record_vendor_bill(
         &ws,
-        RecordBillV2Request {
+        RecordBillRequest {
             bill_id: "BILL-2025-FERT".into(),
             date: d(2025, 12, 22),
             due_date: Some(d(2026, 1, 22)),
@@ -959,7 +971,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
     // 2026: Collect 2025 AR, pay 2025 AP, record 2026 cash activity plus open 2026 AR/AP.
     record_customer_payment(
         &ws,
-        RecordCustomerPaymentV2Request {
+        RecordCustomerPaymentRequest {
             payment_id: "PMT-2026-AR25".into(),
             invoice_id: "INV-2025-DEF".into(),
             date: d(2026, 1, 15),
@@ -983,6 +995,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
             pay_from_account: "1100".into(),
             reference: "Pay 2025 fertilizer".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1003,6 +1016,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "4120".into(),
@@ -1012,6 +1026,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -1035,6 +1050,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "1100".into(),
@@ -1044,6 +1060,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -1052,7 +1069,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
     .unwrap();
     create_customer_invoice(
         &ws,
-        CreateInvoiceV2Request {
+        CreateInvoiceRequest {
             invoice_id: "INV-2026-OPEN".into(),
             date: d(2026, 7, 5),
             due_date: Some(d(2026, 8, 5)),
@@ -1061,7 +1078,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
             estimate_id: None,
             customer_po: None,
             revenue_account: None,
-            lines: vec![InvoiceLineV2 {
+            lines: vec![InvoiceLineInput {
                 part_id: "CORN".into(),
                 description: "Open 2026 grain invoice".into(),
                 quantity: dec("2000"),
@@ -1080,7 +1097,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
     .unwrap();
     record_vendor_bill(
         &ws,
-        RecordBillV2Request {
+        RecordBillRequest {
             bill_id: "BILL-2026-OPEN".into(),
             date: d(2026, 9, 12),
             due_date: Some(d(2026, 10, 12)),
@@ -1181,6 +1198,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: accounts::DEFERRED_REVENUE.into(),
@@ -1190,6 +1208,7 @@ fn multi_year_accrual_and_cash_balance_sheets_roll_retained_earnings_and_strip_a
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -1268,7 +1287,7 @@ fn cash_basis_equipment_trade_in_ties_form_4797_pnl_and_balance_sheet() {
 
     register_fixed_asset(
         &ws,
-        crate::assets_loans::RegisterFixedAssetV2Request {
+        crate::assets_loans::RegisterFixedAssetRequest {
             asset_id: "TRAC-2024".into(),
             name: "Row-Crop Tractor".into(),
             category: "machinery".into(),
@@ -1308,6 +1327,7 @@ fn cash_basis_equipment_trade_in_ties_form_4797_pnl_and_balance_sheet() {
             posting_date: d(2026, 6, 30),
             asset_ids: vec!["TRAC-2024".into()],
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1328,6 +1348,7 @@ fn cash_basis_equipment_trade_in_ties_form_4797_pnl_and_balance_sheet() {
             is_cattle_or_horse: false,
             notes: "Equipment trade-in credit".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1354,6 +1375,7 @@ fn cash_basis_equipment_trade_in_ties_form_4797_pnl_and_balance_sheet() {
             serial_or_vin: None,
             notes: "Short-term sprayer traded in same year".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1370,6 +1392,7 @@ fn cash_basis_equipment_trade_in_ties_form_4797_pnl_and_balance_sheet() {
             is_cattle_or_horse: false,
             notes: "Short-term equipment trade-in".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1540,9 +1563,10 @@ fn cash_basis_balance_sheet_preserves_unpaid_equipment_ap_without_retained_earni
             receipt_id: None,
             offset_account: Some("1500".into()),
             description: "Grain cart equipment".into(),
-            amount: dec("25000.00"),
+            amount: Some(dec("25000.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1560,9 +1584,10 @@ fn cash_basis_balance_sheet_preserves_unpaid_equipment_ap_without_retained_earni
             receipt_id: None,
             offset_account: Some("1350".into()),
             description: "Grain inventory lot".into(),
-            amount: dec("4000.00"),
+            amount: Some(dec("4000.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1580,9 +1605,10 @@ fn cash_basis_balance_sheet_preserves_unpaid_equipment_ap_without_retained_earni
             receipt_id: None,
             offset_account: Some("6200".into()),
             description: "Crop insurance premium".into(),
-            amount: dec("1200.00"),
+            amount: Some(dec("1200.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1604,10 +1630,12 @@ fn cash_basis_balance_sheet_preserves_unpaid_equipment_ap_without_retained_earni
                 quantity: dec("1000"),
                 unit_price: dec("5.00"),
                 is_service: false,
+                ..Default::default()
             }],
             tax_amount: Some(dec("400.00")),
             tax_note: "State sales tax".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1643,6 +1671,7 @@ fn cash_basis_balance_sheet_preserves_unpaid_equipment_ap_without_retained_earni
             deposit_account: "1100".into(),
             reference: "ACH-HALF".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1657,6 +1686,7 @@ fn cash_basis_balance_sheet_preserves_unpaid_equipment_ap_without_retained_earni
             pay_from_account: "1100".into(),
             reference: "CHK-EQ".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1671,6 +1701,7 @@ fn cash_basis_balance_sheet_preserves_unpaid_equipment_ap_without_retained_earni
             pay_from_account: "1100".into(),
             reference: "CHK-INS".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1713,6 +1744,7 @@ fn cash_basis_balance_sheet_preserves_unpaid_equipment_ap_without_retained_earni
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "6200".into(),
@@ -1722,6 +1754,7 @@ fn cash_basis_balance_sheet_preserves_unpaid_equipment_ap_without_retained_earni
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: accounts::RETAINED_EARNINGS.into(),
@@ -1731,6 +1764,7 @@ fn cash_basis_balance_sheet_preserves_unpaid_equipment_ap_without_retained_earni
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -1754,6 +1788,7 @@ fn cash_basis_balance_sheet_preserves_unpaid_equipment_ap_without_retained_earni
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "1100".into(),
@@ -1763,6 +1798,7 @@ fn cash_basis_balance_sheet_preserves_unpaid_equipment_ap_without_retained_earni
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),

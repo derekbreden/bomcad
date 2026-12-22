@@ -6,7 +6,7 @@ import { DrawerModal } from "../../../components/DrawerModal";
 import { RowActionMenu } from "../../../components/RowActionMenu";
 import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState, useCapabilities } from "../../../state/AppStateContext";
-import type { PayrollRegisterImportV2Request } from "../../../types/domain";
+import type { PayrollRegisterImportRequest } from "../../../types/domain";
 import { defaultTaxYear, TaxYearSelect } from "./CompanyTaxInfoModal";
 
 interface PayrollPanelProps {
@@ -192,7 +192,7 @@ export function PayrollPanel({ isAgFarm, defaultForm, defaultCostCenter }: Payro
       return;
     }
     const isForm943 = form === "943" || h2aCents > 0;
-    const payload: PayrollRegisterImportV2Request = {
+    const payload: PayrollRegisterImportRequest = {
       batch_id: reference.trim() || `PR-${postingDate}`,
       provider_name: provider.trim() || "Payroll",
       pay_period_start: periodStart,

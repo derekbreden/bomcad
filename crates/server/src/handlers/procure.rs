@@ -232,6 +232,7 @@ impl ApiSchema for ConvertRequisitionsRequest {
                 ("order_date", String::schema(r), false),
                 ("expected_date", String::schema(r), false),
                 ("currency", String::schema(r), false),
+                ("fx_rate_to_functional", String::schema(r), false),
             ])
         })
     }

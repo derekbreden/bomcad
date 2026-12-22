@@ -30,7 +30,7 @@ use bomcad_master::{
 use bomcad_mcp::ToolResult;
 use bomcad_mrp::{
     DemandSource, IndependentDemand, WhatIfDelta,
-    build_md07_cockpit, run_what_if_v2_diff_with_aps,
+    build_md07_cockpit, run_what_if_diff_with_aps,
 };
 use bomcad_ops::WorkCenterId;
 use bomcad_platform_db::TenantDb;
@@ -413,7 +413,7 @@ pub(crate) fn what_if(tools: &Tools, arguments: &Map<String, Value>) -> Out<Tool
         });
     }
 
-    let result = run_what_if_v2_diff_with_aps(
+    let result = run_what_if_diff_with_aps(
         scenario_name,
         &hydrated.mrp_input,
         hydrated.aps_config.as_ref(),

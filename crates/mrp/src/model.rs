@@ -358,53 +358,22 @@ pub enum PlanningStrategy {
 }
 
 // ============================================================================
-// Core Replenishment & Legacy-Compatible Master Data Types
+// Core Replenishment & Plant Material Master Types
 // ============================================================================
 
-/// Replenishment procurement type for an [`MrpPart`].
+/// Replenishment procurement type for an [`MrpPart`], including `SOBSL=40` cross-plant STO transit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MakeOrBuy {
-    Make,
-    Buy,
-    Transfer { source_plant: PlantId },
-}
-
-/// Extended v2 procurement type carrying explicit `SOBSL=40` STO transit days.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MakeOrBuyV2 {
     Make,
     Buy,
     /// Special Procurement Key `SOBSL=40`: cross-plant Stock Transfer Order from `source_plant`
     /// offset backwards by `transit_days` working days.
     Transfer {
         source_plant: PlantId,
+        #[serde(default)]
         transit_days: u32,
     },
-}
-
-impl MakeOrBuyV2 {
-    pub fn from_v1(kind: &MakeOrBuy, default_transit_days: u32) -> Self {
-        match kind {
-            MakeOrBuy::Make => Self::Make,
-            MakeOrBuy::Buy => Self::Buy,
-            MakeOrBuy::Transfer { source_plant } => Self::Transfer {
-                source_plant: source_plant.clone(),
-                transit_days: default_transit_days,
-            },
-        }
-    }
-
-    pub fn to_v1(&self) -> MakeOrBuy {
-        match self {
-            Self::Make => MakeOrBuy::Make,
-            Self::Buy => MakeOrBuy::Buy,
-            Self::Transfer { source_plant, .. } => MakeOrBuy::Transfer {
-                source_plant: source_plant.clone(),
-            },
-        }
-    }
 }
 
 /// Lot-sizing policy applied to net requirements during MRP planning.
@@ -454,28 +423,6 @@ impl From<LotSizingRule> for LotSizingPolicy {
             LotSizingRule::PackMultiple(m) => Self::PackMultiple(m),
             LotSizingRule::PeriodOfSupply(d) => Self::PeriodOfSupply(d),
         }
-    }
-}
-
-/// Planning master attributes for a single SKU inside a plant (legacy v1-compatible struct).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MrpPart {
-    pub part_id: PartId,
-    pub plant: PlantId,
-    pub lead_days: u32,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub safety_stock: Decimal,
-    pub lot_sizing: LotSizingRule,
-    pub make_or_buy: MakeOrBuy,
-    /// Standard unit cost (buy price or make unit cost) for spend & what-if delta calculations.
-    #[serde(default, with = "rust_decimal::serde::str")]
-    pub unit_cost: Decimal,
-}
-
-impl MrpPart {
-    /// Upgrades this v1 part record into a full SAP MRP 1–4 [`MrpPartV2`].
-    pub fn into_v2(self) -> MrpPartV2 {
-        MrpPartV2::from(self)
     }
 }
 
@@ -545,16 +492,16 @@ pub struct MrpPartProfile {
     pub min_remaining_shelf_life_days: u32,
 }
 
-/// Complete SAP PP MRP 1–4 plant material master record used by [`MrpV2Input`] and [`crate::run_mrp_v2`].
+/// Complete SAP PP MRP 1–4 plant material master record used by [`MrpInput`] and [`crate::run_mrp`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MrpPartV2 {
+pub struct MrpPart {
     pub part_id: PartId,
     pub plant: PlantId,
     pub lead_days: u32,
     #[serde(with = "rust_decimal::serde::str")]
     pub safety_stock: Decimal,
     pub lot_sizing: LotSizingRule,
-    pub make_or_buy: MakeOrBuyV2,
+    pub make_or_buy: MakeOrBuy,
     #[serde(default, with = "rust_decimal::serde::str")]
     pub unit_cost: Decimal,
     #[serde(default)]
@@ -606,42 +553,23 @@ pub struct MrpPartV2 {
     pub min_remaining_shelf_life_days: u32,
 }
 
-impl From<MrpPart> for MrpPartV2 {
-    fn from(p: MrpPart) -> Self {
-        let mob = MakeOrBuyV2::from_v1(&p.make_or_buy, p.lead_days);
-        Self {
-            part_id: p.part_id,
-            plant: p.plant,
-            lead_days: p.lead_days,
-            safety_stock: p.safety_stock,
-            lot_sizing: p.lot_sizing,
-            make_or_buy: mob,
-            unit_cost: p.unit_cost,
-            mrp_type: MrpType::Pd,
-            mrp_controller: None,
-            planning_strategy: PlanningStrategy::Mts10,
-            min_lot_size: None,
-            max_lot_size: None,
-            safety_time_days: 0,
-            gr_processing_days: 0,
-            planning_time_fence_days: 0,
-            assembly_scrap_pct: Decimal::ZERO,
-            is_phantom: false,
-            subcontract_vendor: None,
-            discontinuation_date: None,
-            followup_part: None,
-            lot_sizing_policy: None,
-            rounding_value: None,
-            min_remaining_shelf_life_days: 0,
-        }
+impl Default for MrpPart {
+    fn default() -> Self {
+        Self::new(
+            PartId::new(""),
+            PlantId::new(""),
+            MakeOrBuy::Buy,
+            0,
+            Decimal::ZERO,
+        )
     }
 }
 
-impl MrpPartV2 {
+impl MrpPart {
     pub fn new(
         part_id: impl Into<PartId>,
         plant: impl Into<PlantId>,
-        make_or_buy: MakeOrBuyV2,
+        make_or_buy: MakeOrBuy,
         lead_days: u32,
         unit_cost: Decimal,
     ) -> Self {
@@ -696,7 +624,7 @@ impl MrpPartV2 {
             self.min_remaining_shelf_life_days = profile.min_remaining_shelf_life_days;
         }
         if let Some(td) = profile.transfer_transit_days {
-            if let MakeOrBuyV2::Transfer { transit_days, .. } = &mut self.make_or_buy {
+            if let MakeOrBuy::Transfer { transit_days, .. } = &mut self.make_or_buy {
                 *transit_days = td;
             }
         }
@@ -801,22 +729,10 @@ impl MrpPartV2 {
     /// Effective working-day replenishment lead time (transfer transit or lead_days + GR processing).
     pub fn effective_lead_days(&self) -> i64 {
         let base = match self.make_or_buy {
-            MakeOrBuyV2::Transfer { transit_days, .. } => transit_days as i64,
-            MakeOrBuyV2::Make | MakeOrBuyV2::Buy => self.lead_days as i64,
+            MakeOrBuy::Transfer { transit_days, .. } => transit_days as i64,
+            MakeOrBuy::Make | MakeOrBuy::Buy => self.lead_days as i64,
         };
         base.saturating_add(self.gr_processing_days.max(0))
-    }
-
-    pub fn to_v1(&self) -> MrpPart {
-        MrpPart {
-            part_id: self.part_id.clone(),
-            plant: self.plant.clone(),
-            lead_days: self.lead_days,
-            safety_stock: self.safety_stock,
-            lot_sizing: self.lot_sizing,
-            make_or_buy: self.make_or_buy.to_v1(),
-            unit_cost: self.unit_cost,
-        }
     }
 }
 
@@ -905,39 +821,20 @@ pub struct DependentReservation {
     pub open_qty: Decimal,
 }
 
-/// Complete input snapshot for a time-phased MRP run (v1 backwards-compatible signature).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MrpInput {
-    pub planning_date: NaiveDate,
-    pub calendar: BusinessCalendar,
-    pub parts: Vec<MrpPart>,
-    pub bom_edges: Vec<BomEdge>,
-    pub initial_stock: BTreeMap<PartId, Decimal>,
-    pub scheduled_receipts: Vec<ScheduledReceipt>,
-    pub independent_demands: Vec<IndependentDemand>,
-}
-
-impl MrpInput {
-    /// Converts this legacy [`MrpInput`] into a full multi-plant SAP PP MRP II [`MrpV2Input`].
-    pub fn to_v2(&self) -> MrpV2Input {
-        MrpV2Input::from(self)
-    }
-}
-
 /// Full multi-plant SAP PP MRP II input supporting strict `(PartId, PlantId, PlanningSegment)`
 /// stock isolation, SAP MRP 1–4 master attributes, `SOBSL=40` STO transit days, firmed planned
 /// orders, `RESB` work-order reservations, and configurable `OMDU` rescheduling horizons.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MrpV2Input {
+pub struct MrpInput {
     pub planning_date: NaiveDate,
     pub calendar: BusinessCalendar,
     #[serde(default)]
-    pub parts: Vec<MrpPartV2>,
+    pub parts: Vec<MrpPart>,
     #[serde(default)]
     pub bom_edges: Vec<BomEdge>,
     #[serde(default)]
     pub plant_bom_edges: Vec<PlantBomEdge>,
-    /// Legacy part-only initial stock fallback (never shared across multiple plants).
+    /// Part-only initial stock fallback (never shared across multiple plants).
     #[serde(default)]
     pub initial_stock: BTreeMap<PartId, Decimal>,
     /// Strict per-plant unrestricted stock keyed on `(PartId, PlantId)`.
@@ -975,7 +872,7 @@ pub struct MrpV2Input {
     #[serde(default)]
     pub plant_calendars: BTreeMap<PlantId, BusinessCalendar>,
     /// Live SAP date-effective BOM edges (`STPO.DATUV`/`DATUB` + `ALPGR`/`EWAHR` + by-products)
-    /// evaluated natively against each planned order's start/requirement date inside `run_mrp_v2`.
+    /// evaluated natively against each planned order's start/requirement date inside `run_mrp`.
     #[serde(default)]
     pub date_effective_bom: Vec<DateEffectiveBomEdge>,
     /// Batch-tracked stock (`MCHB`/`MCHA.VFDAT`) netted FEFO against `demand_date + MHDRZ`.
@@ -996,44 +893,16 @@ pub struct MrpV2Input {
     pub in_transit_stock: BTreeMap<(PartId, PlantId), Decimal>,
 }
 
-impl From<&MrpInput> for MrpV2Input {
-    fn from(input: &MrpInput) -> Self {
-        Self {
-            planning_date: input.planning_date,
-            calendar: input.calendar.clone(),
-            parts: input.parts.iter().cloned().map(MrpPartV2::from).collect(),
-            bom_edges: input.bom_edges.clone(),
-            plant_bom_edges: Vec::new(),
-            initial_stock: input.initial_stock.clone(),
-            plant_initial_stock: BTreeMap::new(),
-            segment_initial_stock: BTreeMap::new(),
-            scheduled_receipts: input.scheduled_receipts.clone(),
-            receipt_segments: BTreeMap::new(),
-            independent_demands: input.independent_demands.clone(),
-            demand_segments: BTreeMap::new(),
-            firmed_planned_orders: Vec::new(),
-            firmed_order_segments: BTreeMap::new(),
-            wo_reservations: Vec::new(),
-            rescheduling_horizon_days: DEFAULT_RESCHEDULING_HORIZON_DAYS,
-            isolate_wbs_segments: false,
-            plant_calendars: BTreeMap::new(),
-            date_effective_bom: Vec::new(),
-            batch_stock: Vec::new(),
-            source_list: Vec::new(),
-            quota_arrangements: Vec::new(),
-            subcontractor_stock: BTreeMap::new(),
-            in_transit_stock: BTreeMap::new(),
-        }
+impl Default for MrpInput {
+    fn default() -> Self {
+        Self::new(
+            NaiveDate::default(),
+            BusinessCalendar::standard_mon_fri("DEFAULT"),
+        )
     }
 }
 
-impl From<MrpInput> for MrpV2Input {
-    fn from(input: MrpInput) -> Self {
-        Self::from(&input)
-    }
-}
-
-impl MrpV2Input {
+impl MrpInput {
     pub fn new(planning_date: NaiveDate, calendar: BusinessCalendar) -> Self {
         Self {
             planning_date,
@@ -1063,7 +932,7 @@ impl MrpV2Input {
         }
     }
 
-    pub fn with_part(mut self, part: MrpPartV2) -> Self {
+    pub fn with_part(mut self, part: MrpPart) -> Self {
         self.parts.push(part);
         self
     }

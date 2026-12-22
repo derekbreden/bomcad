@@ -1478,6 +1478,7 @@ mod tests {
                 name: "Commercial & Seasonal Service Revenue".into(),
                 account_type: AccountType::Revenue,
                 role: AccountRole::Revenue,
+                parent_code: None,
                 tax_line_hint: Some("Schedule C Line 1".into()),
                 sign_off: owner(),
             },
@@ -1690,6 +1691,7 @@ mod tests {
                     ),
                 }],
                 sign_off: owner(),
+                ..Default::default()
             },
         )
         .unwrap();

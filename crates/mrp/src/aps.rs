@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::aps_overlap::{
     OverlapHandoff, last_batch_qty, load_operation_finite, send_ahead_threshold_point,
 };
-use crate::engine::run_mrp_v2;
-use crate::model::{MrpOutput, MrpV2Input, PeggingLink, PlannedOrder, PlannedOrderKind};
+use crate::engine::run_mrp;
+use crate::model::{MrpInput, MrpOutput, PeggingLink, PlannedOrder, PlannedOrderKind};
 
 fn default_capacity_share() -> Decimal {
     Decimal::ONE
@@ -397,7 +397,7 @@ pub struct ApsSchedule {
 impl ApsSchedule {
     /// Converts scheduled Make [`PlannedOrder`]s into updated finite-scheduled firmed orders
     /// (`start_date = finite_start_date`, `due_date = ctp_date`) ready to feed directly into
-    /// [`MrpV2Input::firmed_planned_orders`] for closed-loop MRP II alignment.
+    /// [`MrpInput::firmed_planned_orders`] for closed-loop MRP II alignment.
     pub fn to_firmed_planned_orders(&self, original_planned_orders: &[PlannedOrder]) -> Vec<PlannedOrder> {
         let mut firmed = Vec::new();
         for plo in original_planned_orders {
@@ -1229,10 +1229,10 @@ pub fn schedule_finite_capacity(
 /// lower-level component procurement & STO transfers align with realistic finite-scheduled
 /// shop-floor start dates.
 pub fn run_closed_loop_mrp_aps(
-    input: &MrpV2Input,
+    input: &MrpInput,
     aps_config: &ApsConfig,
 ) -> ErpResult<ClosedLoopPlan> {
-    let initial_mrp = run_mrp_v2(input)?;
+    let initial_mrp = run_mrp(input)?;
     let aps_schedule = schedule_finite_capacity(
         input.planning_date,
         aps_config,
@@ -1263,7 +1263,7 @@ pub fn run_closed_loop_mrp_aps(
         }
     }
 
-    let aligned_mrp = run_mrp_v2(&aligned_input)?;
+    let aligned_mrp = run_mrp(&aligned_input)?;
     Ok(ClosedLoopPlan {
         initial_mrp,
         aps_schedule,

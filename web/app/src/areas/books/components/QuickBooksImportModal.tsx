@@ -93,7 +93,7 @@ function ImportBooks({ open, onClose, onImported }: QuickBooksImportModalProps) 
 
   const report = checked?.report;
   const {
-    imported, valid, repeated, rows, existing, debits, credits, difference, problems,
+    imported, valid, repeated, sourceTrialBalanceVerified, rows, existing, debits, credits, difference, problems,
     transactions, accounts, customers, vendors,
   } = reviewBooksImport(report ?? {});
   const enterprises = report?.enterprises_discovered ?? [];
@@ -260,6 +260,14 @@ function ImportBooks({ open, onClose, onImported }: QuickBooksImportModalProps) 
                 {difference >= 0.005
                   ? "Debits and credits differ by " + formatMoney(difference) + "."
                   : transactions === 0 ? "No transactions were found." : "The totals don’t match the source."}
+              </div>
+            )}
+            {valid && !imported && !repeated && !sourceTrialBalanceVerified && (
+              <div className="banner banner-warn" data-testid="books-qb-no-source-tb">
+                <AlertTriangle size={15} className="books-load-error-icon" />
+                <div>
+                  File debits and credits balance internally, but no independent source Trial Balance was supplied to verify ending account balances or rule out missing/overlapping exports.
+                </div>
               </div>
             )}
             {rows.length > 0 && <PcMarsTransactions entries={rows} />}

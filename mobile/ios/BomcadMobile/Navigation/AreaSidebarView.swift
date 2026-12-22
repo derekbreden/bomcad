@@ -134,28 +134,28 @@ struct AreaSidebarView: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                if session.booksVaults.isEmpty {
+                if session.booksCompanies.isEmpty {
                     Text(session.booksError?.isPermissionDenied == true ? "Restricted access" : "No companies yet")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 } else if session.canSwitchBooksCompany {
                     Picker("Company", selection: Binding(
-                        get: { session.selectedBooksVaultSlug ?? session.booksVaults.first?.slug ?? "" },
+                        get: { session.selectedBooksCompanySlug ?? session.booksCompanies.first?.slug ?? "" },
                         set: { session.selectBooksCompany(slug: $0) }
                     )) {
-                        ForEach(session.booksVaults) { vault in
-                            Text(vault.displayName).tag(vault.slug)
+                        ForEach(session.booksCompanies) { company in
+                            Text(company.displayName).tag(company.slug)
                         }
                     }
                     .pickerStyle(.menu)
                     .font(.subheadline.weight(.semibold))
-                } else if let singleVault = session.selectedBooksVault ?? session.booksVaults.first {
-                    Text(singleVault.displayName)
+                } else if let singleCompany = session.selectedBooksCompany ?? session.booksCompanies.first {
+                    Text(singleCompany.displayName)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(2)
                 }
 
-                if let detail = session.selectedBooksVault?.detailSubtitle, !detail.isEmpty {
+                if let detail = session.selectedBooksCompany?.detailSubtitle, !detail.isEmpty {
                     Text(detail)
                         .font(.caption)
                         .foregroundStyle(.secondary)

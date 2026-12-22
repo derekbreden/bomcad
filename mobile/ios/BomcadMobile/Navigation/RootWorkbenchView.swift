@@ -308,14 +308,14 @@ struct RootWorkbenchView: View {
                     Menu {
                         if session.canSwitchBooksCompany {
                             Section("Company") {
-                                ForEach(session.booksVaults) { vault in
+                                ForEach(session.booksCompanies) { company in
                                     Button {
-                                        session.selectBooksCompany(slug: vault.slug)
+                                        session.selectBooksCompany(slug: company.slug)
                                     } label: {
-                                        if session.selectedBooksVaultSlug == vault.slug {
-                                            Label(vault.displayName, systemImage: "checkmark")
+                                        if session.selectedBooksCompanySlug == company.slug {
+                                            Label(company.displayName, systemImage: "checkmark")
                                         } else {
-                                            Text(vault.displayName)
+                                            Text(company.displayName)
                                         }
                                     }
                                 }
@@ -334,7 +334,7 @@ struct RootWorkbenchView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "books.vertical")
-                            Text(session.selectedBooksVault?.displayName ?? "Books")
+                            Text(session.selectedBooksCompany?.displayName ?? "Books")
                                 .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)
                         }
@@ -503,7 +503,7 @@ struct RootWorkbenchView: View {
 
     private var booksMenuSectionHeader: String {
         if !session.canSwitchBooksCompany,
-           let single = session.selectedBooksVault ?? session.booksVaults.first
+           let single = session.selectedBooksCompany ?? session.booksCompanies.first
         {
             return single.displayName
         }
@@ -527,7 +527,7 @@ struct RootWorkbenchView: View {
         case .operations(let route):
             return route.title
         case .books(let section):
-            if let company = session.selectedBooksVault?.displayName {
+            if let company = session.selectedBooksCompany?.displayName {
                 return "\(section.title) · \(company)"
             }
             return section.title

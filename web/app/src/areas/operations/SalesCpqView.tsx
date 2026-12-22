@@ -101,7 +101,7 @@ import { usePageAddress } from "../../lib/usePageAddress";
 import { reviewForStudy } from "../issues/StudyReview";
 import { approvedChange } from "../issues/engineeringReview";
 import { acceptedShipDate, requestedShipDate, studyOf } from "./SalesStudy";
-import { follows, useQuoteCorrections } from "./quoteCorrections";
+import { useQuoteCorrections } from "./quoteCorrections";
 import { leadDays, OrderDates, ProductionDates } from "./SalesSchedule";
 import { SalesQuoteEditor } from "./SalesQuoteEditor";
 import { changeSampleHold, recordSampleQuote, sampleQuoteOrder, saveSampleOrder } from "./SalesSampleOrders";
@@ -414,6 +414,7 @@ interface QuoteRevisionEntry {
   option_count?: number;
   sent_at?: string | null;
   accepted_at?: string | null;
+  customer_po?: string | null;
   expired_at?: string | null;
   revised_at?: string | null;
   customer_request?: string | null;
@@ -4438,9 +4439,9 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
       cam_nre_flat: camNreFlat.toFixed(2),
       cycle_minutes_per_pc: cycleMinutesPerPc.toFixed(2),
       machine_rate_per_hr: machineRatePerHr.toFixed(2),
-      outside_process_min_lot: outsideMinLot.toFixed(2),
+      outside_process_min_lot_charge: outsideMinLot.toFixed(2),
       outside_process_per_pc: outsidePerPc.toFixed(2),
-      scrap_allowance_pct: scrapPct.toFixed(2),
+      material_scrap_factor: (scrapPct / 100).toFixed(4),
       target_margin_pct: marginPct.toFixed(2),
       lead_days_base: leadDaysBase,
       quantities,
@@ -8288,8 +8289,6 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               key={JSON.stringify([activeTenant, activeCompany, focusedQuote.id])}
               quote={focusedQuote}
               correction={corrections.get(focusedQuote.id)}
-              original={unifiedQuotes.find(q => q.id === follows(focusedQuote) && q.customerId === focusedQuote.customerId && studyOf(q))}
-              onOpenQuote={openQuote}
               onCorrect={study => {
                 setQuoteStudy({ study, original: focusedQuote });
                 setFocusedQuoteId(null);
@@ -12167,7 +12166,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                       <td data-label="Status">
                         <span className={`status-signal ${revSignalTone}`}>
                           <span className="dot" />
-                          <span>{revDisplayStatus}</span>
+                          <span>{revDisplayStatus}{rev.customer_po ? ` · PO ${rev.customer_po}` : ""}</span>
                         </span>
                       </td>
                       {revisionRequests && <td data-label="Customer request" className="cell-muted">{rev.customer_request || rev.reason || "—"}</td>}

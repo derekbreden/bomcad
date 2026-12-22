@@ -195,9 +195,21 @@ pub(crate) fn save_revision(
     db: &TenantDb,
     actor: &Actor,
     stored: &StoredEntity<QuoteEstimateRecord>,
+    next: QuoteEstimateRecord,
+    reason: Option<String>,
+    customer_request: Option<String>,
+) -> SalesOrdersResult<QuoteEstimateRecord> {
+    save_revision_checked(db, actor, stored, next, reason, customer_request, false)
+}
+
+fn save_revision_checked(
+    db: &TenantDb,
+    actor: &Actor,
+    stored: &StoredEntity<QuoteEstimateRecord>,
     mut next: QuoteEstimateRecord,
     reason: Option<String>,
     customer_request: Option<String>,
+    verify_correction: bool,
 ) -> SalesOrdersResult<QuoteEstimateRecord> {
     if next.customer_document.as_ref().and_then(CustomerDocument::revision_count).is_none() {
         next.revision = stored.data.revision + 1;
@@ -229,6 +241,33 @@ pub(crate) fn save_revision(
             .map_err(|e| SalesOrdersError::Internal(format!("serializing revision: {e}")))?,
     );
     Ok(db.with_writer_tx(|tx| {
+        if verify_correction {
+            let prior_study = alternatives::display_line(&stored.data)
+                .and_then(|l| l.configuration_json.as_ref())
+                .and_then(|v| v.get("study"))
+                .ok_or_else(|| {
+                    ErpError::Validation(
+                        "accepted quotes are finalized and cannot be revised".into(),
+                    )
+                })?;
+            let new_study = next
+                .lines
+                .first()
+                .and_then(|l| l.configuration_json.as_ref())
+                .and_then(|v| v.get("study"))
+                .ok_or_else(|| {
+                    ErpError::Validation(
+                        "Check the corrected engineering revision, quantity and price before saving."
+                            .into(),
+                    )
+                })?;
+            if bomcad_issues::require_study_approval(tx, &next.company, prior_study).is_ok() {
+                return Err(ErpError::Validation(
+                    "accepted quotes are finalized and cannot be revised".into(),
+                ));
+            }
+            bomcad_issues::require_study_approval(tx, &next.company, new_study)?;
+        }
         let saved = MasterStore::update(tx, &next, stored.version)?.data;
         TenantDb::append_events_in_tx(tx, &[event])?;
         Ok(saved)
@@ -430,7 +469,15 @@ pub fn revise_quote(
             "converted quotes are finalized and cannot be revised".into(),
         ));
     }
-    if current == "accepted" {
+    let customer_request = trimmed(req.customer_request.as_deref());
+    let is_correction = req.proposed_lines.is_some()
+        && customer_request.is_none()
+        && req.offer_key.is_none()
+        && alternatives::display_line(source)
+            .and_then(|l| l.configuration_json.as_ref())
+            .and_then(|v| v.get("study"))
+            .is_some();
+    if current == "accepted" && !is_correction {
         return Err(SalesOrdersError::Validation(
             "accepted quotes are finalized and cannot be revised".into(),
         ));
@@ -475,8 +522,26 @@ pub fn revise_quote(
         }
         next.tax_amount = tax.round_dp(2);
     }
-    let customer_request = trimmed(req.customer_request.as_deref());
-    if req.proposed_lines.is_some() || req.offer_key.is_some() || customer_request.is_some() {
+    if is_correction {
+        if req.lines.is_some()
+            || req.tax_amount.is_some()
+            || next.valid_until.is_some_and(|d| d < today)
+        {
+            return Err(SalesOrdersError::Validation(
+                "Check the corrected engineering revision, quantity and price before saving."
+                    .into(),
+            ));
+        }
+        let lines = req.proposed_lines.ok_or_else(|| {
+            SalesOrdersError::Validation(
+                "Check the corrected engineering revision, quantity and price before saving."
+                    .into(),
+            )
+        })?;
+        next.lines = reply::correction_lines(db, source, lines, today)?;
+        next.mode = QuoteMode::StandardLines;
+        next.qty_options.clear();
+    } else if req.proposed_lines.is_some() || req.offer_key.is_some() || customer_request.is_some() {
         let invalid = || {
             SalesOrdersError::Validation("Start the revised offer from a current customer reply.".into())
         };
@@ -541,7 +606,15 @@ pub fn revise_quote(
         next.lines = configuration::price_basis(db, &company, rebuilt)?;
     }
 
-    let saved = save_revision(db, caller.actor, &stored, next, trimmed(req.reason.as_deref()), customer_request)?;
+    let saved = save_revision_checked(
+        db,
+        caller.actor,
+        &stored,
+        next,
+        trimmed(req.reason.as_deref()),
+        customer_request,
+        is_correction,
+    )?;
     Ok(SalesOrdersOutcome::ok(json!({
         "revision": saved.revision,
         "lifecycle_status": "draft",
@@ -622,6 +695,9 @@ pub fn quote_revisions(
     events.sort_by_key(|event| event.seq);
 
     let describe = |quote: &QuoteEstimateRecord, status: &str| {
+        let study = alternatives::display_line(quote)
+            .and_then(|l| l.configuration_json.as_ref())
+            .and_then(|cfg| cfg.get("study"));
         json!({
             "revision": quote.revision,
             "title": quote.title,
@@ -632,6 +708,8 @@ pub fn quote_revisions(
             "tax_amount": format!("{:.2}", quote.tax_amount),
             "grand_total": grand_total(quote).map(|total| format!("{total:.2}")),
             "notes": quote.notes,
+            "lines": quote.lines,
+            "study": study,
         })
     };
     let mut revisions = Vec::new();
@@ -664,6 +742,9 @@ pub fn quote_revisions(
                 moments.insert(format!("{}_at", step.to_status), json!(step.occurred_at));
                 if let Some(email) = step.recipient_email {
                     moments.insert("recipient_email".into(), json!(email));
+                }
+                if let Some(po) = step.customer_po {
+                    moments.insert("customer_po".into(), json!(po));
                 }
             }
             _ => {}

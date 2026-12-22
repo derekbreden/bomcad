@@ -520,7 +520,7 @@ public final class WebAppBridge: NSObject, WKScriptMessageHandlerWithReply, WKUR
 
     // MARK: WKScriptMessageHandlerWithReply
 
-    private struct V2BridgeReply: Decodable, Sendable {
+    private struct ApiBridgeReply: Decodable, Sendable {
         let status: Int
         let contentType: String?
         let contentDisposition: String?
@@ -628,7 +628,7 @@ public final class WebAppBridge: NSObject, WKScriptMessageHandlerWithReply, WKUR
                     args["headers"] = .object(clean)
                 }
             }
-            let reply: V2BridgeReply = try await requests.call("api.request", args)
+            let reply: ApiBridgeReply = try await requests.call("api.request", args)
             var out: [String: Any] = [
                 "status": reply.status,
                 "contentType": reply.contentType ?? "application/octet-stream",

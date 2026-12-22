@@ -8,17 +8,17 @@ use std::sync::Arc;
 
 use bomcad_books::assets_loans::{
     DepreciationMethod, DepreciationTaxRegime, LoanKind, LoanRecord, PaymentFrequency,
-    PostDepreciationRunV2Request, RegisterFixedAssetV2Request, amortization_schedule,
+    PostDepreciationRunRequest, RegisterFixedAssetRequest, amortization_schedule,
     preview_depreciation, register_fixed_asset,
 };
 use bomcad_books::builds_sales::list_customer_invoices;
 use bomcad_books::export_zip::build_accountant_zip_bytes_extended;
 use bomcad_books::purchasing::{
-    PayBillV2Request, RecordBillV2Request, list_vendor_bills, pay_vendor_bill, record_vendor_bill,
+    PayBillRequest, RecordBillRequest, list_vendor_bills, pay_vendor_bill, record_vendor_bill,
 };
 use bomcad_books::reports::{CloseMonthRequest, close_month, financial_statements};
 use bomcad_books::tax_payroll::{
-    PayrollLineV2Input, PayrollRegisterImportV2Request, import_payroll_register,
+    PayrollLineInput, PayrollRegisterImportRequest, import_payroll_register,
 };
 use bomcad_books::types::{AccountingBasis, ActionSignOff};
 use bomcad_books::verify::verify_tenant_db;
@@ -221,8 +221,8 @@ fn quickbooks_sample_iif_roundtrip_verifies_cash_pnl_tax_hints_conflict_guard_an
         QuickBooksImporter::import_payload(sample_iif(), &db, &opts).expect("replay");
     assert!(replay.committed);
     assert_eq!(replay.journals_persisted, 0);
-    let v2 = verify_tenant_db(&db, Some(&company)).expect("verify replay");
-    assert_eq!(v1.audit_digest_sha256, v2.audit_digest_sha256);
+    let second = verify_tenant_db(&db, Some(&company)).expect("verify replay");
+    assert_eq!(v1.audit_digest_sha256, second.audit_digest_sha256);
 
     let modified_iif = sample_iif().replace("1850.00", "1950.00");
     let conflict =
@@ -356,7 +356,7 @@ fn eur_vendor_bill_revalues_settles_with_exact_fx_loss_and_passes_verify() {
     // Reject EUR bill missing fx_rate_to_functional.
     let missing_fx = record_vendor_bill(
         &ws,
-        RecordBillV2Request {
+        RecordBillRequest {
             bill_id: "EUR-NO-FX".into(),
             date: d(2026, 1, 10),
             due_date: Some(d(2026, 2, 10)),
@@ -384,7 +384,7 @@ fn eur_vendor_bill_revalues_settles_with_exact_fx_loss_and_passes_verify() {
     // Record €100 bill at 1.10 -> $110.00 functional AP.
     let bill = record_vendor_bill(
         &ws,
-        RecordBillV2Request {
+        RecordBillRequest {
             bill_id: "EUR-100".into(),
             date: d(2026, 1, 10),
             due_date: Some(d(2026, 2, 10)),
@@ -443,7 +443,7 @@ fn eur_vendor_bill_revalues_settles_with_exact_fx_loss_and_passes_verify() {
     // Settle €100 at 1.12 -> clears AP to $0.00 and leaves exact cumulative $2.00 FX loss.
     let paid = pay_vendor_bill(
         &ws,
-        PayBillV2Request {
+        PayBillRequest {
             payment_id: "PAY-EUR-100".into(),
             bill_id: "EUR-100".into(),
             vendor_id: Some("V-EURO".into()),
@@ -498,7 +498,7 @@ fn payroll_closed_remittance_is_atomic_loan_month_end_keeps_5_payments_and_resto
 
     let closed_err = import_payroll_register(
         &ws,
-        PayrollRegisterImportV2Request {
+        PayrollRegisterImportRequest {
             batch_id: "PR-2026-01".into(),
             provider_name: "Gusto".into(),
             pay_period_start: d(2026, 1, 1),
@@ -508,7 +508,7 @@ fn payroll_closed_remittance_is_atomic_loan_month_end_keeps_5_payments_and_resto
             tax_remittance_date: Some(d(2026, 2, 2)),
             payroll_form: "943".into(),
             is_agricultural_form_943: true,
-            lines: vec![PayrollLineV2Input {
+            lines: vec![PayrollLineInput {
                 cost_center: "ORCHARD".into(),
                 gross_wages: dec("1000.00"),
                 employer_taxes: dec("76.50"),
@@ -540,7 +540,7 @@ fn payroll_closed_remittance_is_atomic_loan_month_end_keeps_5_payments_and_resto
     // Valid January payroll with Jan 31 remittance succeeds, then modified batch fails closed.
     let ok_pr = import_payroll_register(
         &ws,
-        PayrollRegisterImportV2Request {
+        PayrollRegisterImportRequest {
             batch_id: "PR-2026-01-OK".into(),
             provider_name: "Gusto".into(),
             pay_period_start: d(2026, 1, 1),
@@ -550,7 +550,7 @@ fn payroll_closed_remittance_is_atomic_loan_month_end_keeps_5_payments_and_resto
             tax_remittance_date: Some(d(2026, 1, 31)),
             payroll_form: "943".into(),
             is_agricultural_form_943: true,
-            lines: vec![PayrollLineV2Input {
+            lines: vec![PayrollLineInput {
                 cost_center: "ORCHARD".into(),
                 gross_wages: dec("1000.00"),
                 employer_taxes: dec("76.50"),
@@ -568,7 +568,7 @@ fn payroll_closed_remittance_is_atomic_loan_month_end_keeps_5_payments_and_resto
 
     let modified_pr = import_payroll_register(
         &ws,
-        PayrollRegisterImportV2Request {
+        PayrollRegisterImportRequest {
             batch_id: "PR-2026-01-OK".into(),
             provider_name: "Gusto".into(),
             pay_period_start: d(2026, 1, 1),
@@ -578,7 +578,7 @@ fn payroll_closed_remittance_is_atomic_loan_month_end_keeps_5_payments_and_resto
             tax_remittance_date: Some(d(2026, 1, 31)),
             payroll_form: "943".into(),
             is_agricultural_form_943: true,
-            lines: vec![PayrollLineV2Input {
+            lines: vec![PayrollLineInput {
                 cost_center: "ORCHARD".into(),
                 gross_wages: dec("1100.00"),
                 employer_taxes: dec("84.15"),
@@ -633,7 +633,7 @@ fn payroll_closed_remittance_is_atomic_loan_month_end_keeps_5_payments_and_resto
     // 3. Bonus depreciation uses acquisition_date when distinct from in_service_date.
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "FA-SPRAYER-PRE".into(),
             name: "Orchard Sprayer (Acquired 2024)".into(),
             category: "equipment".into(),
@@ -665,7 +665,7 @@ fn payroll_closed_remittance_is_atomic_loan_month_end_keeps_5_payments_and_resto
     .expect("register asset");
     let sched = preview_depreciation(
         &ws,
-        &PostDepreciationRunV2Request {
+        &PostDepreciationRunRequest {
             run_id: "DEP-2026".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -878,7 +878,7 @@ proptest! {
 fn advisor_hardening_cpa_gate_dates_qbo_eur_readonly_idem_banking_and_tax() {
     use bomcad_books::banking::{ImportStatementRequest, StatementFormat, import_statement};
     use bomcad_books::export_zip::export_quickbooks_iif;
-    use bomcad_books::tax_payroll::{BoundedUsTaxV2Request, calculate_bounded_us_tax};
+    use bomcad_books::tax_payroll::{BoundedUsTaxRequest, calculate_bounded_us_tax};
     use bomcad_platform_db::{HttpIdempotencyClaim, HttpIdempotencyScope};
 
     let dir = tempfile::tempdir().unwrap();
@@ -1057,7 +1057,7 @@ fn advisor_hardening_cpa_gate_dates_qbo_eur_readonly_idem_banking_and_tax() {
     // 5. Unknown sales-tax exemption certificate fails closed instead of synthesizing an exemption.
     let unk_cert = calculate_bounded_us_tax(
         &ws_bank,
-        BoundedUsTaxV2Request {
+        BoundedUsTaxRequest {
             date: d(2026, 6, 1),
             ship_to_state: "NE".into(),
             ship_to_city: "Omaha".into(),
@@ -1347,8 +1347,8 @@ fn advisor_hardening_cpa_gate_dates_qbo_eur_readonly_idem_banking_and_tax() {
 #[test]
 fn fx_account_isolation_iif_docnum_conflict_schedule_f_and_partial_registers() {
     use bomcad_books::{
-        BooksWorkspace, ImportStatementRequest, LoanKind, PayBillV2Request, PaymentFrequency,
-        RecordBillV2Request, RecordVendorCreditRequest, RegisterLoanRequest, StatementFormat,
+        BooksWorkspace, ImportStatementRequest, LoanKind, PayBillRequest, PaymentFrequency,
+        RecordBillRequest, RecordVendorCreditRequest, RegisterLoanRequest, StatementFormat,
         build_accountant_zip_bytes_extended, import_cpa_adjusting_entries_csv, import_statement,
         list_accounts, list_checks, list_vendor_bills, pay_vendor_bill, record_vendor_bill,
         record_vendor_credit, register_loan, verify_workspace,
@@ -1400,7 +1400,7 @@ fn fx_account_isolation_iif_docnum_conflict_schedule_f_and_partial_registers() {
     assert!(rep_cedar.committed, "{rep_cedar:#?}");
     let ws_cedar = BooksWorkspace::open_read_only(Arc::clone(&db_cedar), company.clone()).unwrap();
 
-    let eur_bill_req = |fx: &str| RecordBillV2Request {
+    let eur_bill_req = |fx: &str| RecordBillRequest {
         bill_id: "EUR-901".into(),
         vendor_id: "EURO".into(),
         vendor_name: "Euro Spindles GmbH".into(),
@@ -1453,7 +1453,7 @@ fn fx_account_isolation_iif_docnum_conflict_schedule_f_and_partial_registers() {
     assert_eq!(credit.functional_amount, Some(dec("-110.00")));
 
     // Pay remaining EUR 900 at 1.15 ($1,035 vs $990 booked -> $45.00 realized FX loss on 6910, not 6100).
-    let pay_eur_req = |fx: &str| PayBillV2Request {
+    let pay_eur_req = |fx: &str| PayBillRequest {
         payment_id: "PAY-EUR-901".into(),
         bill_id: "EUR-901".into(),
         vendor_id: Some("EURO".into()),

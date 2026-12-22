@@ -480,22 +480,29 @@ impl TenantDb {
     ///
     /// Starts at `1` on first allocation for each `prefix_key`.
     pub fn next_sequence(&self, prefix_key: &str) -> ErpResult<u64> {
+        self.with_writer_tx(|tx| Self::next_sequence_in_tx(tx, prefix_key))
+    }
+
+    /// Allocates the next monotonic sequence number for `prefix_key` inside an active write
+    /// transaction so sequence increments roll back cleanly with the surrounding mutation.
+    pub fn next_sequence_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        prefix_key: &str,
+    ) -> ErpResult<u64> {
         let key = prefix_key.trim();
         if key.is_empty() {
             return Err(ErpError::Validation(
                 "sequence prefix_key must not be empty".into(),
             ));
         }
-        self.with_writer_tx(|tx| {
-            let allocated: i64 = tx.query_row(
-                "INSERT INTO proj_sequences (seq_key, next_val) VALUES (?1, 2) \
-                 ON CONFLICT(seq_key) DO UPDATE SET next_val = proj_sequences.next_val + 1 \
-                 RETURNING next_val - 1",
-                params![key],
-                |r| r.get(0),
-            )?;
-            Ok(allocated as u64)
-        })
+        let allocated: i64 = tx.query_row(
+            "INSERT INTO proj_sequences (seq_key, next_val) VALUES (?1, 2) \
+             ON CONFLICT(seq_key) DO UPDATE SET next_val = proj_sequences.next_val + 1 \
+             RETURNING next_val - 1",
+            params![key],
+            |r| r.get(0),
+        )?;
+        Ok(allocated as u64)
     }
 
     /// Rebuilds every materialized `proj_*` table cleanly from the canonical `events` table inside

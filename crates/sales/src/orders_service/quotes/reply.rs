@@ -114,6 +114,34 @@ pub fn accepted_terms(
     Ok(current)
 }
 
+fn check_proposed_line(line: &QuoteLineRecord, err: impl Fn() -> ErpError) -> ErpResult<&Value> {
+    if line.qty <= Decimal::ZERO
+        || line.description.trim().is_empty()
+        || line.unit_price < Decimal::ZERO
+        || line.unit_price.round_dp(2) != line.unit_price
+        || line.qty.checked_mul(line.unit_price).map(|s| {
+            s.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+        }) != Some(line.line_total)
+    {
+        return Err(err());
+    }
+    let config = line.configuration_json.as_ref().unwrap_or(&Value::Null);
+    if [
+        "pickup_hold",
+        "repeat_cost",
+        "repeat_order_id",
+        "quote_id",
+        "service_visit_id",
+        "replaces_quote_id",
+    ]
+    .iter()
+    .any(|field| config.get(*field).is_some())
+    {
+        return Err(err());
+    }
+    Ok(config)
+}
+
 pub fn proposed_lines(
     db: &TenantDb,
     source: &QuoteEstimateRecord,
@@ -131,30 +159,7 @@ pub fn proposed_lines(
         .and_then(|v| v.get("study"));
     let mut changed = false;
     for (index, line) in lines.iter().enumerate() {
-        if line.qty <= Decimal::ZERO
-            || line.description.trim().is_empty()
-            || line.unit_price < Decimal::ZERO
-            || line.unit_price.round_dp(2) != line.unit_price
-            || line.qty.checked_mul(line.unit_price).map(|s| {
-                s.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
-            }) != Some(line.line_total)
-        {
-            return Err(invalid());
-        }
-        let config = line.configuration_json.as_ref().unwrap_or(&Value::Null);
-        if [
-            "pickup_hold",
-            "repeat_cost",
-            "repeat_order_id",
-            "quote_id",
-            "service_visit_id",
-            "replaces_quote_id",
-        ]
-        .iter()
-        .any(|field| config.get(*field).is_some())
-        {
-            return Err(invalid());
-        }
+        let config = check_proposed_line(line, invalid)?;
         if let Some(study) = config.get("study") {
             let prior = original.ok_or_else(invalid)?;
             let plant = prior["plant"].as_str().ok_or_else(invalid)?;
@@ -192,4 +197,59 @@ pub fn proposed_lines(
         return Err(invalid());
     }
     configuration::price_basis(db, &source.company, lines).map_err(|_| invalid())
+}
+
+/// Validates an engineering correction replacing an unapproved or returned study on line 0
+/// with an approved replacement study under the same quote number.
+pub fn correction_lines(
+    db: &TenantDb,
+    source: &QuoteEstimateRecord,
+    lines: Vec<QuoteLineRecord>,
+    today: NaiveDate,
+) -> SalesOrdersResult<Vec<QuoteLineRecord>> {
+    let invalid = || {
+        SalesOrdersError::Validation(
+            "Check the corrected engineering revision, quantity and price before saving.".into(),
+        )
+    };
+    if lines.is_empty() || !source.tax_amount.is_zero() {
+        return Err(invalid());
+    }
+    let prior = alternatives::display_line(source)
+        .and_then(|l| l.configuration_json.as_ref())
+        .and_then(|v| v.get("study"))
+        .ok_or_else(invalid)?;
+    let mut changed = false;
+    for (index, line) in lines.iter().enumerate() {
+        let config = check_proposed_line(line, || {
+            ErpError::Validation(
+                "Check the corrected engineering revision, quantity and price before saving."
+                    .into(),
+            )
+        })?;
+        if let Some(study) = config.get("study") {
+            let plant = prior["plant"].as_str().ok_or_else(invalid)?;
+            if index != 0
+                || study["company"] != source.company.as_str()
+                || ["plant", "company", "bomId", "partId"]
+                    .iter()
+                    .any(|k| study[*k] != prior[*k])
+                || study["toRevision"] == prior["toRevision"]
+                || study["unitPrice"]
+                    .as_str()
+                    .and_then(|p| p.parse::<Decimal>().ok())
+                    != Some(line.unit_price)
+            {
+                return Err(invalid());
+            }
+            configuration::checked_batch(line, config, study, &PlantId::new(plant), today)?;
+            changed = true;
+        } else if configuration::is_configured(line) {
+            return Err(invalid());
+        }
+    }
+    if !changed {
+        return Err(invalid());
+    }
+    configuration::price_basis(db, &source.company, lines)
 }

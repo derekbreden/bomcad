@@ -42,7 +42,7 @@ final class BomcadWebViewController: NSObject {
     private var activePhotoCoordinator: NativePhotoCaptureCoordinator?
     private var lastLoadedHash: String?
     private var hasInitialLoad = false
-    private(set) var desiredBooksVaultSlug: String?
+    private(set) var desiredBooksCompanySlug: String?
     private(set) var desiredEntityFilter: String?
     private var progressObservation: NSKeyValueObservation?
     private var loadingObservation: NSKeyValueObservation?
@@ -200,11 +200,11 @@ final class BomcadWebViewController: NSObject {
         if webView.canGoForward { webView.goForward() }
     }
 
-    func selectBooksVault(_ slug: String) {
+    func selectBooksCompany(_ slug: String) {
         let trimmed = slug.trimmingCharacters(in: .whitespacesAndNewlines)
-        desiredBooksVaultSlug = trimmed.isEmpty ? nil : trimmed
+        desiredBooksCompanySlug = trimmed.isEmpty ? nil : trimmed
         guard !trimmed.isEmpty, hasInitialLoad else { return }
-        webView.evaluateJavaScript(WebChromeInjection.selectBooksVaultJS(trimmed)) { _, _ in }
+        webView.evaluateJavaScript(WebChromeInjection.selectBooksCompanyJS(trimmed)) { _, _ in }
     }
 
     func selectEntityFilter(_ companyCode: String) {
@@ -218,8 +218,8 @@ final class BomcadWebViewController: NSObject {
         guard hasInitialLoad else { return }
         let normalized = hash.hasPrefix("#") ? hash : "#\(hash)"
         if normalized == "#books" || normalized.hasPrefix("#books/") || normalized.hasPrefix("#books?") {
-            if let slug = desiredBooksVaultSlug, !slug.isEmpty {
-                webView.evaluateJavaScript(WebChromeInjection.selectBooksVaultJS(slug)) { _, _ in }
+            if let slug = desiredBooksCompanySlug, !slug.isEmpty {
+                webView.evaluateJavaScript(WebChromeInjection.selectBooksCompanyJS(slug)) { _, _ in }
             }
         } else if !normalized.hasPrefix("#engineering") {
             if let code = desiredEntityFilter {
@@ -418,9 +418,9 @@ extension BomcadWebViewController: WKScriptMessageHandler {
                 lastLoadedHash = hash
                 syncQueuedContext(forHash: hash)
                 onBridgeMessage?(parsed)
-            case .booksVaultChanged(let vaultSlug, _):
-                if !vaultSlug.isEmpty {
-                    desiredBooksVaultSlug = vaultSlug
+            case .booksCompanyChanged(let companySlug, _):
+                if !companySlug.isEmpty {
+                    desiredBooksCompanySlug = companySlug
                 }
                 onBridgeMessage?(parsed)
             case .entityFilterChanged(let companyCode):

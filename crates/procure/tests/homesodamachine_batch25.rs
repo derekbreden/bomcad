@@ -2540,6 +2540,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             lot_sizing: pack_multiple,
             make_or_buy,
             unit_cost,
+            ..Default::default()
         });
 
         if let Some(ref bom) = mat.bom {
@@ -2610,6 +2611,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             lot_sizing: kit_pack,
             make_or_buy: MakeOrBuy::Buy,
             unit_cost: kit_unit_cost,
+            ..Default::default()
         });
     }
 
@@ -2636,6 +2638,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
             due_date: mrp_due_date,
             qty: batch_dec,
         }],
+        ..Default::default()
     };
 
     let mrp_out = run_mrp(&mrp_input).expect("bomcad-mrp run_mrp must succeed on multi-level BOM");
@@ -4443,6 +4446,7 @@ fn rt5_p2_p1_04_synthetic_batch25_bom_netting_pack_conversion_and_donor_kit_mrp(
             lot_sizing: LotSizingRule::LotForLot,
             make_or_buy: MakeOrBuy::Make,
             unit_cost: Decimal::ZERO,
+            ..Default::default()
         },
         MrpPart {
             part_id: PartId::new("SYN-0105"),
@@ -4452,6 +4456,7 @@ fn rt5_p2_p1_04_synthetic_batch25_bom_netting_pack_conversion_and_donor_kit_mrp(
             lot_sizing: LotSizingRule::LotForLot, // unit-mismatched m spool NOT applied to ea!
             make_or_buy: MakeOrBuy::Buy,
             unit_cost: Decimal::ONE,
+            ..Default::default()
         },
         MrpPart {
             part_id: PartId::new("SYN-0110"),
@@ -4461,6 +4466,7 @@ fn rt5_p2_p1_04_synthetic_batch25_bom_netting_pack_conversion_and_donor_kit_mrp(
             lot_sizing: LotSizingRule::LotForLot, // unit-mismatched ft coil NOT applied to cut set!
             make_or_buy: MakeOrBuy::Buy,
             unit_cost: Decimal::ONE,
+            ..Default::default()
         },
         MrpPart {
             part_id: PartId::new("SYN-0109"),
@@ -4470,6 +4476,7 @@ fn rt5_p2_p1_04_synthetic_batch25_bom_netting_pack_conversion_and_donor_kit_mrp(
             lot_sizing: LotSizingRule::PackMultiple(hose_pack_in), // 6 ft -> 72 in
             make_or_buy: MakeOrBuy::Buy,
             unit_cost: Decimal::ONE,
+            ..Default::default()
         },
         MrpPart {
             part_id: PartId::new("B0SYNKIT01"),
@@ -4479,6 +4486,7 @@ fn rt5_p2_p1_04_synthetic_batch25_bom_netting_pack_conversion_and_donor_kit_mrp(
             lot_sizing: LotSizingRule::LotForLot,
             make_or_buy: MakeOrBuy::Buy,
             unit_cost: Decimal::from(20),
+            ..Default::default()
         },
     ];
     let mut mrp_edges = vec![
@@ -4498,6 +4506,7 @@ fn rt5_p2_p1_04_synthetic_batch25_bom_netting_pack_conversion_and_donor_kit_mrp(
             lot_sizing: LotSizingRule::LotForLot,
             make_or_buy: MakeOrBuy::Make,
             unit_cost: Decimal::ZERO,
+            ..Default::default()
         });
         mrp_edges.push(BomEdge::new(PartId::new("SYN-0340"), pid.clone(), Decimal::ONE));
         if mid == primary_kit_member {
@@ -4522,6 +4531,7 @@ fn rt5_p2_p1_04_synthetic_batch25_bom_netting_pack_conversion_and_donor_kit_mrp(
             due_date: cal.add_working_days(planning_date, 2),
             qty: Decimal::from(BATCH_UNITS),
         }],
+        ..Default::default()
     })
     .unwrap();
 

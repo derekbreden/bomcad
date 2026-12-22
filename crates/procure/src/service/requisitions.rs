@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
-    AccountCode, Currency, EventEnvelope, EventFilter, EventStore, JournalEntry, PartId,
+    AccountCode, Currency, ErpError, EventEnvelope, EventFilter, EventStore, JournalEntry, PartId,
     Permission, PlantId, Unit, VendorId,
 };
 use bomcad_ledger::inventory_service::{
@@ -22,12 +22,14 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::orders::{CreatePoLineInput, CreatePoRequest, create_po};
+use super::orders::{
+    CreatePoLineInput, CreatePoRequest, commit_po_plan_in_tx, validate_po_plan,
+};
 use super::{
     FlexAddress, NonStockPrMeta, OneTimeVendorRequestRecord, PERMS_NON_STOCK_PR,
     PERMS_OTV_DECISION, PERMS_OTV_REQUEST, ProcureCaller, ProcureOutcome, ProcureServiceError,
     ProcureServiceResult, find_otv_for_pr, find_pending_otv_for_pr, load_non_stock_pr_meta_map,
-    load_one_time_vendor_requests,
+    load_one_time_vendor_requests, next_po_id_in_tx,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -44,6 +46,8 @@ pub struct ConvertRequisitionsRequest {
     pub expected_date: Option<String>,
     #[serde(default)]
     pub currency: Option<String>,
+    #[serde(default)]
+    pub fx_rate_to_functional: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -189,10 +193,22 @@ pub fn convert_requisitions_to_po(
         ));
     }
 
+    let mut seen_ids = BTreeSet::new();
     let mut req_records = Vec::new();
     for rid in &req.requisition_ids {
+        let trimmed = rid.trim();
+        if trimmed.is_empty() {
+            return Err(ProcureServiceError::Validation(
+                "requisition_ids must not contain empty IDs".into(),
+            ));
+        }
+        if !seen_ids.insert(trimmed.to_string()) {
+            return Err(ProcureServiceError::Validation(format!(
+                "duplicate requisition id '{trimmed}' in conversion batch"
+            )));
+        }
         let stored = db
-            .with_reader(|conn| MasterStore::get::<PurchaseRequisitionRecord>(conn, rid.trim()))?
+            .with_reader(|conn| MasterStore::get::<PurchaseRequisitionRecord>(conn, trimmed))?
             .ok_or_else(|| ProcureServiceError::NotFound(format!("requisition '{rid}' not found")))?;
         if stored.data.company != company {
             return Err(ProcureServiceError::NotFound(format!(
@@ -387,7 +403,7 @@ pub fn convert_requisitions_to_po(
         });
     }
 
-    let created = create_po(
+    let po_plan = validate_po_plan(
         db,
         caller,
         CreatePoRequest {
@@ -399,45 +415,66 @@ pub fn convert_requisitions_to_po(
             expected_date: Some(expected_date.to_string()),
             required_date: req_records.iter().map(|r| r.data.needed_date).min().map(|d| d.to_string()),
             currency: Some(currency.as_str().to_string()),
-            fx_rate_to_functional: None,
+            fx_rate_to_functional: req.fx_rate_to_functional.clone(),
             status: Some("issued".into()),
             is_subcontract: false,
             parent_wo_id: None,
             lines,
         },
     )?;
-    let po_id = created.data["record"]["id"].as_str().unwrap_or_default().to_string();
 
-    db.with_writer_tx(|tx| {
+    // Allocate PO ID, stage & append PO + PR events, insert master PO, and version-check/convert
+    // every requisition inside ONE atomic SQLite write transaction.
+    let (po, master_po) = db.with_writer_tx(|tx| {
+        let po_id = next_po_id_in_tx(tx, &company, order_date)?;
+
+        // Re-verify and update requisitions first inside the write lock so any concurrent buyer
+        // conversion or version drift aborts before any PO event or master row is written.
         for stored in &req_records {
-            let mut updated_pr = stored.data.clone();
+            let live = MasterStore::get::<PurchaseRequisitionRecord>(tx, &stored.data.id)?
+                .ok_or_else(|| {
+                    ErpError::NotFound(format!("requisition '{}' not found", stored.data.id))
+                })?;
+            if matches!(
+                live.data.status,
+                PurchaseRequisitionStatus::Converted | PurchaseRequisitionStatus::Cancelled
+            ) {
+                return Err(ErpError::ConcurrencyConflict {
+                    aggregate: format!("purchase_requisition:{}", stored.data.id),
+                    expected: stored.version,
+                    actual: live.version,
+                });
+            }
+            let mut updated_pr = live.data;
             updated_pr.status = PurchaseRequisitionStatus::Converted;
             updated_pr.converted_po_id = Some(po_id.clone());
             MasterStore::update(tx, &updated_pr, stored.version)?;
         }
-        Ok(())
-    })?;
 
-    let pr_conversion_events: Vec<EventEnvelope> = non_stock
-        .into_iter()
-        .map(|mut payload| {
-            payload["po_id"] = json!(po_id);
-            let pr_id = payload["pr_id"].as_str().unwrap_or_default().to_string();
-            EventEnvelope::new(
-                company.clone(),
-                Some(plant.clone()),
-                &caller.actor.id,
-                "procure",
-                "procure_non_stock_pr",
-                &pr_id,
-                "procure.non_stock_pr_converted",
-                payload,
-            )
-        })
-        .collect();
-    if !pr_conversion_events.is_empty() {
-        db.append(&pr_conversion_events)?;
-    }
+        let pr_conversion_events: Vec<EventEnvelope> = non_stock
+            .iter()
+            .map(|payload| {
+                let mut p = payload.clone();
+                p["po_id"] = json!(po_id);
+                let pr_id = p["pr_id"].as_str().unwrap_or_default().to_string();
+                EventEnvelope::new(
+                    company.clone(),
+                    Some(plant.clone()),
+                    &caller.actor.id,
+                    "procure",
+                    "procure_non_stock_pr",
+                    &pr_id,
+                    "procure.non_stock_pr_converted",
+                    p,
+                )
+            })
+            .collect();
+
+        let mut plan_with_id = po_plan;
+        plan_with_id.explicit_id = Some(po_id);
+        commit_po_plan_in_tx(tx, caller, plan_with_id, &pr_conversion_events)
+    })?;
+    let po_id = master_po.id.clone();
 
     let event = json!({
         "kind": "procure.requisitions_converted",
@@ -448,8 +485,8 @@ pub fn convert_requisitions_to_po(
     });
     Ok(ProcureOutcome::with_event(
         json!({
-            "purchase_order": created.data["purchase_order"],
-            "record": created.data["record"],
+            "purchase_order": po,
+            "record": master_po,
             "converted_requisition_ids": req.requisition_ids,
         }),
         event,
@@ -1647,6 +1684,7 @@ mod tests {
                 order_date: Some("2026-07-01".into()),
                 expected_date: Some("2026-07-15".into()),
                 currency: Some("USD".into()),
+                fx_rate_to_functional: None,
             },
         )
         .expect_err("P100 buyer converting P200 PR must be forbidden");
@@ -1679,6 +1717,7 @@ mod tests {
                 order_date: Some("2026-07-01".into()),
                 expected_date: Some("2026-07-15".into()),
                 currency: Some("USD".into()),
+                fx_rate_to_functional: None,
             },
         )
         .expect_err("mixed-plant batch must fail validation");
@@ -1695,6 +1734,7 @@ mod tests {
                 order_date: Some("2026-07-01".into()),
                 expected_date: Some("2026-07-15".into()),
                 currency: Some("USD".into()),
+                fx_rate_to_functional: None,
             },
         )
         .expect("same-plant batch conversion succeeds");

@@ -1950,8 +1950,8 @@ fn finalize_iif_tx(
         return;
     }
 
+    let cand_fp = journal_financial_fingerprint(&candidate_entry);
     if !tx.has_explicit_trns_id && !doc_num_clean.is_empty() {
-        let cand_fp = journal_financial_fingerprint(&candidate_entry);
         if staged
             .journals
             .iter()
@@ -1963,6 +1963,15 @@ fn finalize_iif_tx(
             ));
             return;
         }
+    } else if let Some(prev) = staged
+        .journals
+        .iter()
+        .find(|j| journal_financial_fingerprint(j) == cand_fp)
+    {
+        staged.warnings.push(format!(
+            "IIF line {} ({}): possible duplicate in this import batch — matches earlier staged transaction '{}' on posting date, reference, memo, accounts, and amounts under a different ID; verify with an independent Trial Balance before committing",
+            tx.line_no, tx.trns_id, prev.id
+        ));
     }
 
     let je_id = staged.unique_journal_id(&tx.trns_id);
@@ -2172,6 +2181,7 @@ fn stage_iif_subledger_doc(
                             quantity: Decimal::ONE,
                             unit_price: l.credit,
                             is_service: false,
+                            ..Default::default()
                         });
                     }
                 }
@@ -4322,6 +4332,7 @@ fn parse_qbo_json(input: &str, options: &QuickBooksImportOptions, staged: &mut S
                     quantity: qty,
                     unit_price,
                     is_service: false,
+                    ..Default::default()
                 });
             }
         }

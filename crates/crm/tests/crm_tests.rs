@@ -479,10 +479,12 @@ fn a_return_waits_for_its_goods_restocks_once_and_credits_through_books() {
                 quantity: Decimal::new(4, 0),
                 unit_price: Decimal::new(120, 0),
                 is_service: false,
+                ..Default::default()
             }],
             tax_amount: None,
             tax_note: String::new(),
             sign_off: ActionSignOff::owner_confirmed("u-ruth"),
+            ..Default::default()
         },
     )
     .expect("invoice");

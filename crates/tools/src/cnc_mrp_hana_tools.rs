@@ -32,7 +32,7 @@ use bomcad_print::nc_gcode::{NcAnalysisOptions, NcUnits, parse_nc_file, parse_nc
 use bomcad_procure::{PoLine, PoStatus, PurchaseOrder};
 use bomcad_quality::QualityEngine;
 use bomcad_query::cnc_analysis::{AlloyKind, DisplayUnits, StockAllowances, analyze_scene};
-use bomcad_sales::{JobQuoteCostModelV2, OutsideProcessStep, evaluate_qty_break_matrix_v2};
+use bomcad_sales::{JobQuoteCostModel, OutsideProcessStep, evaluate_qty_break_matrix};
 use bomcad_sap_bridge::hana::{
     DEFAULT_CUSTOM_TABLE_INLINE_CAP, HanaCsvExportDirSource, HanaSandboxStore,
     SqliteHanaMirrorSource, TableMappingStatus,
@@ -553,7 +553,7 @@ pub(crate) fn quote_matrix_evaluate(
         raw_scrap
     };
 
-    let model = JobQuoteCostModelV2 {
+    let model = JobQuoteCostModel {
         part_id: PartId::new(part_id),
         revision: Revision::new(revision),
         currency,
@@ -579,7 +579,7 @@ pub(crate) fn quote_matrix_evaluate(
             .unwrap_or(10),
     };
 
-    let matrix = evaluate_qty_break_matrix_v2(&model, &qtys).map_err(|e| {
+    let matrix = evaluate_qty_break_matrix(&model, &qtys).map_err(|e| {
         ToolResult::error(
             format!("quote matrix evaluation failed: {e}"),
             "Verify target_margin_pct is in [0, 100), scrap factor in [0, 1), and all rates are non-negative.",

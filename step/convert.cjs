@@ -271,13 +271,13 @@
       const u = pts[i][0] - mx;
       const v = pts[i][1] - my;
       const u2 = u * u;
-      const v2 = v * v;
+      const vSq = v * v;
       suu += u2;
       suv += u * v;
-      svv += v2;
+      svv += vSq;
       suuu += u2 * u;
-      svvv += v2 * v;
-      suvv += u * v2;
+      svvv += vSq * v;
+      suvv += u * vSq;
       svuu += v * u2;
     }
     const det = suu * svv - suv * suv;
@@ -619,7 +619,7 @@
    * Reads a CAD file's bytes with `occt` and returns the scene file bytes. `name` is the file's
    * name or path (it picks the format and starts every message); `src` is the SHA-256 of
    * `bytes` in hex. Pass `includeBrepSummary: true` to embed the optional `brep_summary` block
-   * in the scene header while keeping default mesh output 100% backwards-compatible.
+   * in the scene header while leaving the default mesh output unchanged.
    */
   function convert(occt, bytes, { name, src, linear = DEFAULT_LINEAR_MM, angular = DEFAULT_ANGULAR_DEG, includeBrepSummary = false }) {
     const { format, meshes } = readAndCheck(occt, bytes, { name, linear, angular });

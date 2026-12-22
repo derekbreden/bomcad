@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use bomcad_books::{
     AccountRole, AccountingBasis, ActionSignOff, BooksWorkspace, CloseMonthRequest,
-    CreateAccountV2Request, CreateFromLineRequest, ImportStatementOptionsRequest, LoanKind,
-    OpeningBalanceLine, OpeningBalanceRequest, PaymentFrequency, PayrollLineV2Input,
-    PayrollRegisterImportV2Request, PostDepreciationRunV2Request, PostManualJournalV2Request,
+    CreateAccountRequest, CreateFromLineRequest, ImportStatementOptionsRequest, LoanKind,
+    OpeningBalanceLine, OpeningBalanceRequest, PaymentFrequency, PayrollLineInput,
+    PayrollRegisterImportRequest, PostDepreciationRunRequest, PostManualJournalRequest,
     ProcessorPayoutRequest, RecordCustomerDepositRequest, RecordLoanPaymentRequest,
-    RegisterFixedAssetRequest, RegisterFixedAssetV2Request, RegisterLoanRequest, StatementFormat,
+    RegisterFixedAssetRequest, RegisterLoanRequest, StatementFormat,
     amortization_schedule, build_accountant_zip_bytes, close_month, create_account,
     create_and_match_from_statement, export_quickbooks_iif, financial_statements,
     import_payroll_register, import_statement_with_options, list_accounts, list_statement_lines,
@@ -351,7 +351,7 @@ fn month_close_and_verify_agree_on_deposits_across_accounts_and_reject_unsupport
     let (_db2, ws2) = open_ws(&tmp2, BusinessProfile::EnterpriseMfg);
     create_account(
         &ws2,
-        CreateAccountV2Request {
+        CreateAccountRequest {
             code: "2410".into(),
             name: "Custom Pump Deposits".into(),
             account_type: AccountType::Liability,
@@ -513,7 +513,7 @@ fn annual_depreciation_rejects_stale_replay_when_assets_change() {
     )
     .unwrap();
 
-    let req = PostDepreciationRunV2Request {
+    let req = PostDepreciationRunRequest {
         run_id: "DEPR-2026-ANNUAL".into(),
         tax_year: 2026,
         posting_date: d(2026, 12, 31),
@@ -643,7 +643,7 @@ fn february_reversal_cannot_hide_january_unsupported_inventory_or_deposits_and_m
     let (_db, ws) = open_ws(&tmp, BusinessProfile::EnterpriseMfg);
     create_account(
         &ws,
-        CreateAccountV2Request {
+        CreateAccountRequest {
             code: "1350".into(),
             name: "Custom Inventory".into(),
             account_type: AccountType::Asset,
@@ -745,7 +745,7 @@ fn partial_section_179_election_honored_and_changed_asset_retry_rejected() {
 
     let preview = preview_depreciation(
         &ws,
-        &PostDepreciationRunV2Request {
+        &PostDepreciationRunRequest {
             run_id: "DEPR-PARTIAL-179".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -979,7 +979,7 @@ fn migrated_asset_blocks_missing_history_and_takes_5760_in_year_six_with_opening
     // Without opening_accumulated_depreciation, computing recovery year 6 for a 2021 asset fails closed.
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "SPRAYER-NO-HIST".into(),
             name: "Orchard Sprayer (Missing History)".into(),
             category: "machinery".into(),
@@ -1012,7 +1012,7 @@ fn migrated_asset_blocks_missing_history_and_takes_5760_in_year_six_with_opening
 
     let missing_err = preview_depreciation(
         &ws,
-        &PostDepreciationRunV2Request {
+        &PostDepreciationRunRequest {
             run_id: "DEP-2026-MISSING".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -1034,7 +1034,7 @@ fn migrated_asset_blocks_missing_history_and_takes_5760_in_year_six_with_opening
     // yields exact $5,760.00 in recovery year 6 and $0.00 ending adjusted basis.
     let asset = register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "SPRAYER-2021".into(),
             name: "Orchard Airblast Sprayer".into(),
             category: "machinery".into(),
@@ -1069,7 +1069,7 @@ fn migrated_asset_blocks_missing_history_and_takes_5760_in_year_six_with_opening
 
     let preview = preview_depreciation(
         &ws,
-        &PostDepreciationRunV2Request {
+        &PostDepreciationRunRequest {
             run_id: "DEP-2026-YR6".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -1100,7 +1100,7 @@ fn payroll_refuses_sales_tax_account_on_2230_and_loan_retry_rejects_changed_bank
     // Put "Sales Tax Payable" on account 2230; payroll import must refuse to post employer taxes into it.
     create_account(
         &ws,
-        CreateAccountV2Request {
+        CreateAccountRequest {
             code: "2230".into(),
             name: "Sales Tax Payable".into(),
             account_type: AccountType::Liability,
@@ -1113,7 +1113,7 @@ fn payroll_refuses_sales_tax_account_on_2230_and_loan_retry_rejects_changed_bank
     .unwrap();
     create_account(
         &ws,
-        CreateAccountV2Request {
+        CreateAccountRequest {
             code: "1110".into(),
             name: "Savings Checking".into(),
             account_type: AccountType::Asset,
@@ -1154,14 +1154,14 @@ fn payroll_refuses_sales_tax_account_on_2230_and_loan_retry_rejects_changed_bank
 
     let payroll_err = import_payroll_register(
         &ws,
-        PayrollRegisterImportV2Request {
+        PayrollRegisterImportRequest {
             batch_id: "PR-2026-01".into(),
             provider_name: "Gusto".into(),
             pay_period_start: d(2026, 1, 1),
             pay_period_end: d(2026, 1, 15),
             posting_date: d(2026, 1, 15),
             bank_account: "1100".into(),
-            lines: vec![PayrollLineV2Input {
+            lines: vec![PayrollLineInput {
                 cost_center: "ORCHARD".into(),
                 gross_wages: dec("5000.00"),
                 employer_taxes: dec("382.50"),
@@ -1305,7 +1305,7 @@ fn repurposed_6200_shop_rent_and_2400_tractor_loan_never_misclassify_fees_or_blo
 
     post_manual_journal(
         &ws,
-        from_value::<PostManualJournalV2Request>(json!({
+        from_value::<PostManualJournalRequest>(json!({
             "entry_id": "RENT-JAN",
             "date": "2026-01-06",
             "reference": "January Shop Rent",
@@ -1349,7 +1349,7 @@ fn repurposed_6200_shop_rent_and_2400_tractor_loan_never_misclassify_fees_or_blo
     // 3. Adding a dedicated Card Processing Fees account lets default routing succeed cleanly.
     create_account(
         &ws,
-        CreateAccountV2Request {
+        CreateAccountRequest {
             code: "6220".into(),
             name: "Card Processing Fees".into(),
             account_type: AccountType::Expense,
@@ -1422,7 +1422,7 @@ fn fully_expensed_sec179_asset_allows_later_runs_and_short_stub_loan_clamps_to_m
     // Register a 2026 asset fully expensed via Section 179.
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "SEC179-FULL".into(),
             name: "Grain Auger".into(),
             category: "machinery".into(),
@@ -1454,7 +1454,7 @@ fn fully_expensed_sec179_asset_allows_later_runs_and_short_stub_loan_clamps_to_m
     .unwrap();
     let run_2026 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "DEPR-2026".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -1470,7 +1470,7 @@ fn fully_expensed_sec179_asset_allows_later_runs_and_short_stub_loan_clamps_to_m
     // Register a 2027 5-year MACRS asset and post 2027 (SEC179-FULL has $0 so no 2027 line).
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "MOWER-2027".into(),
             name: "Disc Mower".into(),
             category: "machinery".into(),
@@ -1502,7 +1502,7 @@ fn fully_expensed_sec179_asset_allows_later_runs_and_short_stub_loan_clamps_to_m
     .unwrap();
     let run_2027 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "DEPR-2027".into(),
             tax_year: 2027,
             posting_date: d(2027, 12, 31),
@@ -1518,7 +1518,7 @@ fn fully_expensed_sec179_asset_allows_later_runs_and_short_stub_loan_clamps_to_m
     // 2028 run MUST succeed without blocking on SEC179-FULL's omitted $0 2027 line.
     let preview_2028 = preview_depreciation(
         &ws,
-        &PostDepreciationRunV2Request {
+        &PostDepreciationRunRequest {
             run_id: "DEPR-2028".into(),
             tax_year: 2028,
             posting_date: d(2028, 12, 31),
@@ -1587,7 +1587,7 @@ fn foreign_bill_blocks_usd_check_depr_cutoff_skips_covered_year_double_neg_and_p
     // 2. Migrated asset with opening_depreciated_through_year = 2026 skips 2026 preview ($0.00).
     register_fixed_asset(
         &ws,
-        bomcad_books::RegisterFixedAssetV2Request {
+        bomcad_books::RegisterFixedAssetRequest {
             asset_id: "FA-COVERED-2026".into(),
             name: "Migrated Sprayer".into(),
             category: "Farm Machinery".into(),
@@ -1619,7 +1619,7 @@ fn foreign_bill_blocks_usd_check_depr_cutoff_skips_covered_year_double_neg_and_p
     .unwrap();
     let cov_2026 = bomcad_books::preview_depreciation(
         &ws,
-        &bomcad_books::PostDepreciationRunV2Request {
+        &bomcad_books::PostDepreciationRunRequest {
             run_id: "DEPR-COV-2026".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -1715,4 +1715,161 @@ fn foreign_bill_blocks_usd_check_depr_cutoff_skips_covered_year_double_neg_and_p
     )
     .expect_err("USD check must refuse foreign-currency EUR bill");
     assert!(chk_err.to_string().contains("EUR"), "{chk_err}");
+}
+
+#[test]
+fn schedule_f_non_farm_hints_short_loan_sec179_and_cpa_control_guards() {
+    let dir = TempDir::new().unwrap();
+    let (_db, ws) = open_ws(&dir, BusinessProfile::AgFarm);
+
+    // 1. Explicit non-Schedule-F tax hints (Schedule C) stay off Schedule F, and spraying
+    // prefixes never override explicit expense cost types or tractor machinery rent (24a).
+    for (code, name, acct_type, role, hint) in [
+        ("4801", "Custom Spraying Receipts", AccountType::Revenue, AccountRole::Revenue, Some("Schedule C Line 1")),
+        ("6440", "Custom Spraying Wages", AccountType::Expense, AccountRole::Expense, Some("Schedule C Line 26")),
+        ("6441", "Custom Spraying Fuel", AccountType::Expense, AccountRole::Expense, None),
+        ("6442", "Custom Spraying Wages Farm", AccountType::Expense, AccountRole::Expense, None),
+        ("6443", "Custom Spraying Payroll Taxes", AccountType::Expense, AccountRole::Expense, None),
+        ("6444", "Custom Spraying Depreciation", AccountType::Expense, AccountRole::Expense, None),
+        ("6445", "Custom Spraying Equipment Interest", AccountType::Expense, AccountRole::Expense, None),
+        ("6446", "Tractor Rental", AccountType::Expense, AccountRole::Expense, None),
+    ] {
+        create_account(
+            &ws,
+            CreateAccountRequest {
+                code: code.into(),
+                name: name.into(),
+                account_type: acct_type,
+                role,
+                tax_line_hint: hint.map(str::to_string),
+                parent_code: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+    }
+    let jl = |acct: &str, dr: Option<&str>, cr: Option<&str>, memo: &str| {
+        bomcad_books::ManualJournalLineInput {
+            account: acct.into(),
+            debit: dr.map(dec),
+            credit: cr.map(dec),
+            memo: memo.into(),
+            ..Default::default()
+        }
+    };
+    post_manual_journal(
+        &ws,
+        PostManualJournalRequest {
+            entry_id: "JE-FARM-TAX".into(),
+            date: d(2026, 6, 15),
+            reference: "TAX-CHECK".into(),
+            lines: vec![
+                jl("1100", Some("12000.00"), None, "Spray cash"),
+                jl("4801", None, Some("12000.00"), "Sched C spray"),
+                jl("6440", Some("4200.00"), None, "Sched C wages"),
+                jl("6441", Some("500.00"), None, "Fuel"),
+                jl("6442", Some("1100.00"), None, "Wages"),
+                jl("6443", Some("180.00"), None, "FICA"),
+                jl("6444", Some("900.00"), None, "Depr"),
+                jl("6445", Some("300.00"), None, "Interest"),
+                jl("6446", Some("450.00"), None, "Tractor rent"),
+                jl("1100", None, Some("7630.00"), "Disbursements"),
+            ],
+            sign_off: owner(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sf = bomcad_books::build_schedule_f_report(
+        &ws,
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+        AccountingBasis::Accrual,
+    )
+    .unwrap();
+    let amt_for = |lines: &[bomcad_books::ScheduleFLineItem], num: &str| -> Decimal {
+        lines.iter().find(|l| l.line == num).map(|l| l.amount).unwrap_or(Decimal::ZERO)
+    };
+    assert_eq!(amt_for(&sf.part_i_income, "2"), Decimal::ZERO, "Schedule C revenue stayed off Schedule F");
+    assert_eq!(amt_for(&sf.part_ii_expenses, "13"), Decimal::ZERO, "Spraying prefix did not hijack Line 13");
+    assert_eq!(amt_for(&sf.part_ii_expenses, "19"), dec("500.00"), "Fuel -> Line 19");
+    assert_eq!(amt_for(&sf.part_ii_expenses, "22"), dec("1100.00"), "Farm wages -> Line 22 (Sched C excluded)");
+    assert_eq!(amt_for(&sf.part_ii_expenses, "29"), dec("180.00"), "Payroll taxes -> Line 29");
+    assert_eq!(amt_for(&sf.part_ii_expenses, "14"), dec("900.00"), "Depreciation -> Line 14");
+    assert_eq!(amt_for(&sf.part_ii_expenses, "21b"), dec("300.00"), "Equipment interest -> Line 21b");
+    assert_eq!(amt_for(&sf.part_ii_expenses, "24a"), dec("450.00"), "Tractor Rental -> Line 24a");
+
+    // 2. Short final loan period: scheduled payoff and automatic periodic split match to the cent.
+    let short_loan = register_loan(
+        &ws,
+        RegisterLoanRequest {
+            loan_id: "LN-SHORT-1".into(),
+            lender_name: "Prairie Bank".into(),
+            loan_kind: LoanKind::TermLoan,
+            origination_date: d(2026, 1, 1),
+            maturity_date: d(2026, 1, 16),
+            original_principal: dec("60000.00"),
+            credit_limit: None,
+            apr_percent: dec("12.00"),
+            payment_frequency: PaymentFrequency::Monthly,
+            term_periods: Some(1),
+            liability_account: None,
+            proceeds_account: Some("1100".into()),
+            is_mortgage: Some(false),
+            enterprise_tag: None,
+            notes: String::new(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    let sched = amortization_schedule(&short_loan).unwrap();
+    assert_eq!(sched.len(), 1);
+    assert_eq!(sched[0].interest_amount, dec("290.32"));
+    assert_eq!(sched[0].scheduled_payment, dec("60290.32"));
+    let pmt = record_loan_payment(
+        &ws,
+        RecordLoanPaymentRequest {
+            payment_id: "LNPMT-SHORT-1".into(),
+            loan_id: "LN-SHORT-1".into(),
+            date: d(2026, 1, 16),
+            total_payment: Some(sched[0].scheduled_payment),
+            principal_amount: None,
+            interest_amount: None,
+            use_actual_365_interest: false,
+            pay_from_account: "1100".into(),
+            memo: "Maturity payoff".into(),
+            sign_off: owner(),
+        },
+    )
+    .unwrap();
+    assert_eq!(pmt.interest_amount, dec("290.32"));
+    assert_eq!(pmt.principal_amount, dec("60000.00"));
+
+    // 3. Book StraightLine rejects Section 179 election.
+    let asset_err = register_fixed_asset(
+        &ws,
+        RegisterFixedAssetRequest {
+            asset_id: "FA-SL-179".into(),
+            name: "Book Straight-Line Sprayer".into(),
+            category: "Machinery".into(),
+            in_service_date: d(2026, 3, 1),
+            cost_basis: dec("40000.00"),
+            salvage_value: dec("4000.00"),
+            method: bomcad_books::DepreciationMethod::StraightLine,
+            useful_life_months: Some(84),
+            section_179_election: Some(dec("10000.00")),
+            sign_off: owner(),
+            ..Default::default()
+        },
+    )
+    .expect_err("StraightLine book asset must reject Section 179 election");
+    assert!(asset_err.to_string().contains("Section 179"), "{asset_err}");
+
+    // 4. CPA adjustments CSV rejects direct posting to perpetual Inventory control (1300).
+    let csv = "EntryRef,Date,AccountCode,Debit,Credit,Memo,Period13,Enterprise\n\
+AJE-INV,2026-12-31,1300,25.00,0.00,Unsupported inventory plug,false,\n\
+AJE-INV,2026-12-31,6200,0.00,25.00,Offset,false,\n";
+    let cpa_err = bomcad_books::import_cpa_adjusting_entries_csv(&ws, csv, owner())
+        .expect_err("CPA import must reject direct inventory control postings");
+    assert!(cpa_err.to_string().contains("1300"), "{cpa_err}");
 }

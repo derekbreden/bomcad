@@ -46,8 +46,8 @@ final class BomcadMobileiOSTests: XCTestCase {
     }
 
     func testSessionExportVaultSanitizesFilenamesAndWipesOnClear() throws {
-        let vault = SessionExportVault()
-        let item = try vault.store(
+        let exportVault = SessionExportVault()
+        let item = try exportVault.store(
             data: Data("part,qty\nPM-0001,2\n".utf8),
             suggestedFilename: "../../unsafe/export.csv",
             mimeType: "text/csv"
@@ -56,7 +56,7 @@ final class BomcadMobileiOSTests: XCTestCase {
         XCTAssertEqual(item.filename, "export.csv")
         XCTAssertTrue(FileManager.default.fileExists(atPath: item.localURL.path))
 
-        vault.clearAll()
+        exportVault.clearAll()
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.localURL.path))
     }
 
@@ -70,7 +70,7 @@ final class BomcadMobileiOSTests: XCTestCase {
         XCTAssertNil(session.activeServer)
         XCTAssertTrue(session.savedProfiles.isEmpty)
         XCTAssertNil(session.engineeringManifest)
-        XCTAssertTrue(session.booksVaults.isEmpty)
+        XCTAssertTrue(session.booksCompanies.isEmpty)
         XCTAssertEqual(session.activeArea, .operations)
     }
 
@@ -99,7 +99,7 @@ final class BomcadMobileiOSTests: XCTestCase {
         XCTAssertNotNil(session.connectionError)
     }
 
-    func testAppSessionDeepLinkUpdatesEngineeringContextWithoutSelectingPrivateVault() {
+    func testAppSessionDeepLinkUpdatesEngineeringContextWithoutSelectingPrivateCompany() {
         let suite = "com.bomcad.ios.tests.\(UUID().uuidString)"
         let store = ServerProfileStore(suiteName: suite)
         defer { store.clearAll() }
@@ -119,7 +119,7 @@ final class BomcadMobileiOSTests: XCTestCase {
 
         session.applyDeepLinkDestination(DeepLinkRouter.parseHash("#books/review"))
         XCTAssertEqual(session.destination, .books(.review))
-        XCTAssertNil(session.selectedBooksVaultSlug)
+        XCTAssertNil(session.selectedBooksCompanySlug)
     }
 
     func testWebControllerUsesPersistentTenantScopedDataStore() throws {
@@ -128,13 +128,13 @@ final class BomcadMobileiOSTests: XCTestCase {
             for: server,
             tenantSlug: "green-lawn"
         )
-        let vault = SessionExportVault()
-        defer { vault.clearAll() }
+        let exportVault = SessionExportVault()
+        defer { exportVault.clearAll() }
 
         let controller = BomcadWebViewController(
             server: server,
             dataStore: persistentStore,
-            exportVault: vault,
+            exportVault: exportVault,
             appearance: .system,
             density: .comfortable
         )
@@ -146,7 +146,7 @@ final class BomcadMobileiOSTests: XCTestCase {
         )
     }
 
-    func testInjectedChromeScriptQueuesBooksVaultAndEntitySyncAcrossAsyncMounts() throws {
+    func testInjectedChromeScriptQueuesBooksCompanyAndEntitySyncAcrossAsyncMounts() throws {
         let server = try ServerURLPolicy.validate("https://bomcad.example.com")
         let script = WebChromeInjection.bootstrapScript(
             configuredOrigin: server.origin,
@@ -155,34 +155,35 @@ final class BomcadMobileiOSTests: XCTestCase {
             focused3DViewport: false
         )
 
-        XCTAssertTrue(script.contains("let pendingBooksVault = null;"))
+        XCTAssertTrue(script.contains("let pendingBooksCompany = null;"))
         XCTAssertTrue(script.contains("let pendingEntityFilter = null;"))
-        XCTAssertTrue(script.contains("function applyPendingBooksVault()"))
+        XCTAssertTrue(script.contains("function applyPendingBooksCompany()"))
         XCTAssertTrue(script.contains("function applyPendingEntityFilter()"))
-        XCTAssertTrue(script.contains("books-choose-company"))
-        XCTAssertTrue(script.contains(".books-company-static[data-vault]"))
+        XCTAssertTrue(script.contains(".scope-select"))
+        XCTAssertTrue(script.contains("bomcad.tenant"))
+        XCTAssertTrue(script.contains("booksCompanyChanged"))
         XCTAssertTrue(script.contains("isBooksHash"))
         XCTAssertTrue(script.contains("isOperationsHash"))
     }
 
-    func testWebControllerQueuesBooksVaultAndEntityFilterBeforeInitialLoad() throws {
+    func testWebControllerQueuesBooksCompanyAndEntityFilterBeforeInitialLoad() throws {
         let server = try ServerURLPolicy.validate("https://bomcad.example.com")
-        let vault = SessionExportVault()
-        defer { vault.clearAll() }
+        let exportVault = SessionExportVault()
+        defer { exportVault.clearAll() }
 
         let controller = BomcadWebViewController(
             server: server,
             tenantSlug: "pump-shop",
-            exportVault: vault,
+            exportVault: exportVault,
             appearance: .system,
             density: .comfortable
         )
         defer { controller.tearDown() }
 
         XCTAssertTrue(controller.webView.configuration.websiteDataStore.isPersistent)
-        controller.selectBooksVault("pump-shop")
+        controller.selectBooksCompany("pump-shop")
         controller.selectEntityFilter("US01")
-        XCTAssertEqual(controller.desiredBooksVaultSlug, "pump-shop")
+        XCTAssertEqual(controller.desiredBooksCompanySlug, "pump-shop")
         XCTAssertEqual(controller.desiredEntityFilter, "US01")
     }
 
@@ -198,18 +199,18 @@ final class BomcadMobileiOSTests: XCTestCase {
             health: ServerHealth(status: "ok", version: "2.0.1", storageBackend: "sqlite_wal"),
             engineeringManifest: nil,
             engineeringError: .notFound("No CAD project"),
-            booksVaults: [],
+            booksCompanies: [],
             booksProbeSucceeded: false,
             booksError: nil,
-            v2Tenants: [
-                V2TenantSummary(slug: "green-lawn", companies: [CompanySummary(code: "US01"), CompanySummary(code: "CA01")]),
+            tenants: [
+                TenantSummary(slug: "green-lawn", companies: [CompanySummary(code: "US01"), CompanySummary(code: "CA01")]),
             ]
         )
         XCTAssertEqual(session.availableAreas, [.operations, .books])
         XCTAssertTrue(session.canSwitchArea)
         XCTAssertEqual(session.activeArea, .operations)
         XCTAssertFalse(session.canSwitchBooksCompany)
-        XCTAssertEqual(session.selectedBooksVaultSlug, "green-lawn")
+        XCTAssertEqual(session.selectedBooksCompanySlug, "green-lawn")
 
         // 2. Multi-tenant Books enables company switcher chevron.
         let manifest = EngineeringManifest(project: "Pump Mount", roots: ["PM-0001"], parts: [])
@@ -217,9 +218,9 @@ final class BomcadMobileiOSTests: XCTestCase {
             health: ServerHealth(status: "ok", version: "2.0.1"),
             engineeringManifest: manifest,
             engineeringError: nil,
-            v2Tenants: [
-                V2TenantSummary(slug: "pump-shop", companies: [CompanySummary(code: "US01")]),
-                V2TenantSummary(slug: "second-co", companies: [CompanySummary(code: "DE01")]),
+            tenants: [
+                TenantSummary(slug: "pump-shop", companies: [CompanySummary(code: "US01")]),
+                TenantSummary(slug: "second-co", companies: [CompanySummary(code: "DE01")]),
             ]
         )
         XCTAssertEqual(session.availableAreas, [.engineering, .operations, .books])

@@ -27,7 +27,7 @@ use crate::export_zip::{
     build_accountant_zip_bytes_extended, import_cpa_adjusting_entries_csv_with_options,
 };
 use crate::reports::{
-    CloseMonthRequest, JournalListRequest, PostManualJournalV2Request, ReopenMonthRequest,
+    CloseMonthRequest, JournalListRequest, PostManualJournalRequest, ReopenMonthRequest,
     ReverseJournalRequest, build_schedule_f_report, close_month, dimension_profit_and_loss,
     financial_statements, list_journal_entries, post_manual_journal, reopen_month, reverse_journal,
     workspace_fiscal_year_start_month,
@@ -843,7 +843,7 @@ pub fn post_journal(
         }
     }
 
-    let req: PostManualJournalV2Request = serde_json::from_value(payload)
+    let req: PostManualJournalRequest = serde_json::from_value(payload)
         .map_err(|e| FinanceError::Validation(format!("invalid journal payload: {e}")))?;
     let ws = open_books_workspace(db, tenant_dir, &company)?;
     let posted = post_manual_journal(&ws, req).map_err(map_books_err)?;

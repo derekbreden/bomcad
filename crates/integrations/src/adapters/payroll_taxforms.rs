@@ -8,7 +8,7 @@
 //!   credit-card / debit-card / third-party-network (1099-K) payments, excludes exempt corporations
 //!   (unless attorney/medical), and validates TINs (`XX-XXXXXXX` EIN or `XXX-XX-XXXX` SSN).
 
-use bomcad_books::{ActionSignOff, PayrollLineV2Input, PayrollRegisterImportV2Request};
+use bomcad_books::{ActionSignOff, PayrollLineInput, PayrollRegisterImportRequest};
 use bomcad_erp_core::{Currency, JournalLine, accounts};
 use chrono::{Datelike, NaiveDate};
 use rust_decimal::Decimal;
@@ -274,17 +274,17 @@ impl NormalizedPayrollRun {
         Ok(lines)
     }
 
-    /// Converts into a [`PayrollRegisterImportV2Request`] ready for `bomcad_books::import_payroll_register`,
+    /// Converts into a [`PayrollRegisterImportRequest`] ready for `bomcad_books::import_payroll_register`,
     /// preserving agricultural Form 943 flags, filing form selection, and H-2A line metadata.
     pub fn to_books_import_request(
         &self,
         bank_account: &str,
         sign_off: ActionSignOff,
-    ) -> PayrollRegisterImportV2Request {
+    ) -> PayrollRegisterImportRequest {
         self.to_books_import_request_with_form(bank_account, None, false, sign_off)
     }
 
-    /// Converts into a [`PayrollRegisterImportV2Request`] with optional caller-level Form 943
+    /// Converts into a [`PayrollRegisterImportRequest`] with optional caller-level Form 943
     /// override (e.g., when importing into an `ag_farm` tenant).
     pub fn to_books_import_request_with_form(
         &self,
@@ -292,11 +292,11 @@ impl NormalizedPayrollRun {
         payroll_form_override: Option<&str>,
         force_agricultural_form_943: bool,
         sign_off: ActionSignOff,
-    ) -> PayrollRegisterImportV2Request {
-        let lines: Vec<PayrollLineV2Input> = self
+    ) -> PayrollRegisterImportRequest {
+        let lines: Vec<PayrollLineInput> = self
             .lines
             .iter()
-            .map(|l| PayrollLineV2Input {
+            .map(|l| PayrollLineInput {
                 cost_center: l.cost_center.clone(),
                 gross_wages: l.gross_wages,
                 employer_taxes: l.employer_taxes,
@@ -316,7 +316,7 @@ impl NormalizedPayrollRun {
             false,
             &self.lines,
         );
-        PayrollRegisterImportV2Request {
+        PayrollRegisterImportRequest {
             batch_id: self.payroll_id.clone(),
             provider_name: self.provider.clone(),
             pay_period_start: self.pay_period_start,

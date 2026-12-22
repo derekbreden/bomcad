@@ -508,6 +508,8 @@ fn unplanned_cnc_breakdown_to_real_mrp_aps_ctp_slip_repair_journal_and_sqlite_re
                 run_minutes_per_unit: dec("42"), // 60 + 42*10 = 480 min = 1 full shift
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: Some("cnc/housing_revA.nc".into()),
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
             RoutingOperation {
                 seq: 20,
@@ -517,6 +519,8 @@ fn unplanned_cnc_breakdown_to_real_mrp_aps_ctp_slip_repair_journal_and_sqlite_re
                 run_minutes_per_unit: dec("10"), // 120 min
                 queue_minutes: Decimal::ZERO,
                 linked_plate_or_guide: None,
+                min_send_ahead: None,
+                auto_release_on_confirm: false,
             },
         ],
     };
@@ -535,6 +539,8 @@ fn unplanned_cnc_breakdown_to_real_mrp_aps_ctp_slip_repair_journal_and_sqlite_re
             run_minutes_per_unit: dec("15"), // 30 + 15*10 = 180 min
             queue_minutes: Decimal::ZERO,
             linked_plate_or_guide: None,
+            min_send_ahead: None,
+            auto_release_on_confirm: false,
         }],
     };
 
@@ -978,6 +984,8 @@ fn partial_day_pm_and_multi_machine_cell_aps_derating() {
             run_minutes_per_unit: dec("60"), // 8 * 60 = 480 min = 1 full day on 2-printer cell
             queue_minutes: Decimal::ZERO,
             linked_plate_or_guide: None,
+            min_send_ahead: None,
+            auto_release_on_confirm: false,
         }],
     };
 
@@ -1388,6 +1396,8 @@ fn what_if_scenario_direct_integration_with_exported_outages() {
             run_minutes_per_unit: dec("96"), // qty 5 = 480 min = 1 full day
             queue_minutes: Decimal::ZERO,
             linked_plate_or_guide: None,
+            min_send_ahead: None,
+            auto_release_on_confirm: false,
         }],
     };
 
@@ -1402,6 +1412,7 @@ fn what_if_scenario_direct_integration_with_exported_outages() {
             lot_sizing: LotSizingRule::LotForLot,
             make_or_buy: MakeOrBuy::Make,
             unit_cost: dec("80.00"),
+            ..Default::default()
         }],
         bom_edges: vec![],
         initial_stock: BTreeMap::new(),
@@ -1414,6 +1425,7 @@ fn what_if_scenario_direct_integration_with_exported_outages() {
             due_date: d(2026, 6, 10), // Wed -> MRP start Tue 06-09
             qty: dec("5"),
         }],
+        ..Default::default()
     };
     let aps_cfg = ApsConfig::new(
         vec![wc_cnc.clone()],

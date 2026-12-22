@@ -236,37 +236,11 @@ pub fn get_tax_profile(ws: &BooksWorkspace) -> ErpResult<TaxProfile> {
     }
 }
 
-/// Request to calculate bounded US destination sales tax (use [`BoundedUsTaxV2Request`] to specify `item_category`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct BoundedUsTaxRequest {
-    pub date: NaiveDate,
-    pub ship_to_state: String,
-    pub ship_to_city: String,
-    pub ship_to_postal_code: String,
-    #[serde(default = "default_us")]
-    pub ship_to_country: String,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub subtotal: Decimal,
-    #[serde(default)]
-    pub is_credit_note: bool,
-    /// Optional additional states where the company has nexus; merged with persisted [`TaxProfile`].
-    #[serde(default)]
-    pub nexus_states: Vec<String>,
-    /// Optional registered buyer exemption certificate ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exemption_certificate_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub buyer_tax_id: Option<String>,
-    /// Optional custom CSV rate table overriding the built-in rate table for this quote.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub custom_rate_table_csv: Option<String>,
-}
-
-/// Extended v2 request to calculate bounded US destination sales tax with product/service
+/// Request to calculate bounded US destination sales tax with product/service
 /// [`TaxableCategory`] rules (`tangible_goods`, `lawn_care_maintenance`, `landscaping_install`,
 /// `cnc_machining_manufacturing`, `agricultural_input`, `professional_service`, `shipping`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct BoundedUsTaxV2Request {
+pub struct BoundedUsTaxRequest {
     pub date: NaiveDate,
     pub ship_to_state: String,
     pub ship_to_city: String,
@@ -293,25 +267,6 @@ pub struct BoundedUsTaxV2Request {
     /// `professional_service`, `shipping`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_category: Option<TaxableCategory>,
-}
-
-impl From<BoundedUsTaxRequest> for BoundedUsTaxV2Request {
-    fn from(r: BoundedUsTaxRequest) -> Self {
-        Self {
-            date: r.date,
-            ship_to_state: r.ship_to_state,
-            ship_to_city: r.ship_to_city,
-            ship_to_postal_code: r.ship_to_postal_code,
-            ship_to_country: r.ship_to_country,
-            subtotal: r.subtotal,
-            is_credit_note: r.is_credit_note,
-            nexus_states: r.nexus_states,
-            exemption_certificate_id: r.exemption_certificate_id,
-            buyer_tax_id: r.buyer_tax_id,
-            custom_rate_table_csv: r.custom_rate_table_csv,
-            item_category: None,
-        }
-    }
 }
 
 fn default_us() -> String {
@@ -353,9 +308,8 @@ pub struct BoundedTaxQuote {
 /// reporting local districts whose rates could not be verified.
 pub fn calculate_bounded_us_tax(
     ws: &BooksWorkspace,
-    req: impl Into<BoundedUsTaxV2Request>,
+    req: BoundedUsTaxRequest,
 ) -> ErpResult<BoundedTaxQuote> {
-    let req: BoundedUsTaxV2Request = req.into();
     let profile = get_tax_profile(ws)?;
     let effective_category = req
         .item_category
@@ -596,7 +550,8 @@ pub fn calculate_bounded_us_tax(
 // 2. External Payroll Import (Form 941 & Form 943 / H-2A Agricultural Payroll)
 // ============================================================================
 
-/// Payroll register import request (use [`PayrollRegisterImportV2Request`] to specify Form 943 / H-2A agricultural flags).
+/// Payroll register import request supporting Form 941 / Form 943 agricultural payroll and
+/// IRC § 3121(b)(1) FICA-exempt H-2A wage separation while routing employer taxes to `2230`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PayrollRegisterImportRequest {
     pub batch_id: String,
@@ -608,26 +563,6 @@ pub struct PayrollRegisterImportRequest {
     #[serde(default = "default_checking_acct")]
     pub bank_account: String,
     pub lines: Vec<PayrollLineInput>,
-    /// Optional separate tax remittance withdrawal date (credits bank, clears `2220` + `2230`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tax_remittance_date: Option<NaiveDate>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// Extended v2 payroll register import request supporting Form 943 agricultural payroll and
-/// IRC § 3121(b)(1) FICA-exempt H-2A wage separation while routing employer taxes to `2230`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PayrollRegisterImportV2Request {
-    pub batch_id: String,
-    #[serde(default = "default_provider")]
-    pub provider_name: String,
-    pub pay_period_start: NaiveDate,
-    pub pay_period_end: NaiveDate,
-    pub posting_date: NaiveDate,
-    #[serde(default = "default_checking_acct")]
-    pub bank_account: String,
-    pub lines: Vec<PayrollLineV2Input>,
     /// Optional separate tax remittance withdrawal date (credits bank, clears `2220` + `2230`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tax_remittance_date: Option<NaiveDate>,
@@ -653,22 +588,9 @@ fn default_payroll_form() -> String {
     "941".to_string()
 }
 
+/// Payroll line supporting H-2A FICA-exempt agricultural wages and enterprise tags.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PayrollLineInput {
-    pub cost_center: String,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub gross_wages: Decimal,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub employer_taxes: Decimal,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub employee_withholdings: Decimal,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub net_pay: Decimal,
-}
-
-/// Extended v2 payroll line supporting H-2A FICA-exempt agricultural wages and enterprise tags.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct PayrollLineV2Input {
     pub cost_center: String,
     #[serde(deserialize_with = "de_decimal_flex")]
     pub gross_wages: Decimal,
@@ -687,39 +609,6 @@ pub struct PayrollLineV2Input {
     /// Optional enterprise/farm/job analytical tag attached to the payroll expense lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enterprise_tag: Option<String>,
-}
-
-impl From<PayrollLineInput> for PayrollLineV2Input {
-    fn from(l: PayrollLineInput) -> Self {
-        Self {
-            cost_center: l.cost_center,
-            gross_wages: l.gross_wages,
-            employer_taxes: l.employer_taxes,
-            employee_withholdings: l.employee_withholdings,
-            net_pay: l.net_pay,
-            is_h2a_exempt: false,
-            h2a_exempt_wages: None,
-            enterprise_tag: None,
-        }
-    }
-}
-
-impl From<PayrollRegisterImportRequest> for PayrollRegisterImportV2Request {
-    fn from(r: PayrollRegisterImportRequest) -> Self {
-        Self {
-            batch_id: r.batch_id,
-            provider_name: r.provider_name,
-            pay_period_start: r.pay_period_start,
-            pay_period_end: r.pay_period_end,
-            posting_date: r.posting_date,
-            bank_account: r.bank_account,
-            lines: r.lines.into_iter().map(Into::into).collect(),
-            tax_remittance_date: r.tax_remittance_date,
-            payroll_form: default_payroll_form(),
-            is_agricultural_form_943: false,
-            sign_off: r.sign_off,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -836,9 +725,8 @@ struct PayrollImportedEventMirror {
 /// - Optional tax remittance clears `2220` + `2230` against the paying bank account.
 pub fn import_payroll_register(
     ws: &BooksWorkspace,
-    req: impl Into<PayrollRegisterImportV2Request>,
+    req: PayrollRegisterImportRequest,
 ) -> ErpResult<PayrollImportSummary> {
-    let req: PayrollRegisterImportV2Request = req.into();
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.payroll.import")?;
@@ -2060,6 +1948,7 @@ fn farm_employer_tax_account(
             name: "Employer Payroll Taxes".into(),
             account_type: AccountType::Expense,
             role: AccountRole::Expense,
+            parent_code: None,
             tax_line_hint: Some(FARM_TAX_LINE.into()),
             sign_off: sign_off.clone(),
         },
@@ -2114,6 +2003,7 @@ pub(crate) fn ensure_system_books_account(
             name: name.to_string(),
             account_type,
             role,
+            parent_code: None,
             tax_line_hint: tax_line_hint.map(ToOwned::to_owned),
             sign_off: sign_off.clone(),
         },
@@ -2209,7 +2099,7 @@ mod tests {
         // 1. CA San Francisco lawn mowing = EXEMPT (0%)
         let ca_lawn = calculate_bounded_us_tax(
             &ws,
-            BoundedUsTaxV2Request {
+            BoundedUsTaxRequest {
                 date: d(2026, 6, 15),
                 ship_to_state: "CA".into(),
                 ship_to_city: "San Francisco".into(),
@@ -2227,7 +2117,7 @@ mod tests {
         // 2. OH Columbus lawn care = TAXABLE (7.5%)
         let oh_lawn = calculate_bounded_us_tax(
             &ws,
-            BoundedUsTaxV2Request {
+            BoundedUsTaxRequest {
                 date: d(2026, 6, 15),
                 ship_to_state: "OH".into(),
                 ship_to_city: "Columbus".into(),
@@ -2245,7 +2135,7 @@ mod tests {
         // 3. NE Wahoo (68066) agricultural input = exempt (0%) vs retail goods = 5.5% (not Omaha 7%).
         let ne_ag = calculate_bounded_us_tax(
             &ws,
-            BoundedUsTaxV2Request {
+            BoundedUsTaxRequest {
                 date: d(2026, 6, 15),
                 ship_to_state: "NE".into(),
                 ship_to_city: "Wahoo".into(),
@@ -2262,7 +2152,7 @@ mod tests {
 
         let ne_goods = calculate_bounded_us_tax(
             &ws,
-            BoundedUsTaxV2Request {
+            BoundedUsTaxRequest {
                 date: d(2026, 6, 15),
                 ship_to_state: "NE".into(),
                 ship_to_city: "Wahoo".into(),
@@ -2280,7 +2170,7 @@ mod tests {
         // 4. Unlisted CA city (Fresno 93721) tangible goods -> unsupported, not San Jose 9.375%.
         let fresno = calculate_bounded_us_tax(
             &ws,
-            BoundedUsTaxV2Request {
+            BoundedUsTaxRequest {
                 date: d(2026, 6, 15),
                 ship_to_state: "CA".into(),
                 ship_to_city: "Fresno".into(),
@@ -2302,7 +2192,7 @@ mod tests {
         let (_tmp, ws) = books();
         let res = import_payroll_register(
             &ws,
-            PayrollRegisterImportV2Request {
+            PayrollRegisterImportRequest {
                 batch_id: "FARM-2026-07".into(),
                 provider_name: "AgPayroll Pro".into(),
                 pay_period_start: d(2026, 7, 1),
@@ -2310,7 +2200,7 @@ mod tests {
                 posting_date: d(2026, 7, 15),
                 bank_account: "1100".into(),
                 lines: vec![
-                    PayrollLineV2Input {
+                    PayrollLineInput {
                         cost_center: "CC-GRAIN".into(),
                         gross_wages: dec("3000.00"),
                         employer_taxes: dec("229.50"),
@@ -2320,7 +2210,7 @@ mod tests {
                         h2a_exempt_wages: None,
                         enterprise_tag: Some("corn".into()),
                     },
-                    PayrollLineV2Input {
+                    PayrollLineInput {
                         cost_center: "CC-H2A-HARVEST".into(),
                         gross_wages: dec("4000.00"),
                         employer_taxes: dec("0.00"),
@@ -2535,8 +2425,8 @@ mod tests {
         (tmp, ws)
     }
 
-    fn harvest_payroll() -> PayrollRegisterImportV2Request {
-        PayrollRegisterImportV2Request {
+    fn harvest_payroll() -> PayrollRegisterImportRequest {
+        PayrollRegisterImportRequest {
             batch_id: "AG943-2026-10".into(),
             provider_name: "AgPayroll Pro".into(),
             pay_period_start: d(2026, 10, 1),
@@ -2544,7 +2434,7 @@ mod tests {
             posting_date: d(2026, 10, 15),
             bank_account: "1100".into(),
             lines: vec![
-                PayrollLineV2Input {
+                PayrollLineInput {
                     cost_center: "CC-HARVEST".into(),
                     gross_wages: dec("4000.00"),
                     employer_taxes: dec("306.00"),
@@ -2554,7 +2444,7 @@ mod tests {
                     h2a_exempt_wages: None,
                     enterprise_tag: Some("CORN-2026".into()),
                 },
-                PayrollLineV2Input {
+                PayrollLineInput {
                     cost_center: "CC-H2A".into(),
                     gross_wages: dec("2500.00"),
                     employer_taxes: dec("0.00"),
@@ -2587,6 +2477,7 @@ mod tests {
                 name: name.into(),
                 account_type: AccountType::Expense,
                 role: AccountRole::Expense,
+                parent_code: None,
                 tax_line_hint: hint.map(str::to_owned),
                 sign_off: owner(),
             }).unwrap()
@@ -2608,6 +2499,7 @@ mod tests {
                 dimensions: None,
             }],
             sign_off: owner(),
+            ..Default::default()
         }).unwrap();
 
         let mut paid_payroll = harvest_payroll();
@@ -2657,6 +2549,7 @@ mod tests {
                 name: name.into(),
                 role: AccountRole::Expense,
                 account_type: AccountType::Expense,
+                parent_code: None,
                 tax_line_hint: hint.map(str::to_owned),
                 sign_off: owner(),
             }).unwrap();

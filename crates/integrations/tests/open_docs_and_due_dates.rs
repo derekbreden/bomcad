@@ -174,9 +174,10 @@ fn iif_transfer_preserves_unbilled_grir_receipts_even_when_all_stock_is_sold_out
             receipt_id: Some(gr_id),
             offset_account: None,
             description: "Supplier bill for 2 tubes".into(),
-            amount: dec("8.00"),
+            amount: Some(dec("8.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -277,10 +278,12 @@ ENDTRNS
                 quantity: Decimal::ONE,
                 unit_price: dec("12000.00"),
                 is_service: false,
+                ..Default::default()
             }],
             tax_amount: Some(Decimal::ZERO),
             tax_note: String::new(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -563,4 +566,40 @@ ENDTRNS
     .unwrap();
     assert_eq!(feb_gain_cash.income_statement.net_income, dec("529.00"));
     assert!(feb_gain_cash.balance_sheet.is_balanced);
+}
+
+#[test]
+fn iif_same_batch_duplicate_under_different_id_warns() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(TenantDb::open(dir.path().join("dup_warn.sqlite")).unwrap());
+    let company = CompanyCode::new("FARM");
+    let dup_iif = "\
+!ACCNT\tNAME\tACCNTTYPE\tACCNUM
+ACCNT\tChecking\tBANK\t1100
+ACCNT\tOpening Balance Equity\tEQUITY\t3000
+!TRNS\tTRNSID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!SPL\tSPLID\tTRNSTYPE\tDATE\tACCNT\tNAME\tAMOUNT\tDOCNUM\tMEMO
+!ENDTRNS
+TRNS\t100\tGENERAL JOURNAL\t01/01/2026\tChecking\t\t25000.00\tOPEN-1\tOpening balance
+SPL\t101\tGENERAL JOURNAL\t01/01/2026\tOpening Balance Equity\t\t-25000.00\tOPEN-1\tOpening balance
+ENDTRNS
+TRNS\t200\tGENERAL JOURNAL\t01/01/2026\tChecking\t\t25000.00\tOPEN-1\tOpening balance
+SPL\t201\tGENERAL JOURNAL\t01/01/2026\tOpening Balance Equity\t\t-25000.00\tOPEN-1\tOpening balance
+ENDTRNS
+";
+    let path = dir.path().join("dup.iif");
+    std::fs::write(&path, dup_iif).unwrap();
+    let opts = QuickBooksImportOptions {
+        company,
+        currency: Currency::USD,
+        commit: false,
+        business_profile: Some(BusinessProfile::AgFarm),
+        ..Default::default()
+    };
+    let rep = QuickBooksImporter::import_path(&path, &db, &opts).unwrap();
+    assert!(
+        rep.warnings.iter().any(|w| w.contains("possible duplicate in this import batch")),
+        "expected same-batch duplicate warning, got {:?}",
+        rep.warnings
+    );
 }

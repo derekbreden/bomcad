@@ -279,6 +279,24 @@ pub(crate) fn farm_template_hint_for_account(
     farm_template_hint(code)
 }
 
+pub(crate) fn is_explicit_non_schedule_f_hint(hint: &str) -> bool {
+    let lower = hint.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("schedule f") {
+        return false;
+    }
+    lower.contains("schedule c")
+        || lower.contains("schedule e")
+        || lower.contains("schedule a")
+        || lower.contains("schedule d")
+        || lower.contains("form 4797")
+        || lower.contains("form 1120")
+        || lower.contains("form 1065")
+        || lower.contains("form 8825")
+        || lower.contains("non-farm")
+        || lower.contains("nonfarm")
+        || lower.contains("exclude")
+}
+
 pub(crate) fn extract_schedule_f_line_key(hint: &str) -> Option<String> {
     let lower = hint.trim().to_ascii_lowercase();
     let pos = lower.find("schedule f")?;
@@ -446,21 +464,6 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
     {
         return Some("Schedule F Line 11");
     }
-    if !lower.contains("repair")
-        && !lower.contains("maintenance")
-        && (lower.contains("custom hire")
-            || lower.contains("machine work")
-            || lower.contains("contract spray")
-            || lower.contains("custom spray")
-            || lower.contains("aerial spray")
-            || lower.contains("spraying")
-            || lower.contains("custom applicat")
-            || lower.contains("custom harvest")
-            || lower.contains("custom combin")
-            || lower.contains("custom work"))
-    {
-        return Some("Schedule F Line 13");
-    }
     if lower.contains("conservation") {
         return Some("Schedule F Line 12");
     }
@@ -474,7 +477,18 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
         return Some("Schedule F Line 27");
     }
     if lower.contains("rent") || lower.contains("lease") {
-        return if lower.contains("machinery") || lower.contains("equipment") || lower.contains("vehicle") {
+        return if lower.contains("machinery")
+            || lower.contains("equipment")
+            || lower.contains("vehicle")
+            || lower.contains("tractor")
+            || lower.contains("combine")
+            || lower.contains("sprayer")
+            || lower.contains("harvester")
+            || lower.contains("implement")
+            || lower.contains("trailer")
+            || lower.contains("loader")
+            || lower.contains("forklift")
+        {
             Some("Schedule F Line 24a")
         } else {
             Some("Schedule F Line 24b")
@@ -519,9 +533,6 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
     if lower.contains("wage") || lower.contains("labor") || lower.contains("payroll") || lower.contains("salary") {
         return Some("Schedule F Line 22");
     }
-    if lower.contains("custom hire") || lower.contains("machine work") {
-        return Some("Schedule F Line 13");
-    }
     if lower.contains("depreciation") || lower.contains("section 179") {
         return Some("Schedule F Line 14");
     }
@@ -534,6 +545,19 @@ pub(crate) fn infer_schedule_f_hint_from_account(acct: &BooksAccount) -> Option<
         } else {
             Some("Schedule F Line 21b")
         };
+    }
+    if lower.contains("custom hire")
+        || lower.contains("machine work")
+        || lower.contains("contract spray")
+        || lower.contains("custom spray")
+        || lower.contains("aerial spray")
+        || lower.contains("spraying")
+        || lower.contains("custom applicat")
+        || lower.contains("custom harvest")
+        || lower.contains("custom combin")
+        || lower.contains("custom work")
+    {
+        return Some("Schedule F Line 13");
     }
     if lower.contains("car ") || lower.contains("truck") || lower.contains("vehicle") || lower.contains("auto") {
         return Some("Schedule F Line 10");
@@ -639,10 +663,17 @@ pub fn build_schedule_f_report_from_is(
             continue;
         }
         let acct = catalog.get(code);
+        let explicit_hint = acct
+            .and_then(|a| a.tax_line_hint.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let resolved_hint = acct.map(canonical_schedule_f_hint);
         let ssot_hint = farm_template_hint_for_account(code.as_str(), acct);
         let effective_hint = resolved_hint.as_deref().or(ssot_hint);
         if is_form_4797_account(acct, code.as_str(), effective_hint, true) {
+            continue;
+        }
+        if explicit_hint.is_some_and(is_explicit_non_schedule_f_hint) {
             continue;
         }
         let acct_type = acct

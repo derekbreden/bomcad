@@ -324,6 +324,7 @@ fn issue(
         description: description.clone(),
         quantity: units,
         unit_price: receipt_stock.as_ref().map_or_else(|| sub / units, |r| r.unit_price),
+        ..Default::default()
     }];
     if grand > Decimal::ZERO {
         primary_je_id = posting.issue(

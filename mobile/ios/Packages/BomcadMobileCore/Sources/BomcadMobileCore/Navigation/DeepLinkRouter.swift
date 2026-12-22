@@ -11,8 +11,8 @@ import Foundation
 /// - `#overview`, `#copilots`, `#configurator`, `#eto-ecm`, `#mrp`, `#ledger`, `#mes`, `#wms-pm`, `#sap-atp`, `#field`, `#finance`, `#compliance`
 ///
 /// Security invariant (matching `web/app` navigation):
-/// A URL can name a view inside the connected workspace. It NEVER grants access,
-/// embeds credentials, switches servers silently, or selects a private company vault.
+/// A URL can name a view inside the connected workspace. It never grants access,
+/// embeds credentials, switches servers silently, or selects a private company.
 public enum DeepLinkRouter {
     /// Parses a `#hash` fragment (with or without leading `#` or `/`).
     public static func parseHash(_ rawHash: String) -> BomcadDestination {

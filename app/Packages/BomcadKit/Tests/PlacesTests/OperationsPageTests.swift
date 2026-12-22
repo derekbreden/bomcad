@@ -7,7 +7,7 @@ import WebKit
 
 @testable import Places
 
-private actor RecordedV2Calls {
+private actor RecordedApiCalls {
     struct Call: Sendable {
         let op: String
         let workspace: String?
@@ -53,17 +53,17 @@ struct OperationsPageTests {
         #expect(!FileManager.default.fileExists(atPath: output.appending(path: "revisions.css").path))
     }
 
-    @Test func webAppBridgeMountsStagedBundleForwardsV2RequestsAndDeepLinks() async throws {
+    @Test func webAppBridgeMountsStagedBundleForwardsApiRequestsAndDeepLinks() async throws {
         _ = NSApplication.shared
         let output = try stageOperations()
         defer { try? FileManager.default.removeItem(at: output) }
 
-        let recorded = RecordedV2Calls()
+        let recorded = RecordedApiCalls()
         let requests = Requests { op, body in
             let fields = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any]
             let path = fields?["path"] as? String ?? ""
             await recorded.append(
-                RecordedV2Calls.Call(
+                RecordedApiCalls.Call(
                     op: op,
                     workspace: fields?["workspace"] as? String,
                     dataDir: fields?["data_dir"] as? String,
@@ -150,12 +150,12 @@ struct OperationsPageTests {
         try FileManager.default.copyItem(at: app.appending(path: "Operations/index.html"), to: fallbackDir.appending(path: "index.html"))
         try FileManager.default.copyItem(at: app.appending(path: "Operations/mount.js"), to: fallbackDir.appending(path: "mount.js"))
 
-        let recorded = RecordedV2Calls()
+        let recorded = RecordedApiCalls()
         let requests = Requests { op, body in
             let fields = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any]
             let path = fields?["path"] as? String ?? ""
             await recorded.append(
-                RecordedV2Calls.Call(
+                RecordedApiCalls.Call(
                     op: op,
                     workspace: fields?["workspace"] as? String,
                     dataDir: fields?["data_dir"] as? String,
@@ -195,12 +195,12 @@ struct OperationsPageTests {
         for _ in 0..<120 {
             try await Task.sleep(for: .milliseconds(50))
             ready = (try? await webView.evaluateJavaScript("document.querySelector('main')?.dataset.ready || ''") as? String) ?? ""
-            let status = (try? await webView.evaluateJavaScript("document.querySelector('main')?.dataset.v2Status || ''") as? String) ?? ""
+            let status = (try? await webView.evaluateJavaScript("document.querySelector('main')?.dataset.apiStatus || ''") as? String) ?? ""
             if ready == "books/review" && status == "ok" { break }
         }
         #expect(ready == "books/review")
-        let v2Status = try await webView.evaluateJavaScript("document.querySelector('main')?.dataset.v2Status || ''") as? String
-        #expect(v2Status == "ok")
+        let apiStatus = try await webView.evaluateJavaScript("document.querySelector('main')?.dataset.apiStatus || ''") as? String
+        #expect(apiStatus == "ok")
 
         webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: WebAppBridge.primaryHandler, contentWorld: .page)

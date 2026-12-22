@@ -7,7 +7,7 @@ use bomcad_master::{
 use rust_decimal::Decimal;
 
 use crate::{
-    LotSizingPolicy as Policy, LotSizingRule as Rule, MakeOrBuyV2 as Source, MrpPartV2, MrpType,
+    LotSizingPolicy as Policy, LotSizingRule as Rule, MakeOrBuy as Source, MrpPart, MrpType,
     PlanningStrategy,
 };
 
@@ -119,7 +119,7 @@ fn lot_size(settings: &PlantMrpSettings) -> (Rule, Policy) {
     }
 }
 
-impl MrpPartV2 {
+impl MrpPart {
     pub fn from_master(
         item: &ItemRecord,
         plant: &PlantId,
@@ -208,7 +208,7 @@ mod tests {
                 assembly_scrap_pct: points,
                 ..Default::default()
             };
-            let part = MrpPartV2::from_master(&bearing(), &PlantId::new("OH"), &settings, false);
+            let part = MrpPart::from_master(&bearing(), &PlantId::new("OH"), &settings, false);
             assert_eq!(part.assembly_scrap_pct, rate);
             assert_eq!(scrap_fraction(points), rate);
         }
@@ -225,7 +225,7 @@ mod tests {
             rounding_value: Some(24.into()),
             ..Default::default()
         };
-        let bought = MrpPartV2::from_master(&item, &PlantId::new("OH"), &settings, true);
+        let bought = MrpPart::from_master(&item, &PlantId::new("OH"), &settings, true);
         assert_eq!(bought.make_or_buy, Source::Buy);
         assert_eq!(bought.lead_days, 12);
         assert_eq!(
@@ -235,7 +235,7 @@ mod tests {
         assert_eq!(bought.min_remaining_shelf_life_days, 30);
         settings.procurement_type = Some("E".into());
         settings.lot_sizing = MrpLotSizing::EX;
-        let made = MrpPartV2::from_master(&item, &PlantId::new("NE"), &settings, false);
+        let made = MrpPart::from_master(&item, &PlantId::new("NE"), &settings, false);
         assert_eq!(made.make_or_buy, Source::Make);
         assert_eq!(made.lead_days, 3);
         assert_eq!(made.lot_sizing_policy, Some(Policy::LotForLot));

@@ -403,3 +403,241 @@ fn quotes_change_only_through_the_quote_engine() {
     reset["id"] = json!("QT-NEW");
     assert!(bomcad_master::MasterEngine::create_entity(&db, &actor, "quotes", reset).is_err());
 }
+
+#[test]
+fn accepted_quote_allows_only_approved_engineering_correction_in_place() {
+    use bomcad_issues::{IssueEngine as Tickets, TransitionIssueRequest};
+
+    let db = seed_quote_fixture("QT-ENG-1");
+    let actor = owner();
+    let lead = Actor {
+        id: "pat".into(),
+        display_name: "Pat Lead".into(),
+        roles: vec![Role::Engineer],
+        allowed_companies: vec![],
+        allowed_plants: vec![],
+    };
+    let today = business_date(Utc::now(), None);
+    let components = json!([{"part_id": "BOARD", "unit": "ea", "qty_required": "10"}]);
+    let make_study = |rev: &str, price: &str, revision_of: Option<&str>| {
+        let mut evidence = json!({
+            "effectiveDate": "2026-12-15",
+            "currentPart": "BOARD",
+            "proposedPart": "BOARD",
+            "currentQty": "1",
+            "proposedQty": "2",
+            "unit": "ea",
+            "basis": "per assembly",
+            "reason": "Adjust enclosure spacing",
+            "measurement": "4 mm clear",
+            "shortages": "",
+            "orderImpact": "",
+            "workOrders": [],
+            "salesOrders": []
+        });
+        if let Some(parent) = revision_of {
+            evidence["revisionOf"] = json!(parent);
+        }
+        json!({
+            "tenant": "telemetry",
+            "company": "US01",
+            "plant": "P100",
+            "effectiveDate": "2026-12-15",
+            "bomId": "BOM-1",
+            "partId": "PART-DEP-1",
+            "partName": "Precision Manifold",
+            "unit": "ea",
+            "fromRevision": "A",
+            "toRevision": rev,
+            "change": "Adjust enclosure spacing",
+            "quantity": 5,
+            "currentMaterialCost": 500,
+            "materialCost": 650,
+            "unitPrice": price,
+            "components": components,
+            "evidence": evidence
+        })
+    };
+    let make_line = |study: Value, unit_price: &str, total: &str| -> QuoteLineRecord {
+        serde_json::from_value(json!({
+            "line_no": 10,
+            "item_id": "PART-DEP-1",
+            "description": "Manifold with two boards",
+            "qty": "5",
+            "unit": "ea",
+            "unit_price": unit_price,
+            "line_total": total,
+            "is_configured_mto": true,
+            "configured_bom_json": { "lines": components },
+            "configured_routing_json": { "plant": "P100" },
+            "configuration_json": { "study": study }
+        }))
+        .unwrap()
+    };
+
+    let study_b = make_study("B", "400.00", None);
+    db.with_writer_tx(|tx| {
+        let stored = MasterStore::get::<QuoteEstimateRecord>(tx, "QT-ENG-1")?.unwrap();
+        let mut q = stored.data;
+        q.quote_date = today;
+        q.valid_until = Some(today + chrono::Duration::days(30));
+        q.status = QuoteStatus::Draft;
+        q.lines = vec![make_line(study_b.clone(), "400.00", "2000.00")];
+        MasterStore::update(tx, &q, stored.version)?;
+        Ok(())
+    })
+    .unwrap();
+
+    send_quote(&db, as_caller(&actor), "QT-ENG-1", QuoteActionRequest::default()).unwrap();
+    accept_quote(&db, as_caller(&actor), "QT-ENG-1", QuoteActionRequest {
+        customer_po: Some("HPR-834".into()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    Tickets::create_project(
+        &db,
+        &lead,
+        serde_json::from_value(json!({
+            "key": "ENG",
+            "name": "Engineering",
+            "company": "US01",
+            "workflow_preset": "engineering_quality"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let submit_ticket = |study: &Value, title: &str| {
+        Tickets::create_issue(
+            &db,
+            &lead,
+            serde_json::from_value(json!({
+                "project_key": "ENG",
+                "issue_type": "change_request",
+                "title": title,
+                "description": "Engineering review for manifold batch",
+                "custom_fields": { "change_study": study },
+                "initial_links": [{"kind": "domain_entity", "entity_kind": "part", "entity_id": "PART-DEP-1"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let transition = |key: &str, version: u64, action: &str, note: &str| {
+        Tickets::transition_issue(
+            &db,
+            &lead,
+            key,
+            TransitionIssueRequest {
+                budget_available_cents: None,
+                fit_verification: None,
+                expected_version: version,
+                action: action.into(),
+                resolution: None,
+                comment: Some(note.into()),
+            },
+        )
+        .unwrap()
+    };
+
+    let eng1 = submit_ticket(&study_b, "Rev B review");
+    transition(&eng1.issue.key, eng1.issue.version, "Return for revision", "Adjust spacing");
+
+    let study_c_ticket = make_study("C", "420.00", Some(&eng1.issue.key));
+    let eng2 = submit_ticket(&study_c_ticket, "Rev C correction");
+
+    // Non-correction revision on accepted quote still fails.
+    let plain_err = revise_quote(&db, as_caller(&actor), "QT-ENG-1", ReviseQuoteRequest {
+        title: Some("Renamed".into()),
+        ..Default::default()
+    })
+    .expect_err("non-correction revision on accepted quote must fail");
+    assert!(matches!(plain_err, SalesOrdersError::Validation(ref m) if m.contains("accepted")));
+
+    let mut study_c_linked = study_c_ticket.clone();
+    study_c_linked["ticketId"] = json!(eng2.issue.key);
+    let corrected_line = make_line(study_c_linked.clone(), "420.00", "2100.00");
+
+    // Unapproved ENG-2 cannot revise the accepted quote.
+    assert!(revise_quote(&db, as_caller(&actor), "QT-ENG-1", ReviseQuoteRequest {
+        company: Some("US01".into()),
+        proposed_lines: Some(vec![corrected_line.clone()]),
+        reason: Some("Engineering correction · ENG-2".into()),
+        ..Default::default()
+    })
+    .is_err());
+
+    let verified = transition(&eng2.issue.key, eng2.issue.version, "Record verification", "Fits");
+    transition(&eng2.issue.key, verified.issue.version, "Approve revision", "Approved for 5");
+
+    // Smuggling replaces_quote_id is rejected even after approval.
+    let mut with_legacy = corrected_line.clone();
+    with_legacy.configuration_json.as_mut().unwrap()["replaces_quote_id"] = json!("QT-ENG-1");
+    assert!(revise_quote(&db, as_caller(&actor), "QT-ENG-1", ReviseQuoteRequest {
+        company: Some("US01".into()),
+        proposed_lines: Some(vec![with_legacy]),
+        ..Default::default()
+    })
+    .is_err());
+
+    // Approved engineering correction revises QT-ENG-1 in-place to Revision 2 (draft, no PO).
+    let revised = revise_quote(&db, as_caller(&actor), "QT-ENG-1", ReviseQuoteRequest {
+        company: Some("US01".into()),
+        proposed_lines: Some(vec![corrected_line]),
+        reason: Some("Engineering correction · ENG-2".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(revised.data["quote"]["id"], "QT-ENG-1");
+    assert_eq!(revised.data["revision"], 2);
+    assert_eq!(revised.data["lifecycle_status"], "draft");
+
+    let current = sales_view(&db, &actor, "QT-ENG-1");
+    assert_eq!(current["revision"], 2);
+    assert_eq!(current["lifecycle_status"], "draft");
+    assert!(current["customer_po"].is_null());
+    assert_eq!(current["lines"][0]["unit_price"], "420.00");
+    assert_eq!(current["lines"][0]["configuration_json"]["study"]["toRevision"], "C");
+    assert_eq!(current["lines"][0]["configuration_json"]["study"]["ticketId"], "ENG-2");
+    assert!(current["lines"][0]["configuration_json"].get("replaces_quote_id").is_none());
+
+    let history = revisions(&db, &actor, "QT-ENG-1");
+    assert_eq!(history["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(history["revisions"][0]["revision"], 1);
+    assert_eq!(history["revisions"][0]["lifecycle_status"], "revised");
+    assert_eq!(history["revisions"][0]["customer_po"], "HPR-834");
+    assert_eq!(history["revisions"][0]["study"]["toRevision"], "B");
+    assert_eq!(history["revisions"][0]["lines"][0]["unit_price"], "400.00");
+    assert_eq!(history["revisions"][1]["revision"], 2);
+    assert_eq!(history["revisions"][1]["lifecycle_status"], "draft");
+    assert!(history["revisions"][1]["customer_po"].is_null());
+    assert_eq!(history["revisions"][1]["study"]["toRevision"], "C");
+    assert_eq!(history["revisions"][1]["reason"], "Engineering correction · ENG-2");
+
+    // Once Revision 2 (approved ENG-2) is sent and accepted with HPR-836, another correction is rejected.
+    send_quote(&db, as_caller(&actor), "QT-ENG-1", QuoteActionRequest::default()).unwrap();
+    accept_quote(&db, as_caller(&actor), "QT-ENG-1", QuoteActionRequest {
+        customer_po: Some("HPR-836".into()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let study_d_ticket = make_study("D", "430.00", Some(&eng2.issue.key));
+    let eng3 = submit_ticket(&study_d_ticket, "Rev D follow-up");
+    let v3 = transition(&eng3.issue.key, eng3.issue.version, "Record verification", "Checked");
+    transition(&eng3.issue.key, v3.issue.version, "Approve revision", "Approved");
+    let mut study_d_linked = study_d_ticket.clone();
+    study_d_linked["ticketId"] = json!(eng3.issue.key);
+    let err = revise_quote(&db, as_caller(&actor), "QT-ENG-1", ReviseQuoteRequest {
+        company: Some("US01".into()),
+        proposed_lines: Some(vec![make_line(study_d_linked, "430.00", "2150.00")]),
+        ..Default::default()
+    })
+    .expect_err("accepted quote with an already-approved engineering study cannot be revised");
+    assert!(err.to_string().contains("accepted"), "{err:?}");
+
+    let final_history = revisions(&db, &actor, "QT-ENG-1");
+    assert_eq!(final_history["revisions"][0]["customer_po"], "HPR-834");
+    assert_eq!(final_history["revisions"][1]["customer_po"], "HPR-836");
+}

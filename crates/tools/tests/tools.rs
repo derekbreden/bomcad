@@ -1739,7 +1739,7 @@ fn test_item_record(
 }
 
 #[test]
-fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
+fn mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
     use std::sync::Arc;
     use bomcad_books::{
         AccountingBasis, ActionSignOff, BooksWorkspace, ImportStatementRequest, OpeningBalanceLine,
@@ -2164,7 +2164,7 @@ fn v2_mcp_propose_stage_and_execute_all_eight_on_single_tenant_db() {
 }
 
 #[test]
-fn v2_mcp_erp_and_books_stock_with_remnants_live_tenant_db() {
+fn mcp_erp_and_books_stock_with_remnants_live_tenant_db() {
     use std::str::FromStr;
     use std::sync::Arc;
     use bomcad_erp_core::{Actor, CompanyCode, Currency, PartId, PlantId, Unit};
@@ -2342,7 +2342,7 @@ fn v2_mcp_erp_and_books_stock_with_remnants_live_tenant_db() {
 }
 
 #[test]
-fn v2_mcp_cnc_mrp_quality_and_hana_tools_end_to_end() {
+fn mcp_cnc_mrp_quality_and_hana_tools_end_to_end() {
     use std::str::FromStr;
     use std::sync::Arc;
     use bomcad_books::ActionSignOff;
@@ -2603,6 +2603,7 @@ M30\n\
                 actual_scrap_cost: Decimal::ZERO,
                 priority: "normal".to_string(),
                 is_rush: false,
+                ownership: Default::default(),
                 components: Vec::new(),
             },
         )?;

@@ -6,16 +6,25 @@ import type { QuoteStudy } from "../src/areas/engineering/quoteStudy";
 
 interface Offer {
   id: string;
+  revision: number;
   sent_by_me: boolean;
   customer_po?: string;
   lifecycle_status: string;
-  lines: { unit_price: string; configuration_json: { study: QuoteStudy; replaces_quote_id?: string } }[];
+  lines: { unit_price: string; configuration_json: { study: QuoteStudy } }[];
+}
+
+interface OfferRevision {
+  revision: number;
+  customer_po?: string;
+  lifecycle_status: string;
 }
 
 test("return a failed fit to the salesperson and keep customer acceptance on its own revision", async ({ page }, info) => {
   const server = await startLiveBomcadServer();
   const quotes = "/tenants/telemetry/sales/quotes";
   const offers = async () => (await server.apiFetch<{ quotes: Offer[] }>(quotes + "?company=SP01")).quotes;
+  const revisions = async (id: string) =>
+    (await server.apiFetch<{ revisions: OfferRevision[] }>(quotes + "/" + id + "/revisions?company=SP01")).revisions;
   const award = (id: string) => server.apiFetch(quotes + "/" + id + "/award", {
     method: "POST", body: { selected_qty: "20", company: "SP01", plant: "SP-US01", create_work_order: true },
   });
@@ -101,39 +110,52 @@ test("return a failed fit to the salesperson and keep customer acceptance on its
     await click("Save corrected draft");
     await expect(button("Record as sent")).toBeVisible();
     await expect(button("Create order")).toHaveCount(0);
-    const revised = (await offers()).find(q => q.id !== original.id)!;
+    const allAfter = await offers();
+    expect(allAfter).toHaveLength(1);
+    const revised = allAfter[0];
+    expect(revised.id).toBe(original.id);
+    expect(revised.revision).toBe(2);
+    expect(revised.lifecycle_status).toBe("draft");
     expect(revised.customer_po).toBeUndefined();
     expect(revised.lines[0].configuration_json).toMatchObject({
-      replaces_quote_id: original.id, study: {ticketId: "ENG-2", toRevision: "C", unitPrice: "164.00"},
+      study: {ticketId: "ENG-2", toRevision: "C", unitPrice: "164.00"},
     });
-    await click("Quotes (2)");
+    expect(revised.lines[0].configuration_json).not.toHaveProperty("replaces_quote_id");
+    const historyBeforeAccept = await revisions(original.id);
+    expect(historyBeforeAccept).toHaveLength(2);
+    expect(historyBeforeAccept[0]).toMatchObject({ revision: 1, customer_po: "HPR-834", lifecycle_status: "revised" });
+    expect(historyBeforeAccept[1]).toMatchObject({ revision: 2, lifecycle_status: "draft" });
+    await click("Quotes (1)");
     expect(new URL(page.url()).hash).toBe("#operations/quotes");
     await page.reload();
     await page.getByTestId("quote-row-" + original.id).click();
-    await click("Open " + revised.id + " · Draft");
-    await expect(terms).toContainText(revised.id);
+    await expect(terms).toContainText("Revision 2");
+    await expect(terms).toContainText("HPR-834");
     const download = page.waitForEvent("download");
     await click("Download PDF");
     const document = await download;
-    expect(document.suggestedFilename()).toContain(revised.id);
+    expect(document.suggestedFilename()).toContain(original.id);
+    expect(document.suggestedFilename()).toContain("revision-2");
     const path = info.outputPath("corrected.pdf");
     await document.saveAs(path);
     const printed = await quoteText(path);
-    for (const value of [revised.id, "Update to " + original.id, "High Plains Ranch Supply", "SP-UNIT-01 · Rev C",
+    for (const value of [original.id + " · Revision 2", "High Plains Ranch Supply", "SP-UNIT-01 · Rev C",
       "Monitor with two sealed cores", "20 ea 164.00 3,280.00", "ESTIMATED TOTAL 3,280.00 USD"]) {
       expect(printed).toContain(value);
     }
     expect(printed).not.toMatch(/Rev B|HPR-834|ENG-\d|3,000\.00|2,055\.00|second enclosure/);
-    await expect(award(revised.id)).rejects.toThrow(/acceptance/);
+    await expect(award(original.id)).rejects.toThrow(/acceptance/);
     await accept("HPR-836");
     await expect(button("Create order")).toBeVisible();
-    await expect(award(original.id)).rejects.toThrow(/approve.*ENG-1/);
     const saved = await offers();
-    expect(saved.find(q => q.id === original.id)).toEqual(original);
-    expect(saved.find(q => q.id === revised.id)).toMatchObject({customer_po: "HPR-836", lifecycle_status: "accepted"});
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ id: original.id, revision: 2, customer_po: "HPR-836", lifecycle_status: "accepted" });
+    const finalHistory = await revisions(original.id);
+    expect(finalHistory[0]).toMatchObject({ revision: 1, customer_po: "HPR-834", lifecycle_status: "revised" });
+    expect(finalHistory[1]).toMatchObject({ revision: 2, customer_po: "HPR-836", lifecycle_status: "accepted" });
     await click("Create order");
     await expect(page.getByLabel("Customer PO Number")).toHaveValue("HPR-836");
-    const awarded = page.waitForResponse(r => r.url().endsWith("/quotes/" + revised.id + "/award"));
+    const awarded = page.waitForResponse(r => r.url().endsWith("/quotes/" + original.id + "/award"));
     await click("Create sales and work orders");
     const result = await awarded;
     expect(result.ok()).toBe(true);

@@ -48,7 +48,7 @@ export function salesQuoteLabel(quote: UnifiedQuoteRow) {
 }
 
 function nextAction(quote: UnifiedQuoteRow, correction?: Correction) {
-  if (correction) return correction.replacement ? "View correction" : correction.draft ? "Review terms" : "Check revision";
+  if (correction) return correction.draft ? "Review terms" : "Check revision";
   switch (quoteStage(quote)) {
     case "draft": return "Review quote";
     case "sent": return "Record reply";
@@ -78,13 +78,12 @@ export function SalesQuotes({ quotes, corrections, sampleDesign = "30 valves", r
   const query = search.trim().toLowerCase();
   function matches(q: UnifiedQuoteRow, id: string) {
     const change = corrections.get(q.id);
-    if (id === "mine" || id === "changes") return !!change && !change.replacement && (id === "changes" || q.sentByMe);
+    if (id === "mine" || id === "changes") return !!change && (id === "changes" || q.sentByMe);
     return id === "all" || quoteStage(q) === id;
   }
   function followUp(q: UnifiedQuoteRow) {
     const change = corrections.get(q.id);
     if (!change) return;
-    if (change.replacement) return "Revised quote · " + change.replacement.id;
     const note = reviewEntries(change.original).at(-1);
     return [q.sentByMe && "Your follow-up", change.latest.key, change.draft ? "Correction approved" :
       change.latest !== change.original ? "Revision in review" : note?.note].filter(Boolean).join(" · ");

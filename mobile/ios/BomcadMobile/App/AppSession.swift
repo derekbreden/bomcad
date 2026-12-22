@@ -70,19 +70,19 @@ final class AppSession {
 
     // Operations & tenant context
     private(set) var health: ServerHealth?
-    private(set) var v2User: V2AuthMeResponse?
-    private(set) var v2Tenants: [V2TenantSummary] = []
+    private(set) var authUser: AuthMeResponse?
+    private(set) var tenants: [TenantSummary] = []
     var activeTenantSlug: String?
     var selectedOperationsRoute: OperationsRoute = .overview
     var selectedEntityFilter: String = ""
 
     // Preserved Books company context
-    private(set) var booksVaults: [BooksVaultEntry] = []
+    private(set) var booksCompanies: [BooksCompanyEntry] = []
     private(set) var booksProbeSucceeded = false
-    private(set) var isLoadingBooksVaults = false
+    private(set) var isLoadingBooksCompanies = false
     private(set) var booksError: BomcadAPIError?
     var selectedBooksSection: BooksSection = .review
-    var selectedBooksVaultSlug: String?
+    var selectedBooksCompanySlug: String?
 
     // MARK: - WebKit & Native Exports
 
@@ -129,7 +129,7 @@ final class AppSession {
             booksLoaded: booksProbeSucceeded,
             booksError: booksError,
             requiresServerSignIn: requiresServerSignIn,
-            hasAuthorizedTenants: !v2Tenants.isEmpty || isOfflineMode
+            hasAuthorizedTenants: !tenants.isEmpty || isOfflineMode
         )
     }
 
@@ -146,7 +146,7 @@ final class AppSession {
     }
 
     var canSwitchBooksCompany: Bool {
-        AreaCapabilities.canSwitchBooksCompany(vaultCount: booksVaults.count)
+        AreaCapabilities.canSwitchBooksCompany(companyCount: booksCompanies.count)
     }
 
     var canFilterOperationsCompanies: Bool {
@@ -154,7 +154,7 @@ final class AppSession {
     }
 
     var effectiveCompanies: [CompanySummary] {
-        if let activeTenant = v2Tenants.first(where: { $0.slug == activeTenantSlug }),
+        if let activeTenant = tenants.first(where: { $0.slug == activeTenantSlug }),
            !activeTenant.companies.isEmpty
         {
             return activeTenant.companies
@@ -171,9 +171,9 @@ final class AppSession {
         engineeringManifest?.preferredPart(requestedID: selectedPartID)
     }
 
-    var selectedBooksVault: BooksVaultEntry? {
-        guard let slug = selectedBooksVaultSlug else { return booksVaults.first }
-        return booksVaults.first(where: { $0.slug == slug })
+    var selectedBooksCompany: BooksCompanyEntry? {
+        guard let slug = selectedBooksCompanySlug else { return booksCompanies.first }
+        return booksCompanies.first(where: { $0.slug == slug })
     }
 
     var lastConnectedProfile: ServerProfile? {
@@ -194,7 +194,7 @@ final class AppSession {
             }
             return health?.displayWorkspaceName ?? area.fallbackSubtitle
         case .books:
-            return selectedBooksVault?.displayName ?? (booksVaults.isEmpty ? "No company selected" : "Choose a company")
+            return selectedBooksCompany?.displayName ?? (booksCompanies.isEmpty ? "No company selected" : "Choose a company")
         }
     }
 
@@ -221,13 +221,13 @@ final class AppSession {
             }
             return "Workspace"
         case .books:
-            if let vault = selectedBooksVault {
-                return vault.detailSubtitle
+            if let company = selectedBooksCompany {
+                return company.detailSubtitle
             }
             if booksError?.isPermissionDenied == true {
                 return "Restricted access"
             }
-            return "\(booksVaults.count) \(booksVaults.count == 1 ? "company" : "companies")"
+            return "\(booksCompanies.count) \(booksCompanies.count == 1 ? "company" : "companies")"
         }
     }
 
@@ -300,7 +300,7 @@ final class AppSession {
             for: validated,
             tenantSlug: profile.lastTenantSlug
         )
-        let vault = SessionExportVault()
+        let sessionExportVault = SessionExportVault()
         let tokenSnapshot = resolvedToken
         let client = BomcadAPIClient(
             server: validated,
@@ -330,7 +330,7 @@ final class AppSession {
                     launchedOffline = true
                 } else {
                     connectionError = apiError.localizedDescription
-                    vault.clearAll()
+                    sessionExportVault.clearAll()
                     return
                 }
             } catch {
@@ -338,7 +338,7 @@ final class AppSession {
                     launchedOffline = true
                 } else {
                     connectionError = error.localizedDescription
-                    vault.clearAll()
+                    sessionExportVault.clearAll()
                     return
                 }
             }
@@ -373,7 +373,7 @@ final class AppSession {
         let controller = makeWebController(
             server: validated,
             dataStore: dataStore,
-            exportVault: vault,
+            exportVault: sessionExportVault,
             focused3DViewport: false
         )
 
@@ -381,7 +381,7 @@ final class AppSession {
         self.activeServer = validated
         self.activeBearerToken = resolvedToken
         self.webDataStore = dataStore
-        self.exportVault = vault
+        self.exportVault = sessionExportVault
         self.apiClient = client
         self.webController = controller
         self.health = initialHealth
@@ -448,7 +448,7 @@ final class AppSession {
     func refreshAllContext() async {
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.refreshHealth() }
-            group.addTask { await self.refreshV2TenantsAndIdentity() }
+            group.addTask { await self.refreshTenantsAndIdentity() }
             group.addTask { await self.refreshEngineering() }
         }
         reconcileActiveAreaWithCapabilities()
@@ -478,15 +478,15 @@ final class AppSession {
         } catch {}
     }
 
-    func refreshV2TenantsAndIdentity() async {
+    func refreshTenantsAndIdentity() async {
         guard let apiClient else { return }
         if let me = try? await apiClient.fetchAuthMe() {
-            v2User = me
+            authUser = me
             requiresServerSignIn = false
         }
         do {
             let list = try await apiClient.fetchTenants()
-            v2Tenants = list.tenants
+            tenants = list.tenants
             isOfflineMode = false
             if let current = activeTenantSlug, list.tenants.contains(where: { $0.slug == current }) {
                 activeTenantSlug = current
@@ -503,19 +503,19 @@ final class AppSession {
                 }
             }
 
-            // Populate Books company vaults directly from authorized tenants.
-            booksVaults = list.tenants.map(\.asBooksVaultEntry)
+            // Populate Books companies directly from authorized tenants.
+            booksCompanies = list.tenants.map(\.asBooksCompanyEntry)
             booksProbeSucceeded = !list.tenants.isEmpty
             booksError = nil
-            if let current = selectedBooksVaultSlug,
-               booksVaults.contains(where: { $0.slug == current })
+            if let current = selectedBooksCompanySlug,
+               booksCompanies.contains(where: { $0.slug == current })
             {
-                selectedBooksVaultSlug = current
+                selectedBooksCompanySlug = current
             } else {
-                selectedBooksVaultSlug = activeTenantSlug ?? booksVaults.first?.slug
+                selectedBooksCompanySlug = activeTenantSlug ?? booksCompanies.first?.slug
             }
-            if let slug = selectedBooksVaultSlug {
-                webController?.selectBooksVault(slug)
+            if let slug = selectedBooksCompanySlug {
+                webController?.selectBooksCompany(slug)
             }
         } catch let error as BomcadAPIError {
             if error.requiresSignIn {
@@ -559,10 +559,10 @@ final class AppSession {
         reconcileActiveAreaWithCapabilities()
     }
 
-    func refreshBooksVaults() async {
-        isLoadingBooksVaults = true
-        defer { isLoadingBooksVaults = false }
-        await refreshV2TenantsAndIdentity()
+    func refreshBooksCompanies() async {
+        isLoadingBooksCompanies = true
+        defer { isLoadingBooksCompanies = false }
+        await refreshTenantsAndIdentity()
         reconcileActiveAreaWithCapabilities()
     }
 
@@ -587,8 +587,8 @@ final class AppSession {
             webController?.selectEntityFilter(selectedEntityFilter)
         case .books:
             destination = .books(selectedBooksSection)
-            if let slug = selectedBooksVaultSlug {
-                webController?.selectBooksVault(slug)
+            if let slug = selectedBooksCompanySlug {
+                webController?.selectBooksCompany(slug)
             }
         }
     }
@@ -597,26 +597,26 @@ final class AppSession {
         health: ServerHealth?,
         engineeringManifest: EngineeringManifest? = nil,
         engineeringError: BomcadAPIError? = nil,
-        booksVaults: [BooksVaultEntry] = [],
+        booksCompanies: [BooksCompanyEntry] = [],
         booksProbeSucceeded: Bool = false,
         booksError: BomcadAPIError? = nil,
         requiresServerSignIn: Bool = false,
-        v2Tenants: [V2TenantSummary] = []
+        tenants: [TenantSummary] = []
     ) {
         self.health = health
-        self.v2Tenants = v2Tenants
+        self.tenants = tenants
         self.engineeringManifest = engineeringManifest
         self.engineeringError = engineeringError
-        self.booksVaults = booksVaults.isEmpty ? v2Tenants.map(\.asBooksVaultEntry) : booksVaults
-        self.booksProbeSucceeded = booksProbeSucceeded || !v2Tenants.isEmpty
+        self.booksCompanies = booksCompanies.isEmpty ? tenants.map(\.asBooksCompanyEntry) : booksCompanies
+        self.booksProbeSucceeded = booksProbeSucceeded || !tenants.isEmpty
         self.booksError = booksError
         self.requiresServerSignIn = requiresServerSignIn
-        if let current = selectedBooksVaultSlug,
-           self.booksVaults.contains(where: { $0.slug == current })
+        if let current = selectedBooksCompanySlug,
+           self.booksCompanies.contains(where: { $0.slug == current })
         {
-            self.selectedBooksVaultSlug = current
+            self.selectedBooksCompanySlug = current
         } else {
-            self.selectedBooksVaultSlug = self.booksVaults.first?.slug
+            self.selectedBooksCompanySlug = self.booksCompanies.first?.slug
         }
         reconcileActiveAreaWithCapabilities()
     }
@@ -685,18 +685,18 @@ final class AppSession {
     func openBooks(_ section: BooksSection) {
         selectedBooksSection = section
         destination = .books(section)
-        if let slug = selectedBooksVaultSlug {
-            webController?.selectBooksVault(slug)
+        if let slug = selectedBooksCompanySlug {
+            webController?.selectBooksCompany(slug)
         }
     }
 
     func selectBooksCompany(slug: String) {
-        guard booksVaults.contains(where: { $0.slug == slug }) else { return }
-        selectedBooksVaultSlug = slug
-        if v2Tenants.contains(where: { $0.slug == slug }) {
+        guard booksCompanies.contains(where: { $0.slug == slug }) else { return }
+        selectedBooksCompanySlug = slug
+        if tenants.contains(where: { $0.slug == slug }) {
             activeTenantSlug = slug
         }
-        webController?.selectBooksVault(slug)
+        webController?.selectBooksCompany(slug)
     }
 
     func selectOperationsEntityFilter(_ code: String) {
@@ -729,7 +729,7 @@ final class AppSession {
         case .operations(let route):
             openOperations(route)
         case .books(let section):
-            // URLs never silently override the active private company vault.
+            // URLs never silently override the active private company.
             openBooks(section)
         }
     }
@@ -805,7 +805,7 @@ final class AppSession {
         guard let apiClient else {
             throw BomcadAPIError.networkFailure("Not connected to a Bomcad server.")
         }
-        let targetTenant = activeTenantSlug ?? request.vault
+        let targetTenant = activeTenantSlug ?? request.tenantSlug
         let record = try await apiClient.ingestReceipt(request, tenantSlug: targetTenant)
         showToast("Receipt \(record.receiptID) attached to Books.")
         if activeArea == .books {
@@ -876,8 +876,8 @@ final class AppSession {
 
         switch message {
         case .bridgeReady:
-            if let slug = selectedBooksVaultSlug {
-                webController?.selectBooksVault(slug)
+            if let slug = selectedBooksCompanySlug {
+                webController?.selectBooksCompany(slug)
             }
             if !selectedEntityFilter.isEmpty {
                 webController?.selectEntityFilter(selectedEntityFilter)
@@ -902,18 +902,18 @@ final class AppSession {
             case .books(let section):
                 selectedBooksSection = section
                 destination = .books(section)
-                if let slug = selectedBooksVaultSlug {
-                    webController?.selectBooksVault(slug)
-                } else if booksVaults.isEmpty {
-                    Task { await refreshBooksVaults() }
+                if let slug = selectedBooksCompanySlug {
+                    webController?.selectBooksCompany(slug)
+                } else if booksCompanies.isEmpty {
+                    Task { await refreshBooksCompanies() }
                 }
             }
 
-        case .booksVaultChanged(let vaultSlug, _):
-            if !vaultSlug.isEmpty {
-                selectedBooksVaultSlug = vaultSlug
-                if !booksVaults.contains(where: { $0.slug == vaultSlug }) {
-                    Task { await refreshBooksVaults() }
+        case .booksCompanyChanged(let companySlug, _):
+            if !companySlug.isEmpty {
+                selectedBooksCompanySlug = companySlug
+                if !booksCompanies.contains(where: { $0.slug == companySlug }) {
+                    Task { await refreshBooksCompanies() }
                 }
             }
 
@@ -952,8 +952,8 @@ final class AppSession {
         isOfflineMode = false
         requiresServerSignIn = false
         health = nil
-        v2User = nil
-        v2Tenants = []
+        authUser = nil
+        tenants = []
         activeTenantSlug = nil
 
         engineeringManifest = nil
@@ -969,11 +969,11 @@ final class AppSession {
         selectedOperationsRoute = .overview
         selectedEntityFilter = ""
 
-        booksVaults = []
+        booksCompanies = []
         booksProbeSucceeded = false
         booksError = nil
         selectedBooksSection = .review
-        selectedBooksVaultSlug = nil
+        selectedBooksCompanySlug = nil
 
         destination = .operations(.overview)
         isPresentingExportsSheet = false

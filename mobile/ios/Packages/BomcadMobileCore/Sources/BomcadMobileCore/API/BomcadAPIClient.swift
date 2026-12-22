@@ -130,12 +130,12 @@ public final class BomcadAPIClient: Sendable {
         try await requestJSON(method: "GET", path: "/api/status")
     }
 
-    public func fetchAuthMe() async throws -> V2AuthMeResponse {
+    public func fetchAuthMe() async throws -> AuthMeResponse {
         try await requestJSON(method: "GET", path: "/api/auth/me")
     }
 
     /// Exchanges a local single-owner loopback token for an `HttpOnly` session cookie.
-    public func exchangeLoopbackToken(_ token: String) async throws -> (V2AuthSessionResponse, [HTTPCookie]) {
+    public func exchangeLoopbackToken(_ token: String) async throws -> (AuthSessionResponse, [HTTPCookie]) {
         let body = try JSONSerialization.data(withJSONObject: ["token": token], options: [])
         return try await requestJSONWithCookies(
             method: "POST",
@@ -144,7 +144,7 @@ public final class BomcadAPIClient: Sendable {
         )
     }
 
-    public func fetchTenants() async throws -> V2TenantListResponse {
+    public func fetchTenants() async throws -> TenantListResponse {
         try await requestJSON(method: "GET", path: "/api/tenants")
     }
 
@@ -200,7 +200,7 @@ public final class BomcadAPIClient: Sendable {
     }
 
     public func ingestReceipt(_ payload: BooksReceiptIngestRequest, tenantSlug: String? = nil) async throws -> BooksReceiptRecord {
-        let rawSlug = tenantSlug?.trimmingCharacters(in: .whitespacesAndNewlines) ?? payload.vault.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawSlug = tenantSlug?.trimmingCharacters(in: .whitespacesAndNewlines) ?? payload.tenantSlug.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawSlug.isEmpty else {
             throw BomcadAPIError.invalidEndpoint("missing tenant slug for receipt ingest")
         }

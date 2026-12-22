@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::aps::{schedule_finite_capacity, ApsConfig, ApsSchedule, PmBreakdownOutage};
 use crate::bom::BomEdge;
-use crate::engine::{run_mrp, run_mrp_v2};
+use crate::engine::run_mrp;
 use crate::model::{
     IndependentDemand, MrpException, MrpExceptionKind, MrpInput, MrpOutput, MrpPartProfile,
-    MrpV2Input, PlanningSegment, PlantPartKey, ScheduledReceipt, SupplySource,
+    PlanningSegment, PlantPartKey, ScheduledReceipt, SupplySource,
 };
 
 /// Structural BOM mutation applied inside a [`WhatIfScenario`].
@@ -120,18 +120,17 @@ pub enum WhatIfDelta {
 #[derive(Debug, Clone)]
 pub struct StoreHydration {
     pub mrp_input: MrpInput,
-    pub mrp_v2_input: MrpV2Input,
     pub aps_config: Option<ApsConfig>,
-    /// Live `ProjectQStock` balances strictly excluded from `PlantUnrestricted` and isolated into
-    /// `mrp_v2_input.segment_initial_stock` under `PlanningSegment::ProjectWbs`.
+    /// Live `ProjectQStock` balances excluded from `PlantUnrestricted` and isolated into
+    /// `mrp_input.segment_initial_stock` under `PlanningSegment::ProjectWbs`.
     pub excluded_q_stock_balances: BTreeMap<(PartId, PlantId, String), Decimal>,
     pub hydrated_po_receipt_ids: Vec<String>,
     pub hydrated_pm_outages: Vec<PmBreakdownOutage>,
     pub saw_stock_events: bool,
 }
 
-/// Hydrates a baseline [`MrpInput`] with live `StockLedger` balances (strictly excluding
-/// `ProjectQStock`, `Quarantine`, `Blocked`, and `InTransit` from unrestricted stock!) and live
+/// Hydrates a baseline [`MrpInput`] with live `StockLedger` balances (excluding
+/// `ProjectQStock`, `Quarantine`, `Blocked`, and `InTransit` from unrestricted stock) and live
 /// open Purchase Order scheduled receipts replayed directly from `store` up to `as_of`.
 pub fn hydrate_mrp_input_from_store(
     base_input: &MrpInput,
@@ -142,11 +141,11 @@ pub fn hydrate_mrp_input_from_store(
     Ok(hydrated.mrp_input)
 }
 
-/// Hydrates full multi-plant [`MrpV2Input`], legacy [`MrpInput`], and optional [`ApsConfig`]
+/// Hydrates full multi-plant [`MrpInput`] and optional [`ApsConfig`]
 /// directly from live `stock.*`, `po.*`, and `pm.*` events in `store` up to `as_of`:
 ///
 /// - Live `StockLedger` `Unrestricted` balances populate `plant_initial_stock` per `(PartId, PlantId)`
-/// - Live `ProjectQStock(wbs)` balances are **strictly excluded** from `PlantUnrestricted` and
+/// - Live `ProjectQStock(wbs)` balances are excluded from `PlantUnrestricted` and
 ///   isolated into `segment_initial_stock` under `PlanningSegment::ProjectWbs(wbs)`
 /// - Live open PO receipts (`Approved` / `PartiallyReceived` with `open_qty > 0`) replace stale
 ///   static PO entries and drop cancelled / fully received POs
@@ -691,13 +690,12 @@ pub fn hydrate_scenario_from_store(
         });
     }
 
-    // 4. Construct hydrated `MrpInput` and `MrpV2Input`.
+    // 4. Construct hydrated `MrpInput`.
     let mut mrp_input = base_input.clone();
-    let mut mrp_v2 = base_input.to_v2();
 
     // Respect plant/part scoping already applied to `base_input` (e.g. single-plant/company RBAC).
     // When `base_input.parts` is non-empty, only hydrate live stock/POs/PM outages belonging to
-    // the in-scope (PartId, PlantId) pairs and plants so out-of-scope plants are never leaked.
+    // the in-scope (PartId, PlantId) pairs and plants so out-of-scope plants are not leaked.
     let scope_enforced = !base_input.parts.is_empty();
     let allowed_part_plants: BTreeSet<(PartId, PlantId)> = base_input
         .parts
@@ -716,41 +714,41 @@ pub fn hydrate_scenario_from_store(
     };
 
     if saw_stock_events {
-        // Hydrate strict per-plant unrestricted stock (excluding ProjectQStock / Quarantine / Blocked / InTransit!).
-        let mut live_by_part_legacy: BTreeMap<PartId, Decimal> = BTreeMap::new();
-        // Start from zero for any part/plant that appeared in live stock events so depleted stock is 0!
+        // Hydrate per-plant unrestricted stock (excluding ProjectQStock / Quarantine / Blocked / InTransit).
+        let mut live_by_part: BTreeMap<PartId, Decimal> = BTreeMap::new();
+        // Start from zero for any part/plant that appeared in live stock events so depleted stock is 0.
         let mut live_parts: BTreeSet<PartId> = BTreeSet::new();
         for ((part_id, plant_id), qty) in &live_unrestricted {
             if !in_scope_part_plant(part_id, plant_id) {
                 continue;
             }
-            mrp_v2
+            mrp_input
                 .plant_initial_stock
                 .insert((part_id.clone(), plant_id.clone()), *qty);
             live_parts.insert(part_id.clone());
-            *live_by_part_legacy.entry(part_id.clone()).or_insert(Decimal::ZERO) += *qty;
+            *live_by_part.entry(part_id.clone()).or_insert(Decimal::ZERO) += *qty;
         }
-        // Any part that ONLY had Q-stock (no unrestricted stock in live store) must have 0 unrestricted stock!
+        // Any part that only had Q-stock (no unrestricted stock in live store) has 0 unrestricted stock.
         for (part_id, plant_id, wbs) in live_q_stock.keys() {
             if !in_scope_part_plant(part_id, plant_id) {
                 continue;
             }
             let q_qty = live_q_stock[&(part_id.clone(), plant_id.clone(), wbs.clone())];
-            mrp_v2.segment_initial_stock.insert(
+            mrp_input.segment_initial_stock.insert(
                 PlantPartKey::project_wbs(part_id.clone(), plant_id.clone(), wbs.clone()),
                 q_qty,
             );
-            mrp_v2
+            mrp_input
                 .plant_initial_stock
                 .entry((part_id.clone(), plant_id.clone()))
                 .or_insert(Decimal::ZERO);
             live_parts.insert(part_id.clone());
-            live_by_part_legacy
+            live_by_part
                 .entry(part_id.clone())
                 .or_insert(Decimal::ZERO);
         }
         for part_id in &live_parts {
-            let unrestr = live_by_part_legacy
+            let unrestr = live_by_part
                 .get(part_id)
                 .copied()
                 .unwrap_or(Decimal::ZERO);
@@ -765,13 +763,12 @@ pub fn hydrate_scenario_from_store(
             if r.source != SupplySource::PurchaseOrder {
                 return true;
             }
-            // Drop any base PO receipt whose PO ID is now managed by the live EventStore.
+            // Drop any base PO receipt whose PO ID is managed by the live EventStore.
             !seen_po_ids
                 .iter()
                 .any(|pid| r.id == *pid || r.id.starts_with(&format!("{pid}-L")))
         };
         mrp_input.scheduled_receipts.retain(&strip_po);
-        mrp_v2.scheduled_receipts.retain(&strip_po);
 
         for po in live_pos.values() {
             if !matches!(po.status.as_str(), "approved" | "partially_received") {
@@ -800,14 +797,11 @@ pub fn hydrate_scenario_from_store(
                     qty: open_qty,
                 };
                 if let Some(wbs) = &line.wbs_id {
-                    mrp_v2
+                    mrp_input
                         .receipt_segments
                         .insert(receipt_id.clone(), PlanningSegment::ProjectWbs(wbs.clone()));
-                    mrp_v2.scheduled_receipts.push(rec);
-                } else {
-                    mrp_input.scheduled_receipts.push(rec.clone());
-                    mrp_v2.scheduled_receipts.push(rec);
                 }
+                mrp_input.scheduled_receipts.push(rec);
                 hydrated_po_receipt_ids.push(receipt_id);
             }
         }
@@ -843,7 +837,6 @@ pub fn hydrate_scenario_from_store(
 
     Ok(StoreHydration {
         mrp_input,
-        mrp_v2_input: mrp_v2,
         aps_config,
         excluded_q_stock_balances,
         hydrated_po_receipt_ids,
@@ -1050,7 +1043,7 @@ impl WhatIfScenario {
     pub fn materialize(&self) -> (MrpInput, Option<ApsConfig>) {
         let mut mrp = self.baseline_mrp.clone();
         let mut aps = self.baseline_aps.clone();
-        apply_deltas_to_legacy(&self.deltas, &mut mrp, &mut aps);
+        apply_what_if_deltas(&self.deltas, &mut mrp, &mut aps);
         (mrp, aps)
     }
 
@@ -1080,8 +1073,8 @@ impl WhatIfScenario {
         };
 
         let diff = compute_diff(
-            &self.baseline_mrp.to_v2(),
-            &scenario_input.to_v2(),
+            &self.baseline_mrp,
+            &scenario_input,
             &baseline_mrp,
             &scenario_mrp,
             baseline_aps.as_ref(),
@@ -1100,7 +1093,7 @@ impl WhatIfScenario {
     }
 
     /// Forks `source_store` into an isolated [`InMemoryEventStore`], hydrates live `StockLedger`
-    /// unrestricted balances (strictly excluding `ProjectQStock`), live open PO receipts, and live
+    /// unrestricted balances (excluding `ProjectQStock`), live open PO receipts, and live
     /// PM breakdown outages from the forked store, and executes baseline vs. scenario MRP II + APS.
     pub fn run_with_store_fork(&self, source_store: &dyn EventStore) -> ErpResult<WhatIfResult> {
         let forked = InMemoryEventStore::fork_from(source_store)?;
@@ -1111,19 +1104,19 @@ impl WhatIfScenario {
             self.baseline_mrp.planning_date,
         )?;
 
-        let base_v2 = hydrated.mrp_v2_input;
+        let base_input = hydrated.mrp_input;
         let base_aps_cfg = hydrated.aps_config;
 
-        let mut scen_v2 = base_v2.clone();
+        let mut scen_input = base_input.clone();
         let mut scen_aps_cfg = base_aps_cfg.clone();
-        apply_what_if_deltas_v2(&self.deltas, &mut scen_v2, &mut scen_aps_cfg);
+        apply_what_if_deltas(&self.deltas, &mut scen_input, &mut scen_aps_cfg);
 
-        let baseline_mrp = run_mrp_v2(&base_v2)?;
-        let scenario_mrp = run_mrp_v2(&scen_v2)?;
+        let baseline_mrp = run_mrp(&base_input)?;
+        let scenario_mrp = run_mrp(&scen_input)?;
 
         let baseline_aps = match &base_aps_cfg {
             Some(cfg) => Some(schedule_finite_capacity(
-                base_v2.planning_date,
+                base_input.planning_date,
                 cfg,
                 &baseline_mrp.planned_orders,
                 &baseline_mrp.pegging_links,
@@ -1132,7 +1125,7 @@ impl WhatIfScenario {
         };
         let scenario_aps = match &scen_aps_cfg {
             Some(cfg) => Some(schedule_finite_capacity(
-                scen_v2.planning_date,
+                scen_input.planning_date,
                 cfg,
                 &scenario_mrp.planned_orders,
                 &scenario_mrp.pegging_links,
@@ -1141,8 +1134,8 @@ impl WhatIfScenario {
         };
 
         let diff = compute_diff(
-            &base_v2,
-            &scen_v2,
+            &base_input,
+            &scen_input,
             &baseline_mrp,
             &scenario_mrp,
             baseline_aps.as_ref(),
@@ -1161,29 +1154,29 @@ impl WhatIfScenario {
     }
 }
 
-/// Executes a pure multi-plant SAP PP MRP II (`MrpV2Input`) What-If comparison without ever
-/// downgrading to legacy v1 single-plant stock, returning baseline vs. scenario outputs and [`MrpDiff`].
-pub fn run_what_if_v2_diff(
-    base_input: &MrpV2Input,
+/// Executes a multi-plant SAP PP MRP II ([`MrpInput`]) What-If comparison, returning baseline
+/// vs. scenario outputs and [`MrpDiff`].
+pub fn run_what_if_diff(
+    base_input: &MrpInput,
     deltas: &[WhatIfDelta],
 ) -> ErpResult<WhatIfResult> {
-    run_what_if_v2_diff_with_aps("what-if-v2", base_input, None, deltas)
+    run_what_if_diff_with_aps("what-if", base_input, None, deltas)
 }
 
-/// Executes a pure multi-plant SAP PP MRP II (`MrpV2Input`) + optional finite-capacity APS
+/// Executes a multi-plant SAP PP MRP II ([`MrpInput`]) + optional finite-capacity APS
 /// What-If comparison, returning baseline vs. scenario outputs and a structured [`MrpDiff`].
-pub fn run_what_if_v2_diff_with_aps(
+pub fn run_what_if_diff_with_aps(
     scenario_name: impl Into<String>,
-    base_input: &MrpV2Input,
+    base_input: &MrpInput,
     base_aps: Option<&ApsConfig>,
     deltas: &[WhatIfDelta],
 ) -> ErpResult<WhatIfResult> {
     let mut scen_input = base_input.clone();
     let mut scen_aps_cfg = base_aps.cloned();
-    apply_what_if_deltas_v2(deltas, &mut scen_input, &mut scen_aps_cfg);
+    apply_what_if_deltas(deltas, &mut scen_input, &mut scen_aps_cfg);
 
-    let baseline_mrp = run_mrp_v2(base_input)?;
-    let scenario_mrp = run_mrp_v2(&scen_input)?;
+    let baseline_mrp = run_mrp(base_input)?;
+    let scenario_mrp = run_mrp(&scen_input)?;
 
     let baseline_aps = match base_aps {
         Some(cfg) => Some(schedule_finite_capacity(
@@ -1228,7 +1221,9 @@ fn matches_receipt_or_po_id(candidate_id: &str, target_id: &str) -> bool {
     candidate_id == target_id || candidate_id.starts_with(&format!("{target_id}-L"))
 }
 
-fn apply_deltas_to_legacy(
+/// Applies a slice of [`WhatIfDelta`] mutations cleanly to a cloned multi-plant [`MrpInput`]
+/// and optional [`ApsConfig`].
+pub fn apply_what_if_deltas(
     deltas: &[WhatIfDelta],
     mrp: &mut MrpInput,
     aps: &mut Option<ApsConfig>,
@@ -1255,132 +1250,8 @@ fn apply_deltas_to_legacy(
                     }
                 }
             }
-            WhatIfDelta::BomChange(change) => apply_bom_change(change, &mut mrp.bom_edges),
-            WhatIfDelta::WorkCenterOutage {
-                work_center_id,
-                start_date,
-                end_date,
-                reduced_capacity_minutes,
-            }
-            | WhatIfDelta::CapacityOutage {
-                work_center_id,
-                start_date,
-                end_date,
-                reduced_capacity_minutes,
-            } => {
-                if let Some(cfg) = aps {
-                    cfg.set_outage(
-                        work_center_id.clone(),
-                        *start_date,
-                        *end_date,
-                        *reduced_capacity_minutes,
-                    );
-                }
-            }
-            WhatIfDelta::AdjustInitialStock { part_id, delta_qty }
-            | WhatIfDelta::AdjustPlantInitialStock {
-                part_id, delta_qty, ..
-            } => {
-                let cur = mrp
-                    .initial_stock
-                    .entry(part_id.clone())
-                    .or_insert(Decimal::ZERO);
-                *cur = (*cur + *delta_qty).max(Decimal::ZERO);
-            }
-            WhatIfDelta::CancelScheduledReceipt { receipt_id }
-            | WhatIfDelta::CancelPo { receipt_id } => {
-                mrp.scheduled_receipts
-                    .retain(|r| !matches_receipt_or_po_id(&r.id, receipt_id));
-            }
-            WhatIfDelta::ReschedulePo {
-                receipt_id,
-                new_due_date,
-            } => {
-                for r in &mut mrp.scheduled_receipts {
-                    if matches_receipt_or_po_id(&r.id, receipt_id) {
-                        r.due_date = *new_due_date;
-                    }
-                }
-            }
-            WhatIfDelta::RescheduleWo {
-                work_order_id,
-                new_due_date,
-                new_start_date,
-            } => {
-                for r in &mut mrp.scheduled_receipts {
-                    if r.id == *work_order_id {
-                        r.due_date = *new_due_date;
-                    }
-                }
-                if let Some(cfg) = aps {
-                    for wo in &mut cfg.open_work_orders {
-                        if wo.id.0 == *work_order_id {
-                            let shift_days = (*new_due_date - wo.planned_due).num_days();
-                            wo.planned_due = *new_due_date;
-                            if let Some(s) = new_start_date {
-                                wo.planned_start = *s;
-                            } else if let Some(shifted) =
-                                wo.planned_start.checked_add_signed(chrono::Duration::days(shift_days))
-                            {
-                                wo.planned_start = shifted;
-                            }
-                        }
-                    }
-                }
-            }
-            WhatIfDelta::DemandShift {
-                demand_id,
-                new_due_date,
-                qty_delta,
-            } => {
-                for dem in &mut mrp.independent_demands {
-                    if dem.id == *demand_id {
-                        if let Some(dt) = new_due_date {
-                            dem.due_date = *dt;
-                        }
-                        if let Some(dq) = qty_delta {
-                            dem.qty = (dem.qty + *dq).max(Decimal::ZERO);
-                        }
-                    }
-                }
-            }
-            WhatIfDelta::SetPartProfile { .. } => {}
-        }
-    }
-}
-
-/// Applies a slice of [`WhatIfDelta`] mutations cleanly to a cloned multi-plant [`MrpV2Input`]
-/// and optional [`ApsConfig`].
-pub fn apply_what_if_deltas_v2(
-    deltas: &[WhatIfDelta],
-    mrp: &mut MrpV2Input,
-    aps: &mut Option<ApsConfig>,
-) {
-    for delta in deltas {
-        match delta {
-            WhatIfDelta::AddRushOrder(dem) => {
-                mrp.independent_demands.push(dem.clone());
-            }
-            WhatIfDelta::SupplierLeadTimeSpike {
-                part_id,
-                extra_lead_days,
-            } => {
-                for p in &mut mrp.parts {
-                    if &p.part_id == part_id {
-                        p.lead_days = p.lead_days.saturating_add(*extra_lead_days);
-                    }
-                }
-            }
-            WhatIfDelta::SetLeadTime { part_id, lead_days } => {
-                for p in &mut mrp.parts {
-                    if &p.part_id == part_id {
-                        p.lead_days = *lead_days;
-                    }
-                }
-            }
             WhatIfDelta::BomChange(change) => {
-                apply_bom_change(change, &mut mrp.bom_edges);
-                apply_bom_change_v2(change, &mut mrp.plant_bom_edges, &mut mrp.date_effective_bom);
+                apply_bom_change(change, mrp);
             }
             WhatIfDelta::WorkCenterOutage {
                 work_center_id,
@@ -1515,28 +1386,33 @@ pub fn apply_what_if_deltas_v2(
     }
 }
 
-fn apply_bom_change_v2(
-    change: &BomChangeDelta,
-    plant_bom_edges: &mut Vec<crate::bom::PlantBomEdge>,
-    date_effective_bom: &mut Vec<crate::sap_extensions::DateEffectiveBomEdge>,
-) {
+fn apply_bom_change(change: &BomChangeDelta, mrp: &mut MrpInput) {
     match change {
-        BomChangeDelta::AddEdge(_) => {}
+        BomChangeDelta::AddEdge(edge) => mrp.bom_edges.push(edge.clone()),
         BomChangeDelta::RemoveEdge { parent, child } => {
-            plant_bom_edges.retain(|e| !(&e.parent == parent && &e.child == child));
-            date_effective_bom.retain(|e| !(&e.parent == parent && &e.child == child));
+            mrp.bom_edges
+                .retain(|e| !(&e.parent == parent && &e.child == child));
+            mrp.plant_bom_edges
+                .retain(|e| !(&e.parent == parent && &e.child == child));
+            mrp.date_effective_bom
+                .retain(|e| !(&e.parent == parent && &e.child == child));
         }
         BomChangeDelta::UpdateQty {
             parent,
             child,
             new_qty_per,
         } => {
-            for e in plant_bom_edges.iter_mut() {
+            for e in &mut mrp.bom_edges {
                 if &e.parent == parent && &e.child == child {
                     e.qty_per = *new_qty_per;
                 }
             }
-            for e in date_effective_bom.iter_mut() {
+            for e in &mut mrp.plant_bom_edges {
+                if &e.parent == parent && &e.child == child {
+                    e.qty_per = *new_qty_per;
+                }
+            }
+            for e in &mut mrp.date_effective_bom {
                 if &e.parent == parent && &e.child == child {
                     e.qty_per = *new_qty_per;
                 }
@@ -1548,7 +1424,7 @@ fn apply_bom_change_v2(
             new_child,
             qty_per,
         } => {
-            for e in plant_bom_edges.iter_mut() {
+            for e in &mut mrp.bom_edges {
                 if &e.parent == parent && &e.child == old_child {
                     e.child = new_child.clone();
                     if let Some(q) = qty_per {
@@ -1556,7 +1432,7 @@ fn apply_bom_change_v2(
                     }
                 }
             }
-            for e in date_effective_bom.iter_mut() {
+            for e in &mut mrp.plant_bom_edges {
                 if &e.parent == parent && &e.child == old_child {
                     e.child = new_child.clone();
                     if let Some(q) = qty_per {
@@ -1564,34 +1440,7 @@ fn apply_bom_change_v2(
                     }
                 }
             }
-        }
-    }
-}
-
-fn apply_bom_change(change: &BomChangeDelta, bom_edges: &mut Vec<BomEdge>) {
-    match change {
-        BomChangeDelta::AddEdge(edge) => bom_edges.push(edge.clone()),
-        BomChangeDelta::RemoveEdge { parent, child } => {
-            bom_edges.retain(|e| !(&e.parent == parent && &e.child == child));
-        }
-        BomChangeDelta::UpdateQty {
-            parent,
-            child,
-            new_qty_per,
-        } => {
-            for e in bom_edges.iter_mut() {
-                if &e.parent == parent && &e.child == child {
-                    e.qty_per = *new_qty_per;
-                }
-            }
-        }
-        BomChangeDelta::SubstituteComponent {
-            parent,
-            old_child,
-            new_child,
-            qty_per,
-        } => {
-            for e in bom_edges.iter_mut() {
+            for e in &mut mrp.date_effective_bom {
                 if &e.parent == parent && &e.child == old_child {
                     e.child = new_child.clone();
                     if let Some(q) = qty_per {
@@ -1615,8 +1464,8 @@ fn exception_key(e: &MrpException) -> (PartId, Option<PlantId>, MrpExceptionKind
 }
 
 fn compute_diff(
-    baseline_input: &MrpV2Input,
-    scenario_input: &MrpV2Input,
+    baseline_input: &MrpInput,
+    scenario_input: &MrpInput,
     base_mrp: &MrpOutput,
     scen_mrp: &MrpOutput,
     base_aps: Option<&ApsSchedule>,
@@ -1733,7 +1582,7 @@ fn compute_diff(
 }
 
 fn root_feasible_dates(
-    input: &MrpV2Input,
+    input: &MrpInput,
     mrp: &MrpOutput,
     aps: Option<&ApsSchedule>,
 ) -> BTreeMap<String, (NaiveDate, String)> {

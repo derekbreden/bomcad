@@ -68,10 +68,12 @@ fn accountant_zip_contains_all_11_verified_files_and_roundtrips_cpa_adjustments(
                 quantity: dec("1000"),
                 unit_price: dec("5.00"),
                 is_service: false,
+                ..Default::default()
             }],
             tax_amount: Some(dec("0.00")),
             tax_note: "Ag commodity exempt".into(),
             sign_off: owner.clone(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -86,6 +88,7 @@ fn accountant_zip_contains_all_11_verified_files_and_roundtrips_cpa_adjustments(
             deposit_account: "1100".into(),
             reference: "ACH-ADM-01".into(),
             sign_off: owner.clone(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -103,9 +106,10 @@ fn accountant_zip_contains_all_11_verified_files_and_roundtrips_cpa_adjustments(
             receipt_id: None,
             offset_account: Some(small_biz_accounts::CONTRACTORS_EXPENSE.into()),
             description: "North pasture perimeter fence repair".into(),
-            amount: dec("850.00"),
+            amount: Some(dec("850.00")),
             attachment_id: None,
             sign_off: owner.clone(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -121,6 +125,7 @@ fn accountant_zip_contains_all_11_verified_files_and_roundtrips_cpa_adjustments(
             pay_from_account: "1100".into(),
             reference: "CHK-1042".into(),
             sign_off: owner.clone(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -808,7 +813,7 @@ fn ag_farm_2025_cpa_zip_enforces_tax_year_cutoffs_includes_schedule_f_and_thresh
         register_loan,
     };
     use crate::tax_payroll::{
-        PayrollLineV2Input, PayrollRegisterImportV2Request, import_payroll_register,
+        PayrollLineInput, PayrollRegisterImportRequest, import_payroll_register,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -1082,14 +1087,14 @@ fn ag_farm_2025_cpa_zip_enforces_tax_year_cutoffs_includes_schedule_f_and_thresh
     // 3. Payroll batches in 2025 and 2026.
     import_payroll_register(
         &ws,
-        PayrollRegisterImportV2Request {
+        PayrollRegisterImportRequest {
             batch_id: "PR-2025-01".into(),
             provider_name: "Gusto".into(),
             pay_period_start: nd(2025, 10, 1),
             pay_period_end: nd(2025, 10, 15),
             posting_date: nd(2025, 10, 15),
             bank_account: "1100".into(),
-            lines: vec![PayrollLineV2Input {
+            lines: vec![PayrollLineInput {
                 cost_center: "FARM".into(),
                 gross_wages: dec("4000.00"),
                 employer_taxes: dec("306.00"),
@@ -1108,14 +1113,14 @@ fn ag_farm_2025_cpa_zip_enforces_tax_year_cutoffs_includes_schedule_f_and_thresh
     .unwrap();
     import_payroll_register(
         &ws,
-        PayrollRegisterImportV2Request {
+        PayrollRegisterImportRequest {
             batch_id: "PR-2026-01".into(),
             provider_name: "Gusto".into(),
             pay_period_start: nd(2026, 3, 1),
             pay_period_end: nd(2026, 3, 15),
             posting_date: nd(2026, 3, 15),
             bank_account: "1100".into(),
-            lines: vec![PayrollLineV2Input {
+            lines: vec![PayrollLineInput {
                 cost_center: "FARM".into(),
                 gross_wages: dec("4500.00"),
                 employer_taxes: dec("344.25"),

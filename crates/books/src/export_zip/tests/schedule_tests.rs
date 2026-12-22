@@ -109,6 +109,7 @@ fn cpa_1099_summary_csv_deduplicates_tracked_vendors_paid_by_check_and_receipt()
                 dimensions: None,
             }],
             sign_off: owner.clone(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -349,6 +350,7 @@ fn iris_1099_branding_routes_medical_to_box6_and_checks_accept_signed_negative_s
                 },
             ],
             sign_off: owner.clone(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -392,6 +394,7 @@ fn iris_1099_branding_routes_medical_to_box6_and_checks_accept_signed_negative_s
                     },
                 ],
                 sign_off: owner.clone(),
+                ..Default::default()
             },
         )
         .is_err()
@@ -422,6 +425,7 @@ fn iris_1099_branding_routes_medical_to_box6_and_checks_accept_signed_negative_s
                     },
                 ],
                 sign_off: owner,
+                ..Default::default()
             },
         )
         .is_err()
@@ -442,7 +446,7 @@ fn cpa_zip_1099_and_schedule_f_match_multi_bill_checks_and_sec77_forfeiture_memo
         Form1099Type, UpsertVendorTaxProfileRequest, VendorEntityType, compute_1099_summary,
         upsert_vendor_tax_profile,
     };
-    use crate::checks::{WriteCheckV2Request, write_check};
+    use crate::checks::{WriteCheckRequest, write_check};
     use crate::purchasing::{RecordBillRequest, record_vendor_bill};
 
     let dir = tempfile::tempdir().unwrap();
@@ -520,9 +524,10 @@ fn cpa_zip_1099_and_schedule_f_match_multi_bill_checks_and_sec77_forfeiture_memo
             receipt_id: None,
             offset_account: Some("6310".into()),
             description: "Calving visit".into(),
-            amount: dec("1200.00"),
+            amount: Some(dec("1200.00")),
             attachment_id: None,
             sign_off: owner.clone(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -538,15 +543,16 @@ fn cpa_zip_1099_and_schedule_f_match_multi_bill_checks_and_sec77_forfeiture_memo
             receipt_id: None,
             offset_account: Some("6310".into()),
             description: "Herd vaccinations".into(),
-            amount: dec("1400.00"),
+            amount: Some(dec("1400.00")),
             attachment_id: None,
             sign_off: owner.clone(),
+            ..Default::default()
         },
     )
     .unwrap();
     write_check(
         &ws,
-        WriteCheckV2Request {
+        WriteCheckRequest {
             issue_method: None,
             check_id: Some("CHK-ZVET".into()),
             check_number: Some("5001".into()),
@@ -595,9 +601,10 @@ fn cpa_zip_1099_and_schedule_f_match_multi_bill_checks_and_sec77_forfeiture_memo
             receipt_id: None,
             offset_account: Some("6130".into()),
             description: "First cutting baling".into(),
-            amount: dec("1100.00"),
+            amount: Some(dec("1100.00")),
             attachment_id: None,
             sign_off: owner.clone(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -613,15 +620,16 @@ fn cpa_zip_1099_and_schedule_f_match_multi_bill_checks_and_sec77_forfeiture_memo
             receipt_id: None,
             offset_account: Some("6130".into()),
             description: "Second cutting baling".into(),
-            amount: dec("1300.00"),
+            amount: Some(dec("1300.00")),
             attachment_id: None,
             sign_off: owner.clone(),
+            ..Default::default()
         },
     )
     .unwrap();
     write_check(
         &ws,
-        WriteCheckV2Request {
+        WriteCheckRequest {
             issue_method: None,
             check_id: Some("CHK-ZCH".into()),
             check_number: Some("5002".into()),
@@ -733,8 +741,8 @@ fn fixed_assets_export_counts_only_posted_depreciation_and_disposals_in_the_peri
     use bomcad_platform_db::TenantDb;
 
     use crate::assets_loans::{
-        DepreciationMethod, DisposeFixedAssetV2Request, LivestockClass,
-        PostDepreciationRunV2Request, RegisterFixedAssetV2Request, dispose_fixed_asset,
+        DepreciationMethod, DisposeFixedAssetRequest, LivestockClass,
+        PostDepreciationRunRequest, RegisterFixedAssetRequest, dispose_fixed_asset,
         post_depreciation_run, register_fixed_asset,
     };
 
@@ -782,7 +790,7 @@ fn fixed_assets_export_counts_only_posted_depreciation_and_disposals_in_the_peri
 
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "TRACTOR-2023".into(),
             name: "Row-Crop Tractor".into(),
             category: "machinery".into(),
@@ -815,7 +823,7 @@ fn fixed_assets_export_counts_only_posted_depreciation_and_disposals_in_the_peri
 
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "HERD-2023".into(),
             name: "Angus Breeding Herd".into(),
             category: "livestock".into(),
@@ -922,7 +930,7 @@ fn fixed_assets_export_counts_only_posted_depreciation_and_disposals_in_the_peri
     for yr in [2024, 2025] {
         post_depreciation_run(
             &ws,
-            PostDepreciationRunV2Request {
+            PostDepreciationRunRequest {
                 run_id: format!("DEP-{yr}"),
                 tax_year: yr,
                 posting_date: nd(yr, 12, 31),
@@ -938,7 +946,7 @@ fn fixed_assets_export_counts_only_posted_depreciation_and_disposals_in_the_peri
     // Two partial herd culls in 2025.
     let cull1 = dispose_fixed_asset(
         &ws,
-        DisposeFixedAssetV2Request {
+        DisposeFixedAssetRequest {
             disposal_id: "CULL-2025-A".into(),
             asset_id: "HERD-2023".into(),
             disposal_date: nd(2025, 4, 10),
@@ -956,7 +964,7 @@ fn fixed_assets_export_counts_only_posted_depreciation_and_disposals_in_the_peri
     .unwrap();
     let cull2 = dispose_fixed_asset(
         &ws,
-        DisposeFixedAssetV2Request {
+        DisposeFixedAssetRequest {
             disposal_id: "CULL-2025-B".into(),
             asset_id: "HERD-2023".into(),
             disposal_date: nd(2025, 10, 15),
@@ -976,7 +984,7 @@ fn fixed_assets_export_counts_only_posted_depreciation_and_disposals_in_the_peri
     // Full disposals in 2026 stay out of the 2025 schedule.
     let tractor_disp_26 = dispose_fixed_asset(
         &ws,
-        DisposeFixedAssetV2Request {
+        DisposeFixedAssetRequest {
             disposal_id: "DISP-TRAC-26".into(),
             asset_id: "TRACTOR-2023".into(),
             disposal_date: nd(2026, 6, 15),
@@ -994,7 +1002,7 @@ fn fixed_assets_export_counts_only_posted_depreciation_and_disposals_in_the_peri
     .unwrap();
     let herd_disp_26 = dispose_fixed_asset(
         &ws,
-        DisposeFixedAssetV2Request {
+        DisposeFixedAssetRequest {
             disposal_id: "DISP-HERD-26".into(),
             asset_id: "HERD-2023".into(),
             disposal_date: nd(2026, 8, 20),
@@ -1167,10 +1175,12 @@ fn multi_year_zip_rolls_retained_earnings_discloses_basis_and_roundtrips_period_
                 quantity: dec("2000"),
                 unit_price: dec("5.00"),
                 is_service: false,
+                ..Default::default()
             }],
             tax_amount: None,
             tax_note: String::new(),
             sign_off: owner.clone(),
+            ..Default::default()
         },
     )
     .unwrap();

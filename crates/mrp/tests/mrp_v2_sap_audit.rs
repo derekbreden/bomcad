@@ -7,12 +7,11 @@ use bomcad_erp_core::{
 use bomcad_mrp::{
     apply_lot_sizing_lots, build_md07_cockpit, filter_mrp_output_by_plant,
     hydrate_mrp_input_from_store, hydrate_scenario_from_store, run_closed_loop_mrp_aps,
-    run_fast_multiplant_mrp, run_fast_multiplant_mrp_v2, run_mrp, run_mrp_v2,
-    schedule_finite_capacity, ApsConfig, BomEdge, DemandSource, DependentReservation,
-    IndependentDemand, LotSizingRule, MakeOrBuy, MakeOrBuyV2, Md07ActionPriority, MrpExceptionKind,
-    MrpInput, MrpPart, MrpPartV2, MrpType, MrpV2Input, PlannedOrder, PlannedOrderKind,
-    PlanningSegment, PlanningStrategy, PlantPartKey, PmBreakdownOutage, ScheduledReceipt,
-    SupplySource, WhatIfScenario,
+    run_fast_multiplant_mrp, run_mrp, schedule_finite_capacity, ApsConfig, BomEdge, DemandSource,
+    DependentReservation, IndependentDemand, LotSizingRule, MakeOrBuy, Md07ActionPriority,
+    MrpExceptionKind, MrpInput, MrpPart, MrpType, PlannedOrder, PlannedOrderKind, PlanningSegment,
+    PlanningStrategy, PlantPartKey, PmBreakdownOutage, ScheduledReceipt, SupplySource,
+    WhatIfScenario,
 };
 use bomcad_ops::{Routing, RoutingId, RoutingOperation, WorkCenter, WorkCenterId, WorkCenterKind};
 use chrono::{NaiveDate, TimeZone, Utc};
@@ -37,25 +36,25 @@ fn multiplant_zero_stock_teleportation_across_de_us_mx() {
     let planning_date = d(2027, 1, 4); // Monday
     let due = d(2027, 1, 25);
 
-    let mut input = MrpV2Input::new(planning_date, cal)
+    let mut input = MrpInput::new(planning_date, cal)
         .with_part(
-            MrpPartV2::new("VT-BRUSH-V4", "DE-01", MakeOrBuyV2::Buy, 5, dec("23.50"))
+            MrpPart::new("VT-BRUSH-V4", "DE-01", MakeOrBuy::Buy, 5, dec("23.50"))
                 .with_mrp_controller("M01"),
         )
         .with_part(
-            MrpPartV2::new("VT-BRUSH-V4", "US-01", MakeOrBuyV2::Buy, 5, dec("23.50"))
+            MrpPart::new("VT-BRUSH-V4", "US-01", MakeOrBuy::Buy, 5, dec("23.50"))
                 .with_mrp_controller("M02"),
         )
         .with_part(
-            MrpPartV2::new("VT-BRUSH-V4", "MX-01", MakeOrBuyV2::Buy, 5, dec("23.50"))
+            MrpPart::new("VT-BRUSH-V4", "MX-01", MakeOrBuy::Buy, 5, dec("23.50"))
                 .with_mrp_controller("M03"),
         )
         .with_part(
-            MrpPartV2::new("VT-CABLE-400V", "US-01", MakeOrBuyV2::Buy, 7, dec("19.50"))
+            MrpPart::new("VT-CABLE-400V", "US-01", MakeOrBuy::Buy, 7, dec("19.50"))
                 .with_mrp_controller("M02"),
         )
         .with_part(
-            MrpPartV2::new("VT-CABLE-400V", "MX-01", MakeOrBuyV2::Buy, 7, dec("19.50"))
+            MrpPart::new("VT-CABLE-400V", "MX-01", MakeOrBuy::Buy, 7, dec("19.50"))
                 .with_mrp_controller("M03"),
         )
         // DE-01 has 88 brushes; US-01 has 0 brushes; MX-01 has 10 brushes.
@@ -105,7 +104,7 @@ fn multiplant_zero_stock_teleportation_across_de_us_mx() {
         },
     ];
 
-    let out = run_mrp_v2(&input).unwrap();
+    let out = run_mrp(&input).unwrap();
 
     // Verify exact per-plant opening stock in md04_by_key (no plant overwrites another!).
     let de_brush_md04 = out
@@ -158,21 +157,21 @@ fn sobsl_40_sto_transfer_propagates_demand_offset_by_transit_days_and_explodes_s
     let planning_date = d(2027, 1, 4); // Mon
     let so_due = d(2027, 2, 12); // Fri
 
-    let mut input = MrpV2Input::new(planning_date, cal.clone())
+    let mut input = MrpInput::new(planning_date, cal.clone())
         // US-01 builds final reel (lead 3d)
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "VT-MCR-600",
             "US-01",
-            MakeOrBuyV2::Make,
+            MakeOrBuy::Make,
             3,
             dec("3800"),
         ))
         // US-01 transfers slip-ring from DE-01 (SOBSL=40, transit 5 working days + 1d GR processing = 6d!)
         .with_part(
-            MrpPartV2::new(
+            MrpPart::new(
                 "VT-SLIPRING-8P",
                 "US-01",
-                MakeOrBuyV2::Transfer {
+                MakeOrBuy::Transfer {
                     source_plant: PlantId::new("DE-01"),
                     transit_days: 5,
                 },
@@ -182,18 +181,18 @@ fn sobsl_40_sto_transfer_propagates_demand_offset_by_transit_days_and_explodes_s
             .with_gr_processing_days(1),
         )
         // DE-01 manufactures slip-ring (lead 4d)
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "VT-SLIPRING-8P",
             "DE-01",
-            MakeOrBuyV2::Make,
+            MakeOrBuy::Make,
             4,
             dec("520"),
         ))
         // DE-01 buys brushes (lead 5d)
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "VT-BRUSH-V4",
             "DE-01",
-            MakeOrBuyV2::Buy,
+            MakeOrBuy::Buy,
             5,
             dec("23.50"),
         ))
@@ -215,7 +214,7 @@ fn sobsl_40_sto_transfer_propagates_demand_offset_by_transit_days_and_explodes_s
         qty: dec("10"),
     }];
 
-    let out = run_mrp_v2(&input).unwrap();
+    let out = run_mrp(&input).unwrap();
 
     // Verify combined BOM + STO Low-Level Codes!
     assert_eq!(out.llc_by_key[&(PartId::new("VT-MCR-600"), PlantId::new("US-01"))], 0);
@@ -299,28 +298,28 @@ fn sobsl_40_sto_transfer_propagates_demand_offset_by_transit_days_and_explodes_s
         .all(|o| o.plant == PlantId::new("DE-01")));
 
     // 7. Verify cross-plant STO transfer cycle (`US-01 -> DE-01 -> US-01`) is rejected!
-    let cyc_input = MrpV2Input::new(planning_date, cal)
-        .with_part(MrpPartV2::new(
+    let cyc_input = MrpInput::new(planning_date, cal)
+        .with_part(MrpPart::new(
             "CYC-PART",
             "US-01",
-            MakeOrBuyV2::Transfer {
+            MakeOrBuy::Transfer {
                 source_plant: PlantId::new("DE-01"),
                 transit_days: 2,
             },
             2,
             dec("10"),
         ))
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "CYC-PART",
             "DE-01",
-            MakeOrBuyV2::Transfer {
+            MakeOrBuy::Transfer {
                 source_plant: PlantId::new("US-01"),
                 transit_days: 2,
             },
             2,
             dec("10"),
         ));
-    let cyc_err = run_mrp_v2(&cyc_input).unwrap_err();
+    let cyc_err = run_mrp(&cyc_input).unwrap_err();
     assert!(cyc_err.to_string().contains("cycle detected"), "err={cyc_err}");
 }
 
@@ -333,8 +332,8 @@ fn strategy_40_consumes_forecast_against_sales_orders_preventing_double_counting
     let cal = BusinessCalendar::standard_mon_fri("US");
     let planning_date = d(2027, 1, 4);
 
-    let mut input = MrpV2Input::new(planning_date, cal).with_part(
-        MrpPartV2::new("PUMP-S40", "US-01", MakeOrBuyV2::Make, 2, dec("500")).with_planning_strategy(
+    let mut input = MrpInput::new(planning_date, cal).with_part(
+        MrpPart::new("PUMP-S40", "US-01", MakeOrBuy::Make, 2, dec("500")).with_planning_strategy(
             PlanningStrategy::PlanningWithFinalAssembly40 {
                 backward_days: 10,
                 forward_days: 5,
@@ -360,7 +359,7 @@ fn strategy_40_consumes_forecast_against_sales_orders_preventing_double_counting
         },
     ];
 
-    let out = run_mrp_v2(&input).unwrap();
+    let out = run_mrp(&input).unwrap();
     let total_planned: Decimal = out.planned_orders.iter().map(|o| o.qty).sum();
     assert_eq!(
         total_planned,
@@ -374,14 +373,14 @@ fn strategy_40_consumes_forecast_against_sales_orders_preventing_double_counting
 
     // Case 2: SO (120) exceeds Forecast (100) -> consumes all 100 -> plans 120!
     input.independent_demands[1].qty = dec("120");
-    let out2 = run_mrp_v2(&input).unwrap();
+    let out2 = run_mrp(&input).unwrap();
     let total_planned2: Decimal = out2.planned_orders.iter().map(|o| o.qty).sum();
     assert_eq!(total_planned2, dec("120"));
 
     // Case 3: SO far outside backward/forward window does NOT consume PIR!
     input.independent_demands[1].qty = dec("40");
     input.independent_demands[1].due_date = d(2027, 3, 15);
-    let out3 = run_mrp_v2(&input).unwrap();
+    let out3 = run_mrp(&input).unwrap();
     let total_planned3: Decimal = out3.planned_orders.iter().map(|o| o.qty).sum();
     assert_eq!(total_planned3, dec("140"));
     assert!(out3.forecast_consumptions.is_empty());
@@ -396,9 +395,9 @@ fn strategy_20_mto_and_project_wbs_segments_never_consume_plant_unrestricted_sto
     let cal = BusinessCalendar::standard_mon_fri("US");
     let planning_date = d(2027, 1, 4);
 
-    let mut input = MrpV2Input::new(planning_date, cal)
+    let mut input = MrpInput::new(planning_date, cal)
         .with_part(
-            MrpPartV2::new("CUSTOM-DRIVE", "US-01", MakeOrBuyV2::Make, 3, dec("1000"))
+            MrpPart::new("CUSTOM-DRIVE", "US-01", MakeOrBuy::Make, 3, dec("1000"))
                 .with_planning_strategy(PlanningStrategy::Mto20),
         )
         // Plant has 500 unrestricted units, plus 2 units dedicated to WBS-ETO-9 Q-stock!
@@ -427,7 +426,7 @@ fn strategy_20_mto_and_project_wbs_segments_never_consume_plant_unrestricted_sto
         },
     ];
 
-    let out = run_mrp_v2(&input).unwrap();
+    let out = run_mrp(&input).unwrap();
 
     // SO-MTO-1 has 0 MTO stock -> MUST plan full 5 (never stealing from the 500 unrestricted)!
     let mto_orders: Vec<_> = out
@@ -490,13 +489,13 @@ fn fx_fixed_order_qty_and_bstma_emit_discrete_planned_orders() {
     assert_eq!(minmax_lots, vec![dec("100"), dec("100"), dec("30")]);
 
     // End-to-end MRP check: FX(10) emits 3 discrete PLOs of 10 (NOT 1 lumped PLO of 30)!
-    let mut input = MrpV2Input::new(planning_date, cal)
+    let mut input = MrpInput::new(planning_date, cal)
         .with_part(
-            MrpPartV2::new("FX-GEAR", "DE-01", MakeOrBuyV2::Make, 2, dec("100"))
+            MrpPart::new("FX-GEAR", "DE-01", MakeOrBuy::Make, 2, dec("100"))
                 .with_lot_sizing(LotSizingRule::FixedOrderQty(dec("10"))),
         )
         .with_part(
-            MrpPartV2::new("MAX-SHAFT", "DE-01", MakeOrBuyV2::Buy, 3, dec("25"))
+            MrpPart::new("MAX-SHAFT", "DE-01", MakeOrBuy::Buy, 3, dec("25"))
                 .with_min_lot_size(dec("20"))
                 .with_max_lot_size(dec("50")),
         );
@@ -519,7 +518,7 @@ fn fx_fixed_order_qty_and_bstma_emit_discrete_planned_orders() {
         },
     ];
 
-    let out = run_mrp_v2(&input).unwrap();
+    let out = run_mrp(&input).unwrap();
     let fx_plos: Vec<_> = out
         .planned_orders
         .iter()
@@ -563,15 +562,15 @@ fn firmed_planned_orders_fxhor_time_fence_and_stable_ids() {
         estimated_cost: dec("1000"),
     };
 
-    let mut input = MrpV2Input::new(planning_date, cal)
+    let mut input = MrpInput::new(planning_date, cal)
         .with_part(
-            MrpPartV2::new("FENCED-PART", "US-01", MakeOrBuyV2::Make, 2, dec("100"))
+            MrpPart::new("FENCED-PART", "US-01", MakeOrBuy::Make, 2, dec("100"))
                 .with_planning_time_fence_days(5),
         )
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "UNRELATED-PART",
             "US-01",
-            MakeOrBuyV2::Buy,
+            MakeOrBuy::Buy,
             2,
             dec("10"),
         ))
@@ -597,7 +596,7 @@ fn firmed_planned_orders_fxhor_time_fence_and_stable_ids() {
         },
     ];
 
-    let out1 = run_mrp_v2(&input).unwrap();
+    let out1 = run_mrp(&input).unwrap();
     // Firmed order preserved untouched!
     assert!(out1.firmed_order_ids.contains("PLO-FIRMED-KEEP-01"));
     assert!(out1.planned_orders.iter().any(|o| o == &firmed));
@@ -624,7 +623,7 @@ fn firmed_planned_orders_fxhor_time_fence_and_stable_ids() {
         due_date: d(2027, 1, 15),
         qty: dec("5"),
     });
-    let out2 = run_mrp_v2(&input2).unwrap();
+    let out2 = run_mrp(&input2).unwrap();
     let pushed2 = out2
         .planned_orders
         .iter()
@@ -645,35 +644,35 @@ fn sobsl_50_phantom_blowthrough_and_sobsl_30_subcontract_vendor_explosion() {
     let cal = BusinessCalendar::standard_mon_fri("US");
     let planning_date = d(2027, 1, 4);
 
-    let mut input = MrpV2Input::new(planning_date, cal.clone())
-        .with_part(MrpPartV2::new(
+    let mut input = MrpInput::new(planning_date, cal.clone())
+        .with_part(MrpPart::new(
             "FINAL-REEL",
             "US-01",
-            MakeOrBuyV2::Make,
+            MakeOrBuy::Make,
             2,
             dec("1000"),
         ))
         // SOBSL=50 Phantom assembly: emits 0 planned orders, blows straight through on same date!
         .with_part(
-            MrpPartV2::new("PHANTOM-FASTENER-KIT", "US-01", MakeOrBuyV2::Make, 5, dec("0"))
+            MrpPart::new("PHANTOM-FASTENER-KIT", "US-01", MakeOrBuy::Make, 5, dec("0"))
                 .with_phantom(true),
         )
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "BOLT-M8",
             "US-01",
-            MakeOrBuyV2::Buy,
+            MakeOrBuy::Buy,
             3,
             dec("1"),
         ))
         // SOBSL=30 Subcontracted coated drum (Buy + subcontract_vendor -> explodes raw drum!)
         .with_part(
-            MrpPartV2::new("DRUM-COATED", "US-01", MakeOrBuyV2::Buy, 4, dec("120"))
+            MrpPart::new("DRUM-COATED", "US-01", MakeOrBuy::Buy, 4, dec("120"))
                 .with_subcontract_vendor("VEND-POWDERCOAT-01"),
         )
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "DRUM-RAW",
             "US-01",
-            MakeOrBuyV2::Buy,
+            MakeOrBuy::Buy,
             5,
             dec("80"),
         ));
@@ -693,7 +692,7 @@ fn sobsl_50_phantom_blowthrough_and_sobsl_30_subcontract_vendor_explosion() {
         qty: dec("10"),
     }];
 
-    let out = run_mrp_v2(&input).unwrap();
+    let out = run_mrp(&input).unwrap();
 
     // Phantom MUST have ZERO planned orders!
     assert!(!out
@@ -751,42 +750,42 @@ fn sap_mrp_types_vb_nd_safety_time_assembly_scrap_discontinuation_and_resb() {
     let cal = BusinessCalendar::standard_mon_fri("US");
     let planning_date = d(2027, 1, 4);
 
-    let mut input = MrpV2Input::new(planning_date, cal.clone())
+    let mut input = MrpInput::new(planning_date, cal.clone())
         // ND: No MRP planning (0 PLOs even with demand)
         .with_part(
-            MrpPartV2::new("SKU-ND", "US-01", MakeOrBuyV2::Buy, 2, dec("5"))
+            MrpPart::new("SKU-ND", "US-01", MakeOrBuy::Buy, 2, dec("5"))
                 .with_mrp_type(MrpType::NdNoPlanning),
         )
         // VB: Reorder point 50, on hand 30 -> orders 20 forward from planning_date!
         .with_part(
-            MrpPartV2::new("SKU-VB", "US-01", MakeOrBuyV2::Buy, 4, dec("10"))
+            MrpPart::new("SKU-VB", "US-01", MakeOrBuy::Buy, 4, dec("10"))
                 .with_mrp_type(MrpType::VbReorderPoint {
                     reorder_point: dec("50"),
                 }),
         )
         // AUSSS 10% assembly scrap + SHZET 2d safety time
         .with_part(
-            MrpPartV2::new("SKU-SCRAP-ST", "US-01", MakeOrBuyV2::Make, 3, dec("50"))
+            MrpPart::new("SKU-SCRAP-ST", "US-01", MakeOrBuy::Make, 3, dec("50"))
                 .with_assembly_scrap_pct(dec("0.10"))
                 .with_safety_time_days(2),
         )
         // Discontinued SKU redirecting to FOLLOWUP-V2 on/after 2027-01-15
         .with_part(
-            MrpPartV2::new("SKU-OLD-V1", "US-01", MakeOrBuyV2::Buy, 2, dec("20"))
+            MrpPart::new("SKU-OLD-V1", "US-01", MakeOrBuy::Buy, 2, dec("20"))
                 .with_discontinuation(d(2027, 1, 15), "SKU-NEW-V2"),
         )
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "SKU-NEW-V2",
             "US-01",
-            MakeOrBuyV2::Buy,
+            MakeOrBuy::Buy,
             2,
             dec("22"),
         ))
         // Component with open WO RESB reservation
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "SKU-RESB-COMP",
             "US-01",
-            MakeOrBuyV2::Buy,
+            MakeOrBuy::Buy,
             3,
             dec("15"),
         ))
@@ -833,7 +832,7 @@ fn sap_mrp_types_vb_nd_safety_time_assembly_scrap_discontinuation_and_resb() {
         },
     ];
 
-    let out = run_mrp_v2(&input).unwrap();
+    let out = run_mrp(&input).unwrap();
 
     // ND emits 0 planned orders!
     assert!(!out.planned_orders.iter().any(|o| o.part_id.0 == "SKU-ND"));
@@ -861,12 +860,12 @@ fn sap_mrp_types_vb_nd_safety_time_assembly_scrap_discontinuation_and_resb() {
         .planned_orders
         .iter()
         .any(|o| o.part_id.0 == "SKU-OLD-V1"));
-    let new_v2_plo = out
+    let followup_plo = out
         .planned_orders
         .iter()
         .find(|o| o.part_id.0 == "SKU-NEW-V2")
         .unwrap();
-    assert_eq!(new_v2_plo.qty, dec("6"));
+    assert_eq!(followup_plo.qty, dec("6"));
     assert_eq!(out.discontinuation_transfers.len(), 1);
     assert_eq!(out.discontinuation_transfers[0].transferred_qty, dec("6"));
 
@@ -888,19 +887,19 @@ fn iterative_omdu_rescheduling_suppresses_duplicate_plo_and_respects_horizon() {
     let cal = BusinessCalendar::standard_mon_fri("US");
     let planning_date = d(2027, 1, 4);
 
-    let mut input = MrpV2Input::new(planning_date, cal.clone())
+    let mut input = MrpInput::new(planning_date, cal.clone())
         .with_rescheduling_horizon_days(30)
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "EXP-PART",
             "US-01",
-            MakeOrBuyV2::Buy,
+            MakeOrBuy::Buy,
             5,
             dec("100"),
         ))
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "FAR-PO-PART",
             "US-01",
-            MakeOrBuyV2::Buy,
+            MakeOrBuy::Buy,
             5,
             dec("100"),
         ));
@@ -953,7 +952,7 @@ fn iterative_omdu_rescheduling_suppresses_duplicate_plo_and_respects_horizon() {
         },
     ];
 
-    let out = run_mrp_v2(&input).unwrap();
+    let out = run_mrp(&input).unwrap();
 
     // EXP-PART: Expedite PO-NEAR-10 AND ZERO duplicate PlannedOrder!
     assert!(
@@ -992,21 +991,21 @@ fn md07_cockpit_filters_by_controller_and_plant_with_coverage_and_conversion_lis
     let cal = BusinessCalendar::standard_mon_fri("GLOBAL");
     let planning_date = d(2027, 1, 4);
 
-    let mut input = MrpV2Input::new(planning_date, cal)
+    let mut input = MrpInput::new(planning_date, cal)
         // Critical: past-due shortage on M01 / DE-01 (Make -> CO41!)
         .with_part(
-            MrpPartV2::new("CRIT-MAKE", "DE-01", MakeOrBuyV2::Make, 10, dec("500"))
+            MrpPart::new("CRIT-MAKE", "DE-01", MakeOrBuy::Make, 10, dec("500"))
                 .with_mrp_controller("M01"),
         )
         // Warning: safety-stock breach but within lead time on M01 / DE-01 (Buy -> MD14!)
         .with_part(
-            MrpPartV2::new("WARN-BUY", "DE-01", MakeOrBuyV2::Buy, 2, dec("50"))
+            MrpPart::new("WARN-BUY", "DE-01", MakeOrBuy::Buy, 2, dec("50"))
                 .with_safety_stock(dec("20"))
                 .with_mrp_controller("M01"),
         )
         // Healthy: plenty of stock on M02 / US-01
         .with_part(
-            MrpPartV2::new("HEALTHY-US", "US-01", MakeOrBuyV2::Buy, 2, dec("10"))
+            MrpPart::new("HEALTHY-US", "US-01", MakeOrBuy::Buy, 2, dec("10"))
                 .with_mrp_controller("M02"),
         )
         .with_plant_stock("CRIT-MAKE", "DE-01", dec("0"))
@@ -1040,7 +1039,7 @@ fn md07_cockpit_filters_by_controller_and_plant_with_coverage_and_conversion_lis
         },
     ];
 
-    let out = run_mrp_v2(&input).unwrap();
+    let out = run_mrp(&input).unwrap();
     let full = build_md07_cockpit(&out, None, None);
     assert_eq!(full.rows.len(), 3);
     assert_eq!(full.critical_count, 1);
@@ -1231,6 +1230,7 @@ fn what_if_hydrates_live_stock_excluding_q_stock_open_pos_and_pm_breakdowns() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Make,
                 unit_cost: dec("1000"),
+                ..Default::default()
             },
             MrpPart {
                 part_id: PartId::new("MOTOR-100"),
@@ -1240,6 +1240,7 @@ fn what_if_hydrates_live_stock_excluding_q_stock_open_pos_and_pm_breakdowns() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: dec("200"),
+                ..Default::default()
             },
         ],
         bom_edges: vec![BomEdge::new("REEL-TOP", "MOTOR-100", dec("1"))],
@@ -1253,6 +1254,7 @@ fn what_if_hydrates_live_stock_excluding_q_stock_open_pos_and_pm_breakdowns() {
             due_date: d(2027, 1, 22),
             qty: dec("50"),
         }],
+        ..Default::default()
     };
 
     let wc_asm = WorkCenter::new(
@@ -1302,7 +1304,7 @@ fn what_if_hydrates_live_stock_excluding_q_stock_open_pos_and_pm_breakdowns() {
     // 2) Full `hydrate_scenario_from_store` check: Q-stock preserved ONLY in ProjectWbs segment + PM outage loaded!
     let full_hyd = hydrate_scenario_from_store(&base_input, Some(&aps_cfg), &store, as_of).unwrap();
     assert_eq!(
-        full_hyd.mrp_v2_input.segment_initial_stock
+        full_hyd.mrp_input.segment_initial_stock
             [&PlantPartKey::project_wbs("MOTOR-100", "US-01", "WBS-99")],
         dec("50")
     );
@@ -1356,19 +1358,19 @@ fn aps_enforces_buy_and_transfer_arrival_constraints_and_closed_loop_mrp_feedbac
     let cal = BusinessCalendar::standard_mon_fri("US");
     let planning_date = d(2027, 1, 4); // Mon
 
-    let mut input = MrpV2Input::new(planning_date, cal.clone())
-        .with_part(MrpPartV2::new(
+    let mut input = MrpInput::new(planning_date, cal.clone())
+        .with_part(MrpPart::new(
             "FINAL-UNIT",
             "US-01",
-            MakeOrBuyV2::Make,
+            MakeOrBuy::Make,
             2,
             dec("1000"),
         ))
         // Long-lead Buy motor (15 working days -> cannot arrive before 2027-01-25!)
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "LONG-MOTOR",
             "US-01",
-            MakeOrBuyV2::Buy,
+            MakeOrBuy::Buy,
             15,
             dec("400"),
         ));
@@ -1467,28 +1469,28 @@ fn aps_enforces_buy_and_transfer_arrival_constraints_and_closed_loop_mrp_feedbac
     assert_eq!(aligned_final.due_date, ctp.ctp_date);
 
     // Also verify cross-plant `Transfer` (SOBSL=40) earliest-arrival constraint in APS!
-    let mut sto_input = MrpV2Input::new(planning_date, cal.clone())
-        .with_part(MrpPartV2::new(
+    let mut sto_input = MrpInput::new(planning_date, cal.clone())
+        .with_part(MrpPart::new(
             "US-ASSY",
             "US-01",
-            MakeOrBuyV2::Make,
+            MakeOrBuy::Make,
             2,
             dec("1000"),
         ))
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "DE-SUB",
             "US-01",
-            MakeOrBuyV2::Transfer {
+            MakeOrBuy::Transfer {
                 source_plant: PlantId::new("DE-01"),
                 transit_days: 10,
             },
             10,
             dec("400"),
         ))
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new(
             "DE-SUB",
             "DE-01",
-            MakeOrBuyV2::Buy,
+            MakeOrBuy::Buy,
             5,
             dec("350"),
         ));
@@ -1501,7 +1503,7 @@ fn aps_enforces_buy_and_transfer_arrival_constraints_and_closed_loop_mrp_feedbac
         due_date: d(2027, 1, 14),
         qty: dec("1"),
     }];
-    let sto_mrp = run_mrp_v2(&sto_input).unwrap();
+    let sto_mrp = run_mrp(&sto_input).unwrap();
     let wc_us = WorkCenter::new(
         "WC-US-ASM",
         "US-01",
@@ -1564,9 +1566,9 @@ fn rayon_parallel_multiplant_mrp_matches_sequential_bit_for_bit() {
     let cal = BusinessCalendar::standard_mon_fri("GLOBAL");
     let planning_date = d(2027, 1, 4);
 
-    let mut v2 = MrpV2Input::new(planning_date, cal)
+    let mut multiplant = MrpInput::new(planning_date, cal)
         .with_part(
-            MrpPartV2::new("VT-MCR-600", "US-01", MakeOrBuyV2::Make, 4, dec("3800"))
+            MrpPart::new("VT-MCR-600", "US-01", MakeOrBuy::Make, 4, dec("3800"))
                 .with_mrp_controller("M01")
                 .with_planning_strategy(PlanningStrategy::PlanningWithFinalAssembly40 {
                     backward_days: 10,
@@ -1574,10 +1576,10 @@ fn rayon_parallel_multiplant_mrp_matches_sequential_bit_for_bit() {
                 }),
         )
         .with_part(
-            MrpPartV2::new(
+            MrpPart::new(
                 "VT-SLIPRING-8P",
                 "US-01",
-                MakeOrBuyV2::Transfer {
+                MakeOrBuy::Transfer {
                     source_plant: PlantId::new("DE-01"),
                     transit_days: 5,
                 },
@@ -1587,33 +1589,33 @@ fn rayon_parallel_multiplant_mrp_matches_sequential_bit_for_bit() {
             .with_mrp_controller("M01"),
         )
         .with_part(
-            MrpPartV2::new("VT-SLIPRING-8P", "DE-01", MakeOrBuyV2::Make, 6, dec("520"))
+            MrpPart::new("VT-SLIPRING-8P", "DE-01", MakeOrBuy::Make, 6, dec("520"))
                 .with_lot_sizing(LotSizingRule::FixedOrderQty(dec("8")))
                 .with_mrp_controller("M02"),
         )
         .with_part(
-            MrpPartV2::new("VT-BRUSH-V4", "DE-01", MakeOrBuyV2::Buy, 7, dec("23.50"))
+            MrpPart::new("VT-BRUSH-V4", "DE-01", MakeOrBuy::Buy, 7, dec("23.50"))
                 .with_lot_sizing(LotSizingRule::PackMultiple(dec("20")))
                 .with_mrp_controller("M02"),
         )
         .with_part(
-            MrpPartV2::new("VT-FESTOON", "MX-01", MakeOrBuyV2::Make, 3, dec("260"))
+            MrpPart::new("VT-FESTOON", "MX-01", MakeOrBuy::Make, 3, dec("260"))
                 .with_lot_sizing(LotSizingRule::FixedOrderQty(dec("10")))
                 .with_mrp_controller("M03"),
         )
         .with_part(
-            MrpPartV2::new("VT-CABLE-400V", "MX-01", MakeOrBuyV2::Buy, 8, dec("19.50"))
+            MrpPart::new("VT-CABLE-400V", "MX-01", MakeOrBuy::Buy, 8, dec("19.50"))
                 .with_mrp_controller("M03"),
         )
         .with_plant_stock("VT-BRUSH-V4", "DE-01", dec("88"))
         .with_plant_stock("VT-CABLE-400V", "MX-01", dec("40"));
 
-    v2.bom_edges = vec![
+    multiplant.bom_edges = vec![
         BomEdge::new("VT-MCR-600", "VT-SLIPRING-8P", dec("1")),
         BomEdge::new("VT-SLIPRING-8P", "VT-BRUSH-V4", dec("8")),
         BomEdge::new("VT-FESTOON", "VT-CABLE-400V", dec("12")),
     ];
-    v2.independent_demands = vec![
+    multiplant.independent_demands = vec![
         IndependentDemand {
             id: "PIR-US-1".into(),
             part_id: PartId::new("VT-MCR-600"),
@@ -1640,8 +1642,8 @@ fn rayon_parallel_multiplant_mrp_matches_sequential_bit_for_bit() {
         },
     ];
 
-    let seq_out = run_mrp_v2(&v2).unwrap();
-    let par_out = run_fast_multiplant_mrp_v2(&v2).unwrap();
+    let seq_out = run_mrp(&multiplant).unwrap();
+    let par_out = run_fast_multiplant_mrp(&multiplant).unwrap();
 
     assert_eq!(seq_out.planned_orders, par_out.planned_orders);
     assert_eq!(seq_out.pegging_links, par_out.pegging_links);
@@ -1650,37 +1652,38 @@ fn rayon_parallel_multiplant_mrp_matches_sequential_bit_for_bit() {
     assert_eq!(seq_out.total_planned_spend, par_out.total_planned_spend);
     assert_eq!(seq_out.forecast_consumptions, par_out.forecast_consumptions);
 
-    // Also verify legacy `run_mrp` vs `run_fast_multiplant_mrp` equivalence!
-    let legacy = MrpInput {
+    // Also verify `run_mrp` vs `run_fast_multiplant_mrp` equivalence with flat initial_stock.
+    let flat_stock = MrpInput {
         planning_date,
-        calendar: v2.calendar,
-        parts: v2.parts.iter().map(|p| p.to_v1()).collect(),
-        bom_edges: v2.bom_edges,
+        calendar: multiplant.calendar,
+        parts: multiplant.parts,
+        bom_edges: multiplant.bom_edges,
         initial_stock: BTreeMap::from([(PartId::new("VT-BRUSH-V4"), dec("88"))]),
         scheduled_receipts: vec![],
-        independent_demands: v2.independent_demands,
+        independent_demands: multiplant.independent_demands,
+        ..Default::default()
     };
-    let legacy_seq = run_mrp(&legacy).unwrap();
-    let legacy_par = run_fast_multiplant_mrp(&legacy).unwrap();
-    assert_eq!(legacy_seq.planned_orders, legacy_par.planned_orders);
-    assert_eq!(legacy_seq.md04_by_key, legacy_par.md04_by_key);
-    assert_eq!(legacy_seq.total_planned_spend, legacy_par.total_planned_spend);
+    let flat_seq = run_mrp(&flat_stock).unwrap();
+    let flat_par = run_fast_multiplant_mrp(&flat_stock).unwrap();
+    assert_eq!(flat_seq.planned_orders, flat_par.planned_orders);
+    assert_eq!(flat_seq.md04_by_key, flat_par.md04_by_key);
+    assert_eq!(flat_seq.total_planned_spend, flat_par.total_planned_spend);
 }
 
 #[test]
 fn fixed_material_follows_each_order_through_shared_phantoms_and_dated_boms() {
     use bomcad_mrp::sap_extensions::{DateEffectiveBomEdge, explode_date_effective_bom_with_alpgr};
 
-    let mut input = MrpV2Input::new(d(2027, 1, 4), BusinessCalendar::standard_mon_fri("US"));
+    let mut input = MrpInput::new(d(2027, 1, 4), BusinessCalendar::standard_mon_fri("US"));
     for id in ["PANEL", "SIDE", "MASK", "CLEANER", "SHEET"] {
         let kind = if matches!(id, "PANEL" | "SIDE") {
-            MakeOrBuyV2::Make
+            MakeOrBuy::Make
         } else {
-            MakeOrBuyV2::Buy
+            MakeOrBuy::Buy
         };
         input
             .parts
-            .push(MrpPartV2::new(id, "P1", kind, 1, Decimal::ONE).with_phantom(id == "SIDE"));
+            .push(MrpPart::new(id, "P1", kind, 1, Decimal::ONE).with_phantom(id == "SIDE"));
     }
     for (parent, child, amount, fixed) in [
         ("PANEL", "SIDE", "1", false),
@@ -1723,7 +1726,7 @@ fn fixed_material_follows_each_order_through_shared_phantoms_and_dated_boms() {
                 .map(|e| e.to_plant_bom_edge())
                 .collect();
         }
-        let orders = run_mrp_v2(&input).unwrap().planned_orders;
+        let orders = run_mrp(&input).unwrap().planned_orders;
         let planned = |id: &str| {
             orders
                 .iter()

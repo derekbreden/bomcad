@@ -30,12 +30,12 @@ use bomcad_ledger::{
 use bomcad_master::{CustomerDocument, MasterStore, QuoteEstimateRecord};
 
 use crate::accounts::{
-    AccountRole, CreateAccountV2Request, build_finance_engine, create_account,
+    AccountRole, CreateAccountRequest, build_finance_engine, create_account,
     find_existing_journal, load_accounts_catalog, require_active_account, resolve_account_by_role,
     small_biz_accounts,
 };
 use crate::purchasing::company_party_info;
-use crate::tax_payroll::{BoundedUsTaxV2Request, calculate_bounded_us_tax};
+use crate::tax_payroll::{BoundedUsTaxRequest, calculate_bounded_us_tax};
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc,
     de_decimal_flex, de_opt_decimal_flex, round_ccy,
@@ -77,25 +77,10 @@ pub struct BooksStockReport {
     pub reconciles_to_gl: bool,
 }
 
-/// Single line item on a customer invoice (supports both inventory items and services).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Single line item on a customer invoice (supports inventory items, services, per-line
+/// `revenue_account`, negative deduction lines mapped to `deduction_expense_account`, and `dimensions`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvoiceLineInput {
-    #[serde(default)]
-    pub part_id: String,
-    pub description: String,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub quantity: Decimal,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub unit_price: Decimal,
-    #[serde(default)]
-    pub is_service: bool,
-}
-
-/// Extended v2 invoice line supporting per-line `revenue_account` (mixed product + NRE),
-/// negative deduction lines mapped to `deduction_expense_account` (Cargill grain settlements),
-/// and `dimensions`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InvoiceLineV2 {
     #[serde(default)]
     pub part_id: String,
     pub description: String,
@@ -113,29 +98,17 @@ pub struct InvoiceLineV2 {
     pub dimensions: Option<DimensionTags>,
 }
 
-impl From<InvoiceLineInput> for InvoiceLineV2 {
-    fn from(l: InvoiceLineInput) -> Self {
+impl InvoiceLineInput {
+    pub fn to_basic(&self) -> Self {
         Self {
-            part_id: l.part_id,
-            description: l.description,
-            quantity: l.quantity,
-            unit_price: l.unit_price,
-            is_service: l.is_service,
-            revenue_account: None,
-            deduction_expense_account: None,
-            dimensions: None,
-        }
-    }
-}
-
-impl InvoiceLineV2 {
-    pub fn to_basic(&self) -> InvoiceLineInput {
-        InvoiceLineInput {
             part_id: self.part_id.clone(),
             description: self.description.clone(),
             quantity: self.quantity,
             unit_price: self.unit_price,
             is_service: self.is_service,
+            revenue_account: None,
+            deduction_expense_account: None,
+            dimensions: None,
         }
     }
 }
@@ -179,7 +152,7 @@ pub struct BooksInvoice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub customer_po: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub line_details: Vec<InvoiceLineV2>,
+    pub line_details: Vec<InvoiceLineInput>,
     #[serde(default, with = "rust_decimal::serde::str")]
     pub gross_revenue: Decimal,
     #[serde(default, with = "rust_decimal::serde::str")]
@@ -206,36 +179,10 @@ pub struct BooksInvoice {
     pub deposit_credit_applied: Decimal,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Customer invoice request supporting `estimate_id`, `customer_po`, negative deduction lines
+/// mapped to `deduction_expense_account`, per-line `revenue_account`, and `dimensions`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateInvoiceRequest {
-    pub invoice_id: String,
-    pub date: NaiveDate,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub due_date: Option<NaiveDate>,
-    #[serde(default = "default_customer_id")]
-    pub customer_id: String,
-    #[serde(default = "default_customer_name")]
-    pub customer_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimate_id: Option<String>,
-    /// Optional explicit revenue account (defaults to `4300` if all service lines, else `4000`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revenue_account: Option<String>,
-    pub lines: Vec<InvoiceLineInput>,
-    /// Explicit tax amount (e.g. illustrative tax from `pump-shop.json`).
-    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
-    pub tax_amount: Option<Decimal>,
-    #[serde(default)]
-    pub tax_note: String,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// Extended v2 customer invoice request supporting the `estimate_id` it bills, `customer_po`,
-/// negative deduction lines mapped to `deduction_expense_account` (grain settlements), per-line
-/// `revenue_account` (mixed product + NRE), and per-line `dimensions`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateInvoiceV2Request {
     pub invoice_id: String,
     pub date: NaiveDate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -248,38 +195,20 @@ pub struct CreateInvoiceV2Request {
     pub estimate_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub customer_po: Option<String>,
+    /// Optional explicit revenue account (defaults to `4300` if all service lines, else `4000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revenue_account: Option<String>,
     #[serde(default)]
-    pub lines: Vec<InvoiceLineV2>,
+    pub lines: Vec<InvoiceLineInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<DimensionTags>,
+    /// Explicit tax amount (e.g. illustrative tax from `pump-shop.json`).
     #[serde(default, deserialize_with = "de_opt_decimal_flex")]
     pub tax_amount: Option<Decimal>,
     #[serde(default)]
     pub tax_note: String,
     #[serde(default)]
     pub sign_off: ActionSignOff,
-}
-
-impl From<CreateInvoiceRequest> for CreateInvoiceV2Request {
-    fn from(r: CreateInvoiceRequest) -> Self {
-        Self {
-            invoice_id: r.invoice_id,
-            date: r.date,
-            due_date: r.due_date,
-            customer_id: r.customer_id,
-            customer_name: r.customer_name,
-            estimate_id: r.estimate_id,
-            customer_po: None,
-            revenue_account: r.revenue_account,
-            lines: r.lines.into_iter().map(Into::into).collect(),
-            dimensions: None,
-            tax_amount: r.tax_amount,
-            tax_note: r.tax_note,
-            sign_off: r.sign_off,
-        }
-    }
 }
 
 /// Extended v3 customer invoice request persisting full customer ship-to address (`state`/`city`/
@@ -302,7 +231,7 @@ pub struct CreateInvoiceV3Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revenue_account: Option<String>,
     #[serde(default)]
-    pub lines: Vec<InvoiceLineV2>,
+    pub lines: Vec<InvoiceLineInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<DimensionTags>,
     #[serde(default, deserialize_with = "de_opt_decimal_flex")]
@@ -338,8 +267,8 @@ pub struct CreateInvoiceV3Request {
     pub sign_off: ActionSignOff,
 }
 
-impl From<CreateInvoiceV2Request> for CreateInvoiceV3Request {
-    fn from(r: CreateInvoiceV2Request) -> Self {
+impl From<CreateInvoiceRequest> for CreateInvoiceV3Request {
+    fn from(r: CreateInvoiceRequest) -> Self {
         Self {
             invoice_id: r.invoice_id,
             date: r.date,
@@ -369,12 +298,6 @@ impl From<CreateInvoiceV2Request> for CreateInvoiceV3Request {
     }
 }
 
-impl From<CreateInvoiceRequest> for CreateInvoiceV3Request {
-    fn from(r: CreateInvoiceRequest) -> Self {
-        CreateInvoiceV2Request::from(r).into()
-    }
-}
-
 /// Extended v4 customer invoice request adding optional `deposit_credit_applied` and
 /// `deferred_revenue_account` (defaults to `2400`) so customer deposit credits are immediately
 /// applied against AR (`Dr 2400 Deferred Revenue / Cr 1200 AR`) at invoice creation time.
@@ -397,7 +320,7 @@ pub struct CreateInvoiceV4Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revenue_account: Option<String>,
     #[serde(default)]
-    pub lines: Vec<InvoiceLineV2>,
+    pub lines: Vec<InvoiceLineInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<DimensionTags>,
     #[serde(default, deserialize_with = "de_opt_decimal_flex")]
@@ -473,12 +396,6 @@ impl From<CreateInvoiceV3Request> for CreateInvoiceV4Request {
     }
 }
 
-impl From<CreateInvoiceV2Request> for CreateInvoiceV4Request {
-    fn from(r: CreateInvoiceV2Request) -> Self {
-        CreateInvoiceV3Request::from(r).into()
-    }
-}
-
 impl From<CreateInvoiceRequest> for CreateInvoiceV4Request {
     fn from(r: CreateInvoiceRequest) -> Self {
         CreateInvoiceV3Request::from(r).into()
@@ -521,27 +438,11 @@ pub struct PaymentLinkRequest {
     pub sign_off: ActionSignOff,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordCustomerPaymentRequest {
-    pub payment_id: String,
-    pub invoice_id: String,
-    pub date: NaiveDate,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub amount: Decimal,
-    /// Deposit destination account (`1100` Checking for direct payment, or `1150` Processor Clearing).
-    #[serde(default = "default_processor_clearing")]
-    pub deposit_account: String,
-    #[serde(default)]
-    pub reference: String,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// Extended v2 customer payment request supporting optional `tip_amount` (credited to `2250` Crew
+/// Customer payment request supporting optional `tip_amount` (credited to `2250` Crew
 /// Tips Payable or `4350` Tips Revenue) and optional `deposit_to_account` (default `1100`,
 /// supporting `1120` Undeposited Funds for multi-check mobile deposits and `1150` Processor Clearing).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordCustomerPaymentV2Request {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RecordCustomerPaymentRequest {
     pub payment_id: String,
     pub invoice_id: String,
     pub date: NaiveDate,
@@ -557,22 +458,6 @@ pub struct RecordCustomerPaymentV2Request {
     pub reference: String,
     #[serde(default)]
     pub sign_off: ActionSignOff,
-}
-
-impl From<RecordCustomerPaymentRequest> for RecordCustomerPaymentV2Request {
-    fn from(r: RecordCustomerPaymentRequest) -> Self {
-        Self {
-            payment_id: r.payment_id,
-            invoice_id: r.invoice_id,
-            date: r.date,
-            amount: r.amount,
-            deposit_account: r.deposit_account,
-            tip_amount: None,
-            tip_account: None,
-            reference: r.reference,
-            sign_off: r.sign_off,
-        }
-    }
 }
 
 fn default_processor_clearing() -> String {
@@ -914,7 +799,7 @@ struct InvoiceMetaPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     customer_po: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    line_details: Vec<InvoiceLineV2>,
+    line_details: Vec<InvoiceLineInput>,
     #[serde(default, with = "rust_decimal::serde::str")]
     gross_revenue: Decimal,
     #[serde(default, with = "rust_decimal::serde::str")]
@@ -1674,7 +1559,7 @@ fn prepare_invoice(
     {
         let quote = calculate_bounded_us_tax(
             ws,
-            BoundedUsTaxV2Request {
+            BoundedUsTaxRequest {
                 date: req.date,
                 ship_to_state: st.clone(),
                 ship_to_city: ship_to_city.clone().unwrap_or_default(),
@@ -1744,7 +1629,7 @@ fn prepare_invoice(
         req.tax_note.trim().to_string()
     };
 
-    let basic_lines: Vec<InvoiceLineInput> = req.lines.iter().map(InvoiceLineV2::to_basic).collect();
+    let basic_lines: Vec<InvoiceLineInput> = req.lines.iter().map(InvoiceLineInput::to_basic).collect();
     if let Some(existing) = prior.iter().find(|i| i.invoice_id == inv_id) {
         if existing.counter_sale == counter_sale
             && existing.date == req.date
@@ -2039,15 +1924,14 @@ pub fn create_payment_link(
 /// Payable or `4350` Tips Revenue. Idempotent by `payment_id`.
 pub fn record_customer_payment(
     ws: &BooksWorkspace,
-    req: impl Into<RecordCustomerPaymentV2Request>,
+    req: RecordCustomerPaymentRequest,
 ) -> ErpResult<SubledgerSettlementPosting> {
-    let req = req.into();
     ws.post_events(|| prepare_customer_payment(ws, &req))
 }
 
 fn prepare_customer_payment(
     ws: &BooksWorkspace,
-    req: &RecordCustomerPaymentV2Request,
+    req: &RecordCustomerPaymentRequest,
 ) -> ErpResult<(SubledgerSettlementPosting, Vec<EventEnvelope>)> {
     let actor = req
         .sign_off
@@ -2352,7 +2236,7 @@ pub fn prepare_customer_deposit(
     if !catalog.contains_key(&deferred_acct) {
         create_account(
             ws,
-            CreateAccountV2Request {
+            CreateAccountRequest {
                 code: deferred_acct.as_str().to_string(),
                 name: "Customer Deposits / Deferred Revenue".to_string(),
                 account_type: AccountType::Liability,
@@ -3586,7 +3470,7 @@ mod tests {
                 estimate_id: None,
                     customer_po: Some("PO-44".into()),
                 revenue_account: None,
-                lines: vec![InvoiceLineV2 {
+                lines: vec![InvoiceLineInput {
                     part_id: "DS-PRO".into(),
                     description: "DriftSense Pro Sensor".into(),
                     quantity: dec("2"),
@@ -3634,7 +3518,7 @@ mod tests {
                 estimate_id: None,
                     customer_po: None,
                 revenue_account: None,
-                lines: vec![InvoiceLineV2 {
+                lines: vec![InvoiceLineInput {
                     part_id: "DS-PRO".into(),
                     description: "DriftSense Pro Sensor".into(),
                     quantity: dec("1"),
@@ -3898,10 +3782,12 @@ mod tests {
                 quantity: dec("10"),
                 unit_price: dec("100.00"),
                 is_service: false,
+                ..Default::default()
             }],
             tax_amount: Some(dec("0.00")),
             tax_note: String::new(),
             sign_off: owner(),
+            ..Default::default()
         }
         .into();
         req.deposit_credit_applied = Some(dec("250.00"));

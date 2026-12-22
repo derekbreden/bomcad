@@ -219,12 +219,12 @@ enum WebChromeInjection {
           }
           applyDisplay(\(themeModeJSON), \(densityJSON));
 
-          // 3. Route & context observation with race-free queued sync for Books company vault
+          // 3. Route & context observation with race-free queued sync for Books company
           //    and Operations entity filter (survives async mounts).
-          let pendingBooksVault = null;
+          let pendingBooksCompany = null;
           let pendingEntityFilter = null;
           let lastHash = "";
-          let lastVault = "";
+          let lastCompany = "";
           let lastEntity = "";
 
           function isBooksHash(hash) {
@@ -237,9 +237,9 @@ enum WebChromeInjection {
             return !h || (!h.startsWith("#engineering") && !isBooksHash(h));
           }
 
-          function applyPendingBooksVault() {
-            if (typeof pendingBooksVault !== "string" || !pendingBooksVault) return false;
-            const target = pendingBooksVault;
+          function applyPendingBooksCompany() {
+            if (typeof pendingBooksCompany !== "string" || !pendingBooksCompany) return false;
+            const target = pendingBooksCompany;
             if (document.querySelector(".app-shell")) {
               try {
                 localStorage.setItem("bomcad.tenant", target);
@@ -255,32 +255,9 @@ enum WebChromeInjection {
               window.dispatchEvent(new CustomEvent("bomcad:route", {
                 detail: { tenant: target }
               }));
-              pendingBooksVault = null;
-              lastVault = target;
+              pendingBooksCompany = null;
+              lastCompany = target;
               return true;
-            }
-            const sel = document.getElementById("books-vault-select") || document.getElementById("books-choose-company");
-            if (sel) {
-              const hasOption = Array.from(sel.options || []).some(function (o) { return o.value === target; });
-              if (!hasOption) return false;
-              pendingBooksVault = null;
-              if (sel.value !== target) {
-                sel.value = target;
-                lastVault = target;
-                sel.dispatchEvent(new Event("change", { bubbles: true }));
-              } else {
-                lastVault = target;
-              }
-              return true;
-            }
-            const staticEl = document.querySelector(".books-company-static[data-vault]");
-            if (staticEl) {
-              const currentStatic = (staticEl.getAttribute("data-vault") || "").trim();
-              if (currentStatic && currentStatic === target) {
-                pendingBooksVault = null;
-                lastVault = currentStatic;
-                return true;
-              }
             }
             return false;
           }
@@ -306,43 +283,30 @@ enum WebChromeInjection {
           }
 
           function syncObservedSelects() {
-            applyPendingBooksVault();
+            applyPendingBooksCompany();
             applyPendingEntityFilter();
 
-            if (pendingBooksVault === null) {
+            if (pendingBooksCompany === null) {
               const scopeSel = document.querySelector(".scope-select");
-              const booksSel = scopeSel || document.getElementById("books-vault-select") || document.getElementById("books-choose-company");
-              if (booksSel && booksSel.value && booksSel.value !== lastVault) {
-                lastVault = booksSel.value;
-                const opt = booksSel.selectedOptions && booksSel.selectedOptions[0];
+              if (scopeSel && scopeSel.value && scopeSel.value !== lastCompany) {
+                lastCompany = scopeSel.value;
+                const opt = scopeSel.selectedOptions && scopeSel.selectedOptions[0];
                 post({
-                  type: "booksVaultChanged",
-                  vault: lastVault,
+                  type: "booksCompanyChanged",
+                  companySlug: lastCompany,
                   company: opt ? opt.textContent : ""
                 });
-              } else if (!booksSel && document.querySelector(".app-shell")) {
+              } else if (!scopeSel && document.querySelector(".app-shell")) {
                 let storedTenant = "";
                 try {
                   storedTenant = (localStorage.getItem("bomcad.tenant") || "").trim();
                 } catch (_) {}
-                if (storedTenant && storedTenant !== lastVault) {
-                  lastVault = storedTenant;
+                if (storedTenant && storedTenant !== lastCompany) {
+                  lastCompany = storedTenant;
                   post({
-                    type: "booksVaultChanged",
-                    vault: lastVault,
+                    type: "booksCompanyChanged",
+                    companySlug: lastCompany,
                     company: ""
-                  });
-                }
-              } else if (!booksSel) {
-                const staticEl = document.querySelector(".books-company-static[data-vault]");
-                const staticVault = staticEl ? (staticEl.getAttribute("data-vault") || "").trim() : "";
-                if (staticVault && staticVault !== lastVault) {
-                  lastVault = staticVault;
-                  const nameEl = staticEl.querySelector(".source-name");
-                  post({
-                    type: "booksVaultChanged",
-                    vault: lastVault,
-                    company: nameEl ? (nameEl.textContent || "").trim() : ""
                   });
                 }
               }
@@ -365,7 +329,7 @@ enum WebChromeInjection {
               post({ type: "routeChanged", hash: hash, title: document.title || "" });
             }
             if (isBooksHash(hash)) {
-              applyPendingBooksVault();
+              applyPendingBooksCompany();
             } else if (isOperationsHash(hash)) {
               applyPendingEntityFilter();
             }
@@ -386,26 +350,26 @@ enum WebChromeInjection {
                 detail: { route: normalized.slice(1) }
               }));
               if (isBooksHash(normalized)) {
-                applyPendingBooksVault();
+                applyPendingBooksCompany();
               } else if (isOperationsHash(normalized)) {
                 applyPendingEntityFilter();
               }
               syncObservedSelects();
             },
-            selectBooksVault: function (slug) {
+            selectBooksCompany: function (slug) {
               if (typeof slug !== "string" || !slug) {
-                pendingBooksVault = null;
+                pendingBooksCompany = null;
                 return false;
               }
-              pendingBooksVault = slug;
-              return applyPendingBooksVault();
+              pendingBooksCompany = slug;
+              return applyPendingBooksCompany();
             },
             selectEntityFilter: function (code) {
               pendingEntityFilter = typeof code === "string" ? code : "";
               return applyPendingEntityFilter();
             },
-            pendingBooksVault: function () {
-              return pendingBooksVault;
+            pendingBooksCompany: function () {
+              return pendingBooksCompany;
             },
             pendingEntityFilter: function () {
               return pendingEntityFilter;
@@ -434,9 +398,9 @@ enum WebChromeInjection {
           document.addEventListener("change", function (ev) {
             if (!ev.target) return;
             const isScopeSelect = Boolean(ev.target.classList && ev.target.classList.contains("scope-select"));
-            if (isScopeSelect || ev.target.id === "books-vault-select" || ev.target.id === "books-choose-company") {
+            if (isScopeSelect) {
               if (ev.isTrusted) {
-                pendingBooksVault = null;
+                pendingBooksCompany = null;
               }
               syncObservedSelects();
             } else if (ev.target.id === "entity-select") {
@@ -545,8 +509,8 @@ enum WebChromeInjection {
         "window.__bomcadIOS && window.__bomcadIOS.navigateHash(\(jsStringLiteral(hash)));"
     }
 
-    static func selectBooksVaultJS(_ slug: String) -> String {
-        "window.__bomcadIOS && window.__bomcadIOS.selectBooksVault(\(jsStringLiteral(slug)));"
+    static func selectBooksCompanyJS(_ slug: String) -> String {
+        "window.__bomcadIOS && window.__bomcadIOS.selectBooksCompany(\(jsStringLiteral(slug)));"
     }
 
     static func selectEntityFilterJS(_ code: String) -> String {

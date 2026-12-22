@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bomcad_books::{
     AccountingBasis, ActionSignOff, BooksWorkspace, ImportStatementRequest, LoanKind,
-    PaymentFrequency, PayrollLineV2Input, PayrollRegisterImportV2Request,
+    PaymentFrequency, PayrollLineInput, PayrollRegisterImportRequest,
     RecognizeCustomerDepositRequest, RecordCustomerDepositRequest, RegisterFixedAssetRequest,
     RegisterLoanRequest, StatementFormat, build_accountant_zip_bytes_extended,
     build_schedule_f_report, compute_asset_year_depreciation, export_quickbooks_iif,
@@ -358,14 +358,14 @@ fn account_aliases_item_collisions_payees_deposits_macrs_loans_943_and_csv() {
     .unwrap();
     let pr_943 = import_payroll_register(
         &ws_pr,
-        PayrollRegisterImportV2Request {
+        PayrollRegisterImportRequest {
             batch_id: "PR-943-STR".into(),
             provider_name: "Gusto".into(),
             pay_period_start: d(2026, 3, 1),
             pay_period_end: d(2026, 3, 15),
             posting_date: d(2026, 3, 15),
             bank_account: "1100".into(),
-            lines: vec![PayrollLineV2Input {
+            lines: vec![PayrollLineInput {
                 cost_center: "Orchard".into(),
                 enterprise_tag: Some("orchard".into()),
                 gross_wages: dec("1000.00"),

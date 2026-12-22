@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bomcad_books::{BooksWorkspace, BoundedUsTaxV2Request, calculate_bounded_us_tax};
+use bomcad_books::{BooksWorkspace, BoundedUsTaxRequest, calculate_bounded_us_tax};
 use bomcad_compliance::us_tax::TaxableCategory;
 use bomcad_compliance::{
     ExemptionCertificate, ExemptionKind, NexusConfig, NexusType, StateNexus, UsRateTable,
@@ -361,7 +361,7 @@ pub fn calculate_explicit_offline_with_workspace(
     let first_category = req.lines.first().and_then(|l| l.item_category);
     let bounded = calculate_bounded_us_tax(
         ws,
-        BoundedUsTaxV2Request {
+        BoundedUsTaxRequest {
             date: req.date,
             ship_to_state: req.ship_to.state.clone(),
             ship_to_city: req.ship_to.city.clone(),

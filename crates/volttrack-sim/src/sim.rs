@@ -4773,18 +4773,18 @@ fn build_live_mrp_input(store: &dyn EventStore, fy: i32) -> Result<MrpInput> {
     }
 
     let parts = vec![
-        MrpPart { part_id: PartId::from("VT-MCR-600-ATEX"), plant: PlantId::from("US-01"), lead_days: 5, safety_stock: dec("2"), lot_sizing: LotSizingRule::LotForLot, make_or_buy: MakeOrBuy::Make, unit_cost: dec("3800.00") },
-        MrpPart { part_id: PartId::from("VT-MCR-800-ATEX"), plant: PlantId::from("US-01"), lead_days: 7, safety_stock: dec("1"), lot_sizing: LotSizingRule::LotForLot, make_or_buy: MakeOrBuy::Make, unit_cost: dec("5600.00") },
-        MrpPart { part_id: PartId::from("VT-CR-4P-400A"), plant: PlantId::from("DE-01"), lead_days: 4, safety_stock: dec("6"), lot_sizing: LotSizingRule::FixedOrderQty(dec("10")), make_or_buy: MakeOrBuy::Make, unit_cost: dec("390.00") },
-        MrpPart { part_id: PartId::from("VT-SLIPRING-8P"), plant: PlantId::from("DE-01"), lead_days: 6, safety_stock: dec("4"), lot_sizing: LotSizingRule::FixedOrderQty(dec("8")), make_or_buy: MakeOrBuy::Make, unit_cost: dec("520.00") },
-        MrpPart { part_id: PartId::from("VT-FESTOON-TROLLEY"), plant: PlantId::from("MX-01"), lead_days: 4, safety_stock: dec("5"), lot_sizing: LotSizingRule::FixedOrderQty(dec("10")), make_or_buy: MakeOrBuy::Make, unit_cost: dec("260.00") },
-        MrpPart { part_id: PartId::from("VT-MOTOR-IEC100"), plant: PlantId::from("US-01"), lead_days: 14, safety_stock: dec("4"), lot_sizing: LotSizingRule::LotForLot, make_or_buy: MakeOrBuy::Buy, unit_cost: dec("1180.00") },
-        MrpPart { part_id: PartId::from("VT-MOTOR-IEC132"), plant: PlantId::from("US-01"), lead_days: 18, safety_stock: dec("2"), lot_sizing: LotSizingRule::LotForLot, make_or_buy: MakeOrBuy::Buy, unit_cost: dec("1650.00") },
-        MrpPart { part_id: PartId::from("VT-DRUM-600"), plant: PlantId::from("US-01"), lead_days: 12, safety_stock: dec("3"), lot_sizing: LotSizingRule::LotForLot, make_or_buy: MakeOrBuy::Buy, unit_cost: dec("490.00") },
-        MrpPart { part_id: PartId::from("VT-DRUM-800"), plant: PlantId::from("US-01"), lead_days: 14, safety_stock: dec("2"), lot_sizing: LotSizingRule::LotForLot, make_or_buy: MakeOrBuy::Buy, unit_cost: dec("720.00") },
-        MrpPart { part_id: PartId::from("VT-CU-BUSBAR"), plant: PlantId::from("DE-01"), lead_days: 10, safety_stock: dec("40"), lot_sizing: LotSizingRule::PackMultiple(dec("20")), make_or_buy: MakeOrBuy::Buy, unit_cost: dec("38.00") },
-        MrpPart { part_id: PartId::from("VT-CABLE-400V"), plant: PlantId::from("US-01"), lead_days: 10, safety_stock: dec("200"), lot_sizing: LotSizingRule::PackMultiple(dec("100")), make_or_buy: MakeOrBuy::Buy, unit_cost: dec("19.50") },
-        MrpPart { part_id: PartId::from("VT-BRUSH-V4"), plant: PlantId::from("DE-01"), lead_days: 7, safety_stock: dec("40"), lot_sizing: LotSizingRule::PackMultiple(dec("20")), make_or_buy: MakeOrBuy::Buy, unit_cost: dec("23.50") },
+        MrpPart { part_id: PartId::from("VT-MCR-600-ATEX"), plant: PlantId::from("US-01"), lead_days: 5, safety_stock: dec("2"), lot_sizing: LotSizingRule::LotForLot, make_or_buy: MakeOrBuy::Make, unit_cost: dec("3800.00"), ..Default::default() },
+        MrpPart { part_id: PartId::from("VT-MCR-800-ATEX"), plant: PlantId::from("US-01"), lead_days: 7, safety_stock: dec("1"), lot_sizing: LotSizingRule::LotForLot, make_or_buy: MakeOrBuy::Make, unit_cost: dec("5600.00"), ..Default::default() },
+        MrpPart { part_id: PartId::from("VT-CR-4P-400A"), plant: PlantId::from("DE-01"), lead_days: 4, safety_stock: dec("6"), lot_sizing: LotSizingRule::FixedOrderQty(dec("10")), make_or_buy: MakeOrBuy::Make, unit_cost: dec("390.00"), ..Default::default() },
+        MrpPart { part_id: PartId::from("VT-SLIPRING-8P"), plant: PlantId::from("DE-01"), lead_days: 6, safety_stock: dec("4"), lot_sizing: LotSizingRule::FixedOrderQty(dec("8")), make_or_buy: MakeOrBuy::Make, unit_cost: dec("520.00"), ..Default::default() },
+        MrpPart { part_id: PartId::from("VT-FESTOON-TROLLEY"), plant: PlantId::from("MX-01"), lead_days: 4, safety_stock: dec("5"), lot_sizing: LotSizingRule::FixedOrderQty(dec("10")), make_or_buy: MakeOrBuy::Make, unit_cost: dec("260.00"), ..Default::default() },
+        MrpPart { part_id: PartId::from("VT-MOTOR-IEC100"), plant: PlantId::from("US-01"), lead_days: 14, safety_stock: dec("4"), lot_sizing: LotSizingRule::LotForLot, make_or_buy: MakeOrBuy::Buy, unit_cost: dec("1180.00"), ..Default::default() },
+        MrpPart { part_id: PartId::from("VT-MOTOR-IEC132"), plant: PlantId::from("US-01"), lead_days: 18, safety_stock: dec("2"), lot_sizing: LotSizingRule::LotForLot, make_or_buy: MakeOrBuy::Buy, unit_cost: dec("1650.00"), ..Default::default() },
+        MrpPart { part_id: PartId::from("VT-DRUM-600"), plant: PlantId::from("US-01"), lead_days: 12, safety_stock: dec("3"), lot_sizing: LotSizingRule::LotForLot, make_or_buy: MakeOrBuy::Buy, unit_cost: dec("490.00"), ..Default::default() },
+        MrpPart { part_id: PartId::from("VT-DRUM-800"), plant: PlantId::from("US-01"), lead_days: 14, safety_stock: dec("2"), lot_sizing: LotSizingRule::LotForLot, make_or_buy: MakeOrBuy::Buy, unit_cost: dec("720.00"), ..Default::default() },
+        MrpPart { part_id: PartId::from("VT-CU-BUSBAR"), plant: PlantId::from("DE-01"), lead_days: 10, safety_stock: dec("40"), lot_sizing: LotSizingRule::PackMultiple(dec("20")), make_or_buy: MakeOrBuy::Buy, unit_cost: dec("38.00"), ..Default::default() },
+        MrpPart { part_id: PartId::from("VT-CABLE-400V"), plant: PlantId::from("US-01"), lead_days: 10, safety_stock: dec("200"), lot_sizing: LotSizingRule::PackMultiple(dec("100")), make_or_buy: MakeOrBuy::Buy, unit_cost: dec("19.50"), ..Default::default() },
+        MrpPart { part_id: PartId::from("VT-BRUSH-V4"), plant: PlantId::from("DE-01"), lead_days: 7, safety_stock: dec("40"), lot_sizing: LotSizingRule::PackMultiple(dec("20")), make_or_buy: MakeOrBuy::Buy, unit_cost: dec("23.50"), ..Default::default() },
     ];
 
     let bom_edges = vec![
@@ -4865,5 +4865,6 @@ fn build_live_mrp_input(store: &dyn EventStore, fy: i32) -> Result<MrpInput> {
         initial_stock,
         scheduled_receipts,
         independent_demands,
+        ..Default::default()
     })
 }

@@ -21,7 +21,7 @@ use crate::accounts::{
 use crate::banking::{
     MatchLineRequest, StatementSignConvention, list_statement_lines, prepare_statement_match,
 };
-use crate::purchasing::{BillLineInput, RecordBillV2Request, record_vendor_bill};
+use crate::purchasing::{BillLineInput, RecordBillRequest, record_vendor_bill};
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, round_ccy,
 };
@@ -539,7 +539,7 @@ pub fn approve_receipt(
                 .collect();
             let bill = record_vendor_bill(
                 ws,
-                RecordBillV2Request {
+                RecordBillRequest {
                     bill_id: format!("RCPT-BILL-{}", rec.receipt_id),
                     date: req.date,
                     due_date: Some(req.date + Duration::days(30)),

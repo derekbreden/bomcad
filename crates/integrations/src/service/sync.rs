@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use bomcad_books::{
     ActionSignOff, BooksWorkspace, CreateInvoiceV3Request, ImportStatementOptionsRequest,
-    InvoiceLineV2, PaymentLinkRequest as BooksPaymentLinkRequest, ProcessorPayoutRequest,
-    RawStatementLine, RecordCustomerPaymentV2Request, StatementFormat, create_customer_invoice,
+    InvoiceLineInput, PaymentLinkRequest as BooksPaymentLinkRequest, ProcessorPayoutRequest,
+    RawStatementLine, RecordCustomerPaymentRequest, StatementFormat, create_customer_invoice,
     create_payment_link as books_create_payment_link, import_statement_with_options,
     list_customer_invoices, record_customer_payment, record_processor_payout, small_biz_accounts,
 };
@@ -487,8 +487,8 @@ fn ingest_commerce_orders_into_books(
         let date = DateTime::parse_from_rfc3339(&order.created_at)
             .map(|dt| dt.date_naive())
             .unwrap_or_else(|_| Utc::now().date_naive());
-        let lines: Vec<InvoiceLineV2> = if order.lines.is_empty() {
-            vec![InvoiceLineV2 {
+        let lines: Vec<InvoiceLineInput> = if order.lines.is_empty() {
+            vec![InvoiceLineInput {
                 part_id: String::new(),
                 description: format!("{} order {}", provider, order.order_number),
                 quantity: Decimal::ONE,
@@ -502,7 +502,7 @@ fn ingest_commerce_orders_into_books(
             order
                 .lines
                 .iter()
-                .map(|l| InvoiceLineV2 {
+                .map(|l| InvoiceLineInput {
                     part_id: l.sku.clone(),
                     description: l.title.clone(),
                     quantity: l.quantity,
@@ -552,7 +552,7 @@ fn ingest_commerce_orders_into_books(
             if order.financial_status.eq_ignore_ascii_case("paid") {
                 let _ = record_customer_payment(
                     ws,
-                    RecordCustomerPaymentV2Request {
+                    RecordCustomerPaymentRequest {
                         payment_id: format!("PMT-{inv_id}"),
                         invoice_id: inv_id,
                         date,

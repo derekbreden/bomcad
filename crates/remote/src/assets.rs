@@ -115,7 +115,7 @@ fn fetch_scene(
 
     let (raw, content_type) = if matches!(format, Format::Payload | Format::Glb | Format::Stl) && !has_overrides {
         let bytes = std::fs::read(&safe_path).map_err(|e| ApiError::new("unreadable", format!("Failed to read scene: {e}")))?;
-        if format == Format::Payload && !is_flat_mesh_v2_or_v3(&bytes) {
+        if format == Format::Payload && !is_supported_flat_mesh(&bytes) {
             let flat = convert_to_flat_mesh(&safe_path, LoadOptions { units: scene_file.units, up: scene_file.up })?;
             (flat, "application/octet-stream")
         } else {
@@ -144,7 +144,7 @@ fn convert_to_flat_mesh(path: &Path, options: LoadOptions) -> std::result::Resul
     bomcad_io::write_payload(&scene).map_err(|e| ApiError::new("internal", format!("Failed to encode flat mesh: {e:#}")))
 }
 
-fn is_flat_mesh_v2_or_v3(bytes: &[u8]) -> bool {
+fn is_supported_flat_mesh(bytes: &[u8]) -> bool {
     let Some(head_len) = bytes.get(..4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).map(|n| n as usize) else {
         return false;
     };

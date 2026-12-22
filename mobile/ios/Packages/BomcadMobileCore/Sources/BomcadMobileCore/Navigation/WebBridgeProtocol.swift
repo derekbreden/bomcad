@@ -4,7 +4,7 @@ import Foundation
 public enum WebBridgeIncomingMessage: Equatable, Sendable {
     case bridgeReady(hash: String, title: String)
     case routeChanged(hash: String, title: String)
-    case booksVaultChanged(vaultSlug: String, companyName: String?)
+    case booksCompanyChanged(companySlug: String, companyName: String?)
     case entityFilterChanged(companyCode: String)
     case openEngineeringPart(partID: String, section: EngineeringSection, mode: EngineeringPartMode)
     case blobDownload(BlobDownloadPayload)
@@ -85,10 +85,11 @@ public enum WebBridgeProtocol {
             let title = (body["title"] as? String) ?? ""
             return .routeChanged(hash: hash, title: title)
 
-        case "booksVaultChanged":
-            let slug = ((body["vault"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        case "booksCompanyChanged":
+            let slug = ((body["companySlug"] as? String) ?? (body["slug"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             let name = (body["company"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .booksVaultChanged(vaultSlug: slug, companyName: name?.isEmpty == true ? nil : name)
+            return .booksCompanyChanged(companySlug: slug, companyName: name?.isEmpty == true ? nil : name)
 
         case "entityFilterChanged":
             let code = ((body["entity"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

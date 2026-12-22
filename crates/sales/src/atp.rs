@@ -946,6 +946,7 @@ fn run_plant_finite_ctp(
             due_date: request_wd,
             qty: qty_to_make,
         }],
+        ..Default::default()
     };
 
     let mrp_out = run_mrp(&mrp_input)?;

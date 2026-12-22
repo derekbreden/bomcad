@@ -1,7 +1,7 @@
 //! SAP S/4HANA MRP extensions: date-effective BOMs (`STPO.DATUV`/`DATUB`), alternative item
 //! groups (`ALPGR`/`EWAHR`), phantom blow-through (`SOBSL='50'`/`DUMPS='X'`), quota arrangements
 //! (`EQUK`/`EQUP`), source lists (`EORD`), batch shelf-life expiry filtering (`MCHB`/`MCHA.VFDAT`),
-//! and unified [`run_sap_mrp_explosion`] built directly on [`crate::run_mrp_v2`].
+//! and unified [`run_sap_mrp_explosion`] built directly on [`crate::run_mrp`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::allocation::split_qty_by_weights;
 use crate::bom::PlantBomEdge;
-use crate::engine::run_mrp_v2;
+use crate::engine::run_mrp;
 use crate::model::{
-    DemandSource, IndependentDemand, MakeOrBuyV2, MrpOutput, MrpPartV2, MrpV2Input,
-    PlannedOrderKind, PlanningSegment,
+    DemandSource, IndependentDemand, MakeOrBuy, MrpInput, MrpOutput, MrpPart, PlannedOrderKind,
+    PlanningSegment,
 };
 
 // ============================================================================
@@ -1141,12 +1141,12 @@ pub struct PartPlantSourcingPlan {
     pub result: QuotaAllocationResult,
 }
 
-/// Complete input for [`run_sap_mrp_explosion`], extending [`MrpV2Input`] with SAP
+/// Complete input for [`run_sap_mrp_explosion`], extending [`MrpInput`] with SAP
 /// date-effective BOMs (`STPO`), batch shelf-life records (`MCHB`/`MCHA.VFDAT`),
 /// quota arrangements (`EQUK`/`EQUP`), and source lists (`EORD`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SapMrpExplosionInput {
-    pub base_input: MrpV2Input,
+    pub base_input: MrpInput,
     #[serde(default)]
     pub date_effective_bom: Vec<DateEffectiveBomEdge>,
     #[serde(default)]
@@ -1157,7 +1157,7 @@ pub struct SapMrpExplosionInput {
     pub source_list: Vec<SourceListEntry>,
 }
 
-/// Complete output of [`run_sap_mrp_explosion`] combining core [`MrpOutput`] (`run_mrp_v2`) with
+/// Complete output of [`run_sap_mrp_explosion`] combining core [`MrpOutput`] (`run_mrp`) with
 /// batch expiry audit, date-effective BOM explosions, `ALPGR` splits, blown-through phantoms,
 /// and `EQUK`/`EQUP` + `EORD` vendor sourcing allocations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1173,7 +1173,7 @@ pub struct SapMrpExplosionOutput {
 
 /// Runs end-to-end SAP-extended time-phased MRP combining:
 /// 1. `MCHB`/`MCHA.VFDAT` batch shelf-life filtering (strictly excluding `vfdat < planning_date`).
-/// 2. Level-by-level [`run_mrp_v2`] execution with date-effective `STPO.DATUV`/`DATUB` BOM
+/// 2. Level-by-level [`run_mrp`] execution with date-effective `STPO.DATUV`/`DATUB` BOM
 ///    explosion per planned-order due date, phantom blow-through (`0` phantom planned orders),
 ///    and `ALPGR`/`EWAHR` alternative item splitting.
 /// 3. `EORD` (`NOTKZ='X'` / `FESKZ='X'`) + `EQUK`/`EQUP` quota sourcing allocation for every
@@ -1188,12 +1188,12 @@ pub fn run_sap_mrp_explosion(input: &SapMrpExplosionInput) -> ErpResult<SapMrpEx
         working
             .plant_initial_stock
             .insert((part_id.clone(), plant_id.clone()), *nettable_qty);
-        // Remove legacy part-only fallback entry for batch-managed parts so expired batches
-        // can never sneak back in through `initial_stock`.
+        // Remove part-only fallback entry for batch-managed parts so expired batches
+        // cannot sneak back in through `initial_stock`.
         working.initial_stock.remove(part_id);
     }
 
-    // Track phantom parts declared via MARC.SOBSL='50' (`MrpPartV2.is_phantom`).
+    // Track phantom parts declared via MARC.SOBSL='50' (`MrpPart.is_phantom`).
     let phantom_parts: BTreeSet<(PartId, PlantId)> = working
         .parts
         .iter()
@@ -1226,17 +1226,17 @@ pub fn run_sap_mrp_explosion(input: &SapMrpExplosionInput) -> ErpResult<SapMrpEx
     for e in &input.date_effective_bom {
         let key = (e.child.clone(), e.plant.clone());
         if !e.is_phantom && !phantom_parts.contains(&key) && registered_parts.insert(key) {
-            working.parts.push(MrpPartV2::new(
+            working.parts.push(MrpPart::new(
                 e.child.clone(),
                 e.plant.clone(),
-                MakeOrBuyV2::Buy,
+                MakeOrBuy::Buy,
                 0,
                 Decimal::ZERO,
             ));
         }
     }
 
-    // 2. Iteratively run `run_mrp_v2` and explode date-effective BOMs level-by-level until
+    // 2. Iteratively run `run_mrp` and explode date-effective BOMs level-by-level until
     //    no new planned orders with outgoing date-effective BOM edges remain.
     let mut exploded_order_ids: BTreeSet<String> = BTreeSet::new();
     let mut bom_explosions: Vec<DateEffectiveBomExplosion> = Vec::new();
@@ -1244,7 +1244,7 @@ pub fn run_sap_mrp_explosion(input: &SapMrpExplosionInput) -> ErpResult<SapMrpEx
     let mut blown_through_phantoms: BTreeSet<PartId> = BTreeSet::new();
 
     const MAX_BOM_DEPTH: usize = 32;
-    let mut final_output = run_mrp_v2(&working)?;
+    let mut final_output = run_mrp(&working)?;
 
     for _depth in 0..MAX_BOM_DEPTH {
         let mut injected_any = false;
@@ -1310,7 +1310,7 @@ pub fn run_sap_mrp_explosion(input: &SapMrpExplosionInput) -> ErpResult<SapMrpEx
             working.independent_demands.push(dem);
         }
 
-        final_output = run_mrp_v2(&working)?;
+        final_output = run_mrp(&working)?;
     }
 
     // 3. Allocate Buy planned orders across EQUK/EQUP quotas and EORD source lists.

@@ -100,7 +100,7 @@ fn relative_file(place: &Place, path: &Path) -> String {
         .unwrap_or_else(|_| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
 }
 
-fn is_flat_mesh_v2_or_v3(bytes: &[u8]) -> bool {
+fn is_supported_flat_mesh(bytes: &[u8]) -> bool {
     let Some(head_len) = bytes.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else {
         return false;
     };
@@ -201,7 +201,7 @@ pub(crate) fn viewer_bytes(tools: &Tools, arguments: &Map<String, Value>) -> Out
         let raw = std::fs::read(&model.path).map_err(|e| {
             ToolResult::error(format!("cannot read {rel_file}: {e}"), "Check that the file exists and is readable.")
         })?;
-        if format == Format::Payload && !is_flat_mesh_v2_or_v3(&raw) {
+        if format == Format::Payload && !is_supported_flat_mesh(&raw) {
             encode_flat(&model, &rel_file, &link)?
         } else if raw.len() > MAX_VIEWER_BYTES {
             return Err(too_large(&rel_file, raw.len(), &link));

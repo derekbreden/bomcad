@@ -641,6 +641,35 @@ pub fn import_cpa_adjusting_entries_csv_with_options(
             FiscalPeriod::from_date(posting_date)
         };
 
+        let catalog = load_accounts_catalog(ws)?;
+        for l in lines {
+            let code = l.account.as_str();
+            let role = catalog.get(&l.account).map(|a| a.role);
+            let is_subledger_control = matches!(
+                code,
+                accounts::INVENTORY_RAW
+                    | accounts::INVENTORY_WIP
+                    | accounts::INVENTORY_AT_SUBCONTRACTOR
+                    | accounts::INVENTORY_FG
+                    | accounts::INVENTORY_Q_STOCK
+                    | accounts::INVENTORY_QUARANTINE
+                    | accounts::DEFERRED_REVENUE
+            ) || matches!(
+                role,
+                Some(
+                    AccountRole::Inventory
+                        | AccountRole::SubcontractorInventory
+                        | AccountRole::DeferredRevenue
+                )
+            );
+            if is_subledger_control {
+                return Err(ErpError::Validation(format!(
+                    "CPA adjusting entry '{entry_ref}' posts directly to subledger control account '{}' without supporting stock, WIP, or deposit subledger movement; record an inventory adjustment, work-order adjustment, or deposit entry instead",
+                    code
+                )));
+            }
+        }
+
         let journal_lines: Vec<JournalLine> = lines
             .iter()
             .map(|l| {

@@ -72,34 +72,34 @@ pub fn base64url_decode(input: &str) -> Result<Vec<u8>, &'static str> {
     let rem = chunks.remainder();
 
     for chunk in chunks {
-        let v0 = decode_b64url_byte(chunk[0]).ok_or("invalid base64url character")?;
-        let v1 = decode_b64url_byte(chunk[1]).ok_or("invalid base64url character")?;
-        let v2 = decode_b64url_byte(chunk[2]).ok_or("invalid base64url character")?;
-        let v3 = decode_b64url_byte(chunk[3]).ok_or("invalid base64url character")?;
-        out.push((v0 << 2) | (v1 >> 4));
-        out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
-        out.push(((v2 & 0x03) << 6) | v3);
+        let s0 = decode_b64url_byte(chunk[0]).ok_or("invalid base64url character")?;
+        let s1 = decode_b64url_byte(chunk[1]).ok_or("invalid base64url character")?;
+        let s2 = decode_b64url_byte(chunk[2]).ok_or("invalid base64url character")?;
+        let s3 = decode_b64url_byte(chunk[3]).ok_or("invalid base64url character")?;
+        out.push((s0 << 2) | (s1 >> 4));
+        out.push(((s1 & 0x0f) << 4) | (s2 >> 2));
+        out.push(((s2 & 0x03) << 6) | s3);
     }
 
     match rem {
         [] => {}
         [c0, c1] => {
-            let v0 = decode_b64url_byte(*c0).ok_or("invalid base64url character")?;
-            let v1 = decode_b64url_byte(*c1).ok_or("invalid base64url character")?;
-            if (v1 & 0x0f) != 0 {
+            let s0 = decode_b64url_byte(*c0).ok_or("invalid base64url character")?;
+            let s1 = decode_b64url_byte(*c1).ok_or("invalid base64url character")?;
+            if (s1 & 0x0f) != 0 {
                 return Err("non-canonical base64url trailing bits");
             }
-            out.push((v0 << 2) | (v1 >> 4));
+            out.push((s0 << 2) | (s1 >> 4));
         }
         [c0, c1, c2] => {
-            let v0 = decode_b64url_byte(*c0).ok_or("invalid base64url character")?;
-            let v1 = decode_b64url_byte(*c1).ok_or("invalid base64url character")?;
-            let v2 = decode_b64url_byte(*c2).ok_or("invalid base64url character")?;
-            if (v2 & 0x03) != 0 {
+            let s0 = decode_b64url_byte(*c0).ok_or("invalid base64url character")?;
+            let s1 = decode_b64url_byte(*c1).ok_or("invalid base64url character")?;
+            let s2 = decode_b64url_byte(*c2).ok_or("invalid base64url character")?;
+            if (s2 & 0x03) != 0 {
                 return Err("non-canonical base64url trailing bits");
             }
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+            out.push((s0 << 2) | (s1 >> 4));
+            out.push(((s1 & 0x0f) << 4) | (s2 >> 2));
         }
         _ => return Err("invalid base64url length"),
     }

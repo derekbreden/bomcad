@@ -41,6 +41,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "2310".into(),
@@ -50,6 +51,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -76,6 +78,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: Some(DimensionTags::new().with_enterprise("corn")),
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "3300".into(),
@@ -85,6 +88,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "1100".into(),
@@ -94,6 +98,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -119,6 +124,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: Some(DimensionTags::new().with_enterprise("soybeans")),
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "2050".into(),
@@ -128,6 +134,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -151,7 +158,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
     // 5. Multi-line vendor bill (Nutrien: $10k Corn seed + $6k Soybean seed) billed Mar 20, UNPAID in Q1!
     record_vendor_bill(
         &ws,
-        RecordBillV2Request {
+        RecordBillRequest {
             bill_id: "NUT-2026-1".into(),
             date: d(2026, 3, 20),
             due_date: Some(d(2026, 4, 20)),
@@ -190,7 +197,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
     //    Check settles on Apr 2!
     let grain = create_customer_invoice(
         &ws,
-        CreateInvoiceV2Request {
+        CreateInvoiceRequest {
             invoice_id: "CARGILL-2026-01".into(),
             date: d(2026, 3, 28),
             due_date: Some(d(2026, 4, 7)),
@@ -200,7 +207,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
             customer_po: Some("TICKET-8841".into()),
             revenue_account: None,
             lines: vec![
-                InvoiceLineV2 {
+                InvoiceLineInput {
                     part_id: "CORN-2".into(),
                     description: "18,000 bu #2 Yellow Corn @ $4.50".into(),
                     quantity: dec("18000"),
@@ -210,7 +217,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     deduction_expense_account: None,
                     dimensions: Some(DimensionTags::new().with_enterprise("corn")),
                 },
-                InvoiceLineV2 {
+                InvoiceLineInput {
                     part_id: "".into(),
                     description: "Grain drying & storage".into(),
                     quantity: dec("1"),
@@ -220,7 +227,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     deduction_expense_account: Some("6330".into()),
                     dimensions: Some(DimensionTags::new().with_enterprise("corn")),
                 },
-                InvoiceLineV2 {
+                InvoiceLineInput {
                     part_id: "".into(),
                     description: "Checkoff & elevator hauling".into(),
                     quantity: dec("1"),
@@ -260,6 +267,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: Some(DimensionTags::new().with_enterprise("corn")),
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "1590".into(),
@@ -269,6 +277,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -294,6 +303,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "1100".into(),
@@ -303,6 +313,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "2500".into(),
@@ -312,6 +323,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -335,6 +347,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "6550".into(),
@@ -344,6 +357,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "1100".into(),
@@ -353,6 +367,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -393,7 +408,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
     // === April: Cargill $73,980 check clears + Nutrien $16,000 seed bill paid ===
     record_customer_payment(
         &ws,
-        RecordCustomerPaymentV2Request {
+        RecordCustomerPaymentRequest {
             payment_id: "CARGILL-CHK-1".into(),
             invoice_id: "CARGILL-2026-01".into(),
             date: d(2026, 4, 2),
@@ -417,6 +432,7 @@ fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
             pay_from_account: "1100".into(),
             reference: "ACH Nutrien".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -483,7 +499,7 @@ fn invoices_payments_returns_and_reopening_survive_together() {
 
     let sub_acct = create_account(
         &ws,
-        CreateAccountV2Request {
+        CreateAccountRequest {
             code: "6351".into(),
             name: "CNC Shop Electric".into(),
             account_type: AccountType::Expense,
@@ -508,7 +524,7 @@ fn invoices_payments_returns_and_reopening_survive_together() {
     // 4. Two invoices to one customer, the second mixing product and NRE.
     let inv1 = create_customer_invoice(
         &ws,
-        CreateInvoiceV2Request {
+        CreateInvoiceRequest {
             invoice_id: "INV-AERO-1".into(),
             date: d(2026, 5, 8),
             due_date: None,
@@ -517,7 +533,7 @@ fn invoices_payments_returns_and_reopening_survive_together() {
             estimate_id: None,
             customer_po: Some("PO-AERO-77".into()),
             revenue_account: None,
-            lines: vec![InvoiceLineV2 {
+            lines: vec![InvoiceLineInput {
                 part_id: "GIZMO-PRO".into(),
                 description: "Gizmo Pro".into(),
                 quantity: dec("1"),
@@ -540,7 +556,7 @@ fn invoices_payments_returns_and_reopening_survive_together() {
 
     let inv2 = create_customer_invoice(
         &ws,
-        CreateInvoiceV2Request {
+        CreateInvoiceRequest {
             invoice_id: "INV-AERO-2".into(),
             date: d(2026, 5, 9),
             due_date: None,
@@ -550,7 +566,7 @@ fn invoices_payments_returns_and_reopening_survive_together() {
             customer_po: Some("PO-AERO-77".into()),
             revenue_account: None,
             lines: vec![
-                InvoiceLineV2 {
+                InvoiceLineInput {
                     part_id: "GIZMO-PRO".into(),
                     description: "2x Gizmo Pro".into(),
                     quantity: dec("2"),
@@ -560,7 +576,7 @@ fn invoices_payments_returns_and_reopening_survive_together() {
                     deduction_expense_account: None,
                     dimensions: None,
                 },
-                InvoiceLineV2 {
+                InvoiceLineInput {
                     part_id: "".into(),
                     description: "CNC Fixture NRE".into(),
                     quantity: dec("1"),
@@ -583,7 +599,7 @@ fn invoices_payments_returns_and_reopening_survive_together() {
     // 5. Customer payment with tip -> 2250 Crew Tips Payable + 1120 Undeposited Funds!
     record_customer_payment(
         &ws,
-        RecordCustomerPaymentV2Request {
+        RecordCustomerPaymentRequest {
             payment_id: "PAY-TIP-1".into(),
             invoice_id: "INV-AERO-1".into(),
             date: d(2026, 5, 10),
@@ -781,6 +797,7 @@ fn list_journal_entries_register_running_balance_search_and_reversals() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "4000".into(),
@@ -790,6 +807,7 @@ fn list_journal_entries_register_running_balance_search_and_reversals() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -815,6 +833,7 @@ fn list_journal_entries_register_running_balance_search_and_reversals() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "1100".into(),
@@ -824,6 +843,7 @@ fn list_journal_entries_register_running_balance_search_and_reversals() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -861,6 +881,7 @@ fn list_journal_entries_register_running_balance_search_and_reversals() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "1590".into(),
@@ -870,6 +891,7 @@ fn list_journal_entries_register_running_balance_search_and_reversals() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -895,6 +917,7 @@ fn list_journal_entries_register_running_balance_search_and_reversals() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "1100".into(),
@@ -904,6 +927,7 @@ fn list_journal_entries_register_running_balance_search_and_reversals() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -1044,6 +1068,7 @@ fn checkbook_opening_balance_paper_reconcile_close_month_and_lock_tax_year() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 ManualJournalLineInput {
                     account: "1100".into(),
@@ -1053,6 +1078,7 @@ fn checkbook_opening_balance_paper_reconcile_close_month_and_lock_tax_year() {
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner(),
@@ -1395,6 +1421,7 @@ fn schedule_f_part_i_keeps_taxable_and_gross_sublines_distinct_in_line_9() {
                 name: name.into(),
                 account_type: AccountType::Revenue,
                 role: AccountRole::Revenue,
+                parent_code: None,
                 tax_line_hint: Some(hint.into()),
                 sign_off: owner(),
             },
@@ -1586,6 +1613,7 @@ fn cash_basis_schedule_f_includes_reclass_retained_patronage_and_ccc_forfeiture(
             name: "CCC Commodity Loan Payable".into(),
             account_type: AccountType::Liability,
             role: AccountRole::LoanPayable,
+            parent_code: None,
             tax_line_hint: Some("USDA CCC Loan Liability".into()),
             sign_off: owner(),
         },

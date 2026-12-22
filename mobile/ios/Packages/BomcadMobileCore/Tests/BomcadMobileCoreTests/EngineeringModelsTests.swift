@@ -140,9 +140,9 @@ struct EngineeringModelsTests {
         #expect(WorkArea.books.contextCaption == "Company")
 
         // Single-vs-multi scope chevron rules
-        #expect(AreaCapabilities.canSwitchBooksCompany(vaultCount: 0) == false)
-        #expect(AreaCapabilities.canSwitchBooksCompany(vaultCount: 1) == false)
-        #expect(AreaCapabilities.canSwitchBooksCompany(vaultCount: 2) == true)
+        #expect(AreaCapabilities.canSwitchBooksCompany(companyCount: 0) == false)
+        #expect(AreaCapabilities.canSwitchBooksCompany(companyCount: 1) == false)
+        #expect(AreaCapabilities.canSwitchBooksCompany(companyCount: 2) == true)
         #expect(AreaCapabilities.canSwitchOperationsCompany(companyCount: 0) == false)
         #expect(AreaCapabilities.canSwitchOperationsCompany(companyCount: 1) == false)
         #expect(AreaCapabilities.canSwitchOperationsCompany(companyCount: 2) == true)

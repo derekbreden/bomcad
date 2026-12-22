@@ -4,7 +4,7 @@ use bomcad_copilots::{HydratedTenantMrp, hydrate_live_tenant_mrp};
 use bomcad_erp_core::{Authorizer, CompanyCode, Permission, PlantId, calendar::business_date};
 use bomcad_mcp::ToolResult;
 use bomcad_mrp::{
-    MrpOutput, PlannedOrder, build_md07_cockpit, filter_mrp_output_by_plant, run_mrp_v2,
+    MrpOutput, PlannedOrder, build_md07_cockpit, filter_mrp_output_by_plant, run_mrp,
     trace_supply_to_root_demands,
 };
 use bomcad_platform_db::TenantDb;
@@ -32,7 +32,7 @@ pub(crate) fn read_plan(
 }
 
 pub(crate) fn run_plan(hydrated: &HydratedTenantMrp, plant_filter: Option<&str>) -> Out<MrpOutput> {
-    let raw = run_mrp_v2(&hydrated.mrp_input).map_err(|e| {
+    let raw = run_mrp(&hydrated.mrp_input).map_err(|e| {
         ToolResult::error(
             format!("MRP II explosion failed: {e}"),
             "Check BOM cycles or part master MRP settings.",

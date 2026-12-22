@@ -15,7 +15,7 @@ use bomcad_master::{
     PlannedOrderStatus, PurchaseOrderRecord, PurchaseOrderStatus, SalesOrderRecord,
     SalesOrderStatus, WorkOrderRecord, WorkOrderStatus, has_master_schema,
 };
-use bomcad_mrp::{MrpExceptionKind, run_mrp_v2};
+use bomcad_mrp::{MrpExceptionKind, run_mrp};
 use bomcad_platform_db::TenantDb;
 use bomcad_quality::QualityEngine;
 use bomcad_quality::service::certification::InspectionSheet;
@@ -221,7 +221,7 @@ pub fn compute_tenant_overview(
             if hydrated.mrp_input.parts.is_empty() {
                 return None;
             }
-            run_mrp_v2(&hydrated.mrp_input).ok().map(|output| {
+            run_mrp(&hydrated.mrp_input).ok().map(|output| {
                 output
                     .exceptions
                     .iter()

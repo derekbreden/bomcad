@@ -423,6 +423,7 @@ pub fn evaluate_sales_atp_on(
                     lot_sizing: LotSizingRule::LotForLot,
                     make_or_buy,
                     unit_cost: item.standard_unit_cost_6dp,
+                    ..Default::default()
                 },
             );
         }
@@ -437,6 +438,7 @@ pub fn evaluate_sales_atp_on(
                     lot_sizing: LotSizingRule::LotForLot,
                     make_or_buy: MakeOrBuy::Buy,
                     unit_cost: Decimal::ZERO,
+                    ..Default::default()
                 });
         }
         let mrp_parts: Vec<MrpPart> = mrp_parts_map.into_values().collect();

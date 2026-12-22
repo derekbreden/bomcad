@@ -97,30 +97,7 @@ fn default_checking_account() -> String {
 }
 
 /// Request to write a check with optional auto-sequenced check numbering and multi-line splits.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WriteCheckRequest {
-    /// Optional explicit check ID (defaults to `CHK-<bank_account_code>-<check_number>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_id: Option<String>,
-    /// Optional printed check number; auto-sequenced per bank account starting at `"1001"`
-    /// (or `max_numeric_check_number + 1`) when omitted or blank.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_number: Option<String>,
-    /// Paying bank account code (defaults to `"1100"` Checking).
-    #[serde(default = "default_checking_account")]
-    pub bank_account_code: String,
-    pub date: NaiveDate,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payee_vendor_id: Option<String>,
-    pub payee_name: String,
-    #[serde(default)]
-    pub memo: String,
-    pub lines: Vec<CheckSplitLine>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// AP vendor bill application row on [`WriteCheckV2Request`].
+/// AP vendor bill application row on [`WriteCheckRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckBillApplication {
     pub bill_id: String,
@@ -131,17 +108,21 @@ pub struct CheckBillApplication {
     pub amount: Option<Decimal>,
 }
 
-/// Extended v2 check request supporting unified AP bill settlement (`apply_to_bills` /
+/// Check request supporting unified AP bill settlement (`apply_to_bills` /
 /// `apply_to_bill_ids`), direct expense/asset split `lines` (`#[serde(default)]`), and optional
 /// voucher check PDF metadata (`payee_address_lines`, `bank_name`, `micr`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WriteCheckV2Request {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WriteCheckRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue_method: Option<CheckIssueMethod>,
+    /// Optional explicit check ID (defaults to `CHK-<bank_account_code>-<check_number>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_id: Option<String>,
+    /// Optional printed check number; auto-sequenced per bank account starting at `"1001"`
+    /// (or `max_numeric_check_number + 1`) when omitted or blank.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_number: Option<String>,
+    /// Paying bank account code (defaults to `"1100"` Checking).
     #[serde(default = "default_checking_account")]
     pub bank_account_code: String,
     pub date: NaiveDate,
@@ -166,28 +147,6 @@ pub struct WriteCheckV2Request {
     pub micr: Option<MicrLine>,
     #[serde(default)]
     pub sign_off: ActionSignOff,
-}
-
-impl From<WriteCheckRequest> for WriteCheckV2Request {
-    fn from(r: WriteCheckRequest) -> Self {
-        Self {
-            issue_method: None,
-            check_id: r.check_id,
-            check_number: r.check_number,
-            bank_account_code: r.bank_account_code,
-            date: r.date,
-            payee_vendor_id: r.payee_vendor_id,
-            payee_name: r.payee_name,
-            memo: r.memo,
-            lines: r.lines,
-            apply_to_bills: Vec::new(),
-            apply_to_bill_ids: Vec::new(),
-            payee_address_lines: Vec::new(),
-            bank_name: None,
-            micr: None,
-            sign_off: r.sign_off,
-        }
-    }
 }
 
 /// Request to void an issued check via an append-only balanced reversal journal entry.
@@ -341,15 +300,14 @@ pub fn next_check_number(ws: &BooksWorkspace, bank_account_code: &str) -> ErpRes
 /// for each applied bill, and recording `books.check_written` in one atomic commit.
 pub fn write_check(
     ws: &BooksWorkspace,
-    req: impl Into<WriteCheckV2Request>,
+    req: WriteCheckRequest,
 ) -> ErpResult<CheckRecord> {
-    let req: WriteCheckV2Request = req.into();
     ws.post_events(|| prepare_check(ws, &req))
 }
 
 fn prepare_check(
     ws: &BooksWorkspace,
-    req: &WriteCheckV2Request,
+    req: &WriteCheckRequest,
 ) -> ErpResult<(CheckRecord, Vec<EventEnvelope>)> {
     let actor = req
         .sign_off
@@ -736,7 +694,7 @@ fn prepare_check(
 pub(crate) fn bill_payment_check(
     ws: &BooksWorkspace,
     actor_id: &str,
-    req: &crate::purchasing::PayBillV2Request,
+    req: &crate::purchasing::PayBillRequest,
     posted: &bomcad_finance::SubledgerSettlementPosting,
     bank_account_code: AccountCode,
 ) -> ErpResult<EventEnvelope> {

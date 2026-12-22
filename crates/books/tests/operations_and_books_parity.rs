@@ -5,9 +5,9 @@ use std::sync::{Arc, Barrier};
 
 use bomcad_books::finance_service::{FinanceCaller, execute_books_op, open_books_workspace};
 use bomcad_books::{
-    ActionSignOff, BooksWorkspace, CloseMonthRequest, CreateInvoiceV2Request, InvoiceLineV2,
-    LoanKind, PaymentFrequency, PayrollLineV2Input, PayrollRegisterImportV2Request,
-    PostDepreciationRunV2Request, RecordLoanPaymentRequest, RegisterFixedAssetV2Request,
+    ActionSignOff, BooksWorkspace, CloseMonthRequest, CreateInvoiceRequest, InvoiceLineInput,
+    LoanKind, PaymentFrequency, PayrollLineInput, PayrollRegisterImportRequest,
+    PostDepreciationRunRequest, RecordLoanPaymentRequest, RegisterFixedAssetRequest,
     RegisterLoanRequest, ReverseJournalRequest, ReversePayrollRequest,
     build_accountant_zip_bytes, build_accountant_zip_bytes_extended, close_month,
     create_customer_invoice, import_payroll_register, list_fixed_assets, list_stock,
@@ -157,7 +157,7 @@ fn mixed_repair_invoice_and_counter_sale_deplete_stocked_parts_with_labor() {
     let (db_inv, ws_inv) = setup_bike_shop(&tmp, "repair_invoice");
     let inv = create_customer_invoice(
         &ws_inv,
-        CreateInvoiceV2Request {
+        CreateInvoiceRequest {
             invoice_id: "INV-REP-1".into(),
             date: d(2026, 12, 10),
             due_date: Some(d(2026, 12, 10)),
@@ -167,7 +167,7 @@ fn mixed_repair_invoice_and_counter_sale_deplete_stocked_parts_with_labor() {
             customer_po: None,
             revenue_account: None,
             lines: vec![
-                InvoiceLineV2 {
+                InvoiceLineInput {
                     part_id: "LABOR".into(),
                     description: "Flat repair bench labor".into(),
                     quantity: dec("1"),
@@ -177,7 +177,7 @@ fn mixed_repair_invoice_and_counter_sale_deplete_stocked_parts_with_labor() {
                     deduction_expense_account: None,
                     dimensions: None,
                 },
-                InvoiceLineV2 {
+                InvoiceLineInput {
                     part_id: "T0".into(),
                     description: "700x28 Inner Tube".into(),
                     quantity: dec("1"),
@@ -753,7 +753,7 @@ fn depreciation_reversal_syncs_register_payroll_cutoff_and_pre_origination_loan_
     // 1. Fixed asset depreciation reversal resets register, passes verify, and allows replacement.
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "SPRAY-1".into(),
             name: "Field Sprayer".into(),
             category: "Farm Machinery".into(),
@@ -785,7 +785,7 @@ fn depreciation_reversal_syncs_register_payroll_cutoff_and_pre_origination_loan_
     .unwrap();
     let run1 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "D1".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -820,7 +820,7 @@ fn depreciation_reversal_syncs_register_payroll_cutoff_and_pre_origination_loan_
 
     let run2 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "D1".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -845,7 +845,7 @@ fn depreciation_reversal_syncs_register_payroll_cutoff_and_pre_origination_loan_
     //    annual Form 943 summary and CPA CSV 13 reconciled as of 2026-12-31 with disclosure.
     let pr = import_payroll_register(
         &ws,
-        PayrollRegisterImportV2Request {
+        PayrollRegisterImportRequest {
             batch_id: "PR-2026-DEC".into(),
             provider_name: "Manual".into(),
             pay_period_start: d(2026, 12, 1),
@@ -853,7 +853,7 @@ fn depreciation_reversal_syncs_register_payroll_cutoff_and_pre_origination_loan_
             posting_date: d(2026, 12, 20),
             bank_account: "1100".into(),
             lines: vec![
-                PayrollLineV2Input {
+                PayrollLineInput {
                     cost_center: "FIELD".into(),
                     gross_wages: dec("4000.00"),
                     employer_taxes: dec("346.00"),
@@ -863,7 +863,7 @@ fn depreciation_reversal_syncs_register_payroll_cutoff_and_pre_origination_loan_
                     h2a_exempt_wages: None,
                     enterprise_tag: Some("Corn".into()),
                 },
-                PayrollLineV2Input {
+                PayrollLineInput {
                     cost_center: "H2A".into(),
                     gross_wages: dec("2500.00"),
                     employer_taxes: Decimal::ZERO,
@@ -1274,7 +1274,7 @@ fn opening_sec179_carryforward_loan_reversal_cutoff_and_atomic_payroll_reversal(
     // 1. Opening Section 179 carryforward must apply in the first later-year Bomcad preview.
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "SPRAY-CF".into(),
             name: "Migrated Orchard Sprayer".into(),
             category: "Farm Machinery".into(),
@@ -1306,7 +1306,7 @@ fn opening_sec179_carryforward_loan_reversal_cutoff_and_atomic_payroll_reversal(
     .unwrap();
     let preview = preview_depreciation(
         &ws,
-        &PostDepreciationRunV2Request {
+        &PostDepreciationRunRequest {
             run_id: "DEPR-2026-CF".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -1398,14 +1398,14 @@ fn opening_sec179_carryforward_loan_reversal_cutoff_and_atomic_payroll_reversal(
     //    journal must NOT be reversed either.
     let pr = import_payroll_register(
         &ws,
-        PayrollRegisterImportV2Request {
+        PayrollRegisterImportRequest {
             batch_id: "PR-ATOM-1".into(),
             provider_name: "Manual".into(),
             pay_period_start: d(2026, 11, 1),
             pay_period_end: d(2026, 11, 15),
             posting_date: d(2026, 11, 15),
             bank_account: "1100".into(),
-            lines: vec![PayrollLineV2Input {
+            lines: vec![PayrollLineInput {
                 cost_center: "ORCHARD".into(),
                 gross_wages: dec("2000.00"),
                 employer_taxes: dec("153.00"),
@@ -1524,6 +1524,7 @@ fn cpa_export_snapshot_stays_internally_consistent_under_concurrent_journal_post
                             dimensions: None,
                             cost_center: None,
                             wbs: None,
+                            ..Default::default()
                         },
                         bomcad_books::ManualJournalLineInput {
                             account: "1100".into(),
@@ -1533,6 +1534,7 @@ fn cpa_export_snapshot_stays_internally_consistent_under_concurrent_journal_post
                             dimensions: None,
                             cost_center: None,
                             wbs: None,
+                            ..Default::default()
                         },
                     ],
                     sign_off: owner_sign_off(),
@@ -1641,6 +1643,7 @@ fn bank_csv_rejects_comma_decimal_schedule_f_routes_spraying_repairs_and_migrate
             name: "Custom Spraying Repairs".into(),
             account_type: bomcad_erp_core::AccountType::Expense,
             role: bomcad_books::AccountRole::Expense,
+            parent_code: None,
             tax_line_hint: None,
             sign_off: owner_sign_off(),
         },
@@ -1663,6 +1666,7 @@ fn bank_csv_rejects_comma_decimal_schedule_f_routes_spraying_repairs_and_migrate
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 bomcad_books::ManualJournalLineInput {
                     account: "1100".into(),
@@ -1672,6 +1676,7 @@ fn bank_csv_rejects_comma_decimal_schedule_f_routes_spraying_repairs_and_migrate
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner_sign_off(),
@@ -1694,7 +1699,7 @@ fn bank_csv_rejects_comma_decimal_schedule_f_routes_spraying_repairs_and_migrate
 
     let mig_err = register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "FA-MIG-DUP".into(),
             name: "Existing Tractor".into(),
             category: "Farm Machinery".into(),
@@ -1756,6 +1761,7 @@ fn catalog_price_tamper_changes_audit_digest_unsupported_grir_fails_and_fruit_tr
             name: "GR/IR Clearing".into(),
             account_type: bomcad_erp_core::AccountType::Liability,
             role: bomcad_books::AccountRole::ReceiptClearing,
+            parent_code: None,
             tax_line_hint: None,
             sign_off: owner_sign_off(),
         },
@@ -1778,6 +1784,7 @@ fn catalog_price_tamper_changes_audit_digest_unsupported_grir_fails_and_fruit_tr
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
                 bomcad_books::ManualJournalLineInput {
                     account: "2110".into(),
@@ -1787,6 +1794,7 @@ fn catalog_price_tamper_changes_audit_digest_unsupported_grir_fails_and_fruit_tr
                     dimensions: None,
                     cost_center: None,
                     wbs: None,
+                    ..Default::default()
                 },
             ],
             sign_off: owner_sign_off(),
@@ -1848,6 +1856,7 @@ fn catalog_price_tamper_changes_audit_digest_unsupported_grir_fails_and_fruit_tr
             serial_or_vin: None,
             notes: String::new(),
             sign_off: owner_sign_off(),
+            ..Default::default()
         },
     )
     .expect_err("fruit trees must reject 10-yr declining balance");
@@ -1872,12 +1881,13 @@ fn catalog_price_tamper_changes_audit_digest_unsupported_grir_fails_and_fruit_tr
             serial_or_vin: None,
             notes: String::new(),
             sign_off: owner_sign_off(),
+            ..Default::default()
         },
     )
     .unwrap();
     let run_2026 = post_depreciation_run(
         &fws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "DEPR-ORCH-2026".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -1891,7 +1901,7 @@ fn catalog_price_tamper_changes_audit_digest_unsupported_grir_fails_and_fruit_tr
     assert_eq!(run_2026.total_depreciation, dec("2500.00"));
     let prev_2027 = preview_depreciation(
         &fws,
-        &PostDepreciationRunV2Request {
+        &PostDepreciationRunRequest {
             run_id: "DEPR-ORCH-2027".into(),
             tax_year: 2027,
             posting_date: d(2027, 12, 31),

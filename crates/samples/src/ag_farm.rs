@@ -2,14 +2,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bomcad_books::{
-    ActionSignOff, CheckSplitLine, CreateInvoiceV2Request, DepreciationMethod, FuelKind,
-    GrainBinDepositRequest, ImportStatementRequest, InvoiceLineV2, LivestockClass, LoanKind,
-    ManualJournalLineV2Input, OpeningBalanceLine, OpeningBalanceRequest, PaymentFrequency,
-    PostManualJournalV2Request, RawStatementLine, RecordBillV2Request,
+    ActionSignOff, CheckSplitLine, CreateInvoiceRequest, DepreciationMethod, FuelKind,
+    GrainBinDepositRequest, ImportStatementRequest, InvoiceLineInput, LivestockClass, LoanKind,
+    ManualJournalLineInput, OpeningBalanceLine, OpeningBalanceRequest, PaymentFrequency,
+    PostManualJournalRequest, RawStatementLine, RecordBillRequest,
     RecordCustomerPaymentRequest, RecordFuelPurchaseRequest, RecordGrainScaleTicketRequest,
-    RecordLoanPaymentRequest, RecordPatronageDividendRequest, RegisterFixedAssetV2Request,
+    RecordLoanPaymentRequest, RecordPatronageDividendRequest, RegisterFixedAssetRequest,
     RegisterLoanRequest, SetEnterpriseAcresRequest, StatementFormat, StatementSignConvention,
-    WriteCheckRequest, WriteCheckV2Request, create_customer_invoice, import_statement,
+    WriteCheckRequest, create_customer_invoice, import_statement,
     post_manual_journal, record_customer_payment, record_fuel_purchase,
     record_grain_bin_deposit, record_grain_scale_ticket, record_loan_payment,
     record_opening_balances, record_patronage_dividend, record_vendor_bill,
@@ -218,7 +218,7 @@ pub(crate) fn seed_ag_farm_workspace(
 
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "FA-CRO-TRACTOR".to_string(),
             name: "John Deere 5100M Orchard Tractor".to_string(),
             category: "Machinery & Equipment".to_string(),
@@ -250,7 +250,7 @@ pub(crate) fn seed_ag_farm_workspace(
 
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "FA-CRO-HERD-01".to_string(),
             name: "Breeding Beef Herd (24 head)".to_string(),
             category: "Breeding Livestock".to_string(),
@@ -429,7 +429,7 @@ pub(crate) fn seed_ag_farm_workspace(
 
     create_customer_invoice(
         &ws,
-        CreateInvoiceV2Request {
+        CreateInvoiceRequest {
             invoice_id: "INV-CRO-1000".to_string(),
             date: recent_ytd_date(today, 12),
             due_date: Some(recent_ytd_date(today, 2)),
@@ -438,7 +438,7 @@ pub(crate) fn seed_ag_farm_workspace(
             estimate_id: None,
             customer_po: None,
             revenue_account: Some("4120".to_string()),
-            lines: vec![InvoiceLineV2 {
+            lines: vec![InvoiceLineInput {
                 part_id: "APPLES-GALA".to_string(),
                 description: "Early-Harvest Honeycrisp & Gala Orchard Bins (576 bu)".to_string(),
                 quantity: dec("32"),
@@ -464,19 +464,20 @@ pub(crate) fn seed_ag_farm_workspace(
             deposit_account: "1100".to_string(),
             reference: "ACH-GLHARVEST-901".to_string(),
             sign_off: sign_off.clone(),
+            ..Default::default()
         },
     )?;
 
     post_manual_journal(
         &ws,
-        PostManualJournalV2Request {
+        PostManualJournalRequest {
             entry_id: "JE-CRO-CIDER-SALE".to_string(),
             date: recent_ytd_date(today, 7),
             reference: "FARMSTAND-CIDER-01".to_string(),
             memo: "Farmstand fresh-pressed sweet cider cash sales (240 gal)".to_string(),
             period_13_adjustment: false,
             lines: vec![
-                ManualJournalLineV2Input {
+                ManualJournalLineInput {
                     account: "1100".to_string(),
                     debit: Some(dec("2280.00")),
                     credit: None,
@@ -487,7 +488,7 @@ pub(crate) fn seed_ag_farm_workspace(
                     quantity: None,
                     unit: None,
                 },
-                ManualJournalLineV2Input {
+                ManualJournalLineInput {
                     account: "4120".to_string(),
                     debit: None,
                     credit: Some(dec("2280.00")),
@@ -505,7 +506,7 @@ pub(crate) fn seed_ag_farm_workspace(
 
     let seed_bill = record_vendor_bill(
         &ws,
-        RecordBillV2Request {
+        RecordBillRequest {
             bill_id: "BILL-CRO-2000".to_string(),
             date: recent_ytd_date(today, 11),
             due_date: Some(recent_ytd_date(today, 1)),
@@ -527,7 +528,7 @@ pub(crate) fn seed_ag_farm_workspace(
     )?;
     write_check(
         &ws,
-        WriteCheckV2Request {
+        WriteCheckRequest {
             issue_method: None,
             check_id: None,
             check_number: Some("1418".to_string()),
@@ -565,12 +566,13 @@ pub(crate) fn seed_ag_farm_workspace(
                 dimensions: Some(cider_dims.clone()),
             }],
             sign_off: sign_off.clone(),
+            ..Default::default()
         },
     )?;
 
     create_customer_invoice(
         &ws,
-        CreateInvoiceV2Request {
+        CreateInvoiceRequest {
             invoice_id: "INV-CRO-1001".to_string(),
             date: recent_ytd_date(today, 5),
             due_date: Some(today + ChronoDuration::days(25)),
@@ -580,7 +582,7 @@ pub(crate) fn seed_ag_farm_workspace(
             customer_po: None,
             revenue_account: Some("4120".to_string()),
             lines: vec![
-                InvoiceLineV2 {
+                InvoiceLineInput {
                     part_id: "APPLES-HC".to_string(),
                     description: "Honeycrisp Apple Wholesale Bins (18-bushel)".to_string(),
                     quantity: dec("12"),
@@ -595,7 +597,7 @@ pub(crate) fn seed_ag_farm_workspace(
                             .with_custom("unit", "bu"),
                     ),
                 },
-                InvoiceLineV2 {
+                InvoiceLineInput {
                     part_id: "CIDER-GAL".to_string(),
                     description: "Fresh Pressed Sweet Cider Cases (4 x 1 gal)".to_string(),
                     quantity: dec("40"),
@@ -620,7 +622,7 @@ pub(crate) fn seed_ag_farm_workspace(
 
     create_customer_invoice(
         &ws,
-        CreateInvoiceV2Request {
+        CreateInvoiceRequest {
             invoice_id: "INV-CRO-1002".to_string(),
             date: recent_ytd_date(today, 2),
             due_date: Some(today + ChronoDuration::days(28)),
@@ -629,7 +631,7 @@ pub(crate) fn seed_ag_farm_workspace(
             estimate_id: None,
             customer_po: None,
             revenue_account: Some("4120".to_string()),
-            lines: vec![InvoiceLineV2 {
+            lines: vec![InvoiceLineInput {
                 part_id: "CIDER-TOTE".to_string(),
                 description: "Unpasteurized Heritage Blend Cider Totes (275 gal)".to_string(),
                 quantity: dec("6"),
@@ -653,7 +655,7 @@ pub(crate) fn seed_ag_farm_workspace(
 
     record_vendor_bill(
         &ws,
-        RecordBillV2Request {
+        RecordBillRequest {
             bill_id: "BILL-CRO-2001".to_string(),
             date: recent_ytd_date(today, 4),
             due_date: Some(today + ChronoDuration::days(26)),
@@ -676,7 +678,7 @@ pub(crate) fn seed_ag_farm_workspace(
 
     record_vendor_bill(
         &ws,
-        RecordBillV2Request {
+        RecordBillRequest {
             bill_id: "BILL-CRO-2002".to_string(),
             date: recent_ytd_date(today, 2),
             due_date: Some(today + ChronoDuration::days(13)),

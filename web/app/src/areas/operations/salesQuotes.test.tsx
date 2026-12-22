@@ -442,3 +442,135 @@ it("opens a first account and catalog item without losing the offer or sharing c
   expect(quotes[0]).toMatchObject({ customer_id: "N-1", lines: [{ item_id: "HC-180", qty: "30", unit_price: "590.00" }] });
   expect(JSON.stringify(quotes[0])).not.toMatch(/245\.75|635\.00|margin|cost/);
 });
+
+it("revises an accepted quote in-place on engineering correction and compares Revision 1 vs Revision 2", async () => {
+  const components = [{ part_id: "BOARD", unit: "ea", qty_required: "10" }];
+  const baseEvidence = {
+    effectiveDate: "2026-12-15", currentPart: "BOARD", proposedPart: "BOARD",
+    currentQty: "1", proposedQty: "2", unit: "ea", basis: "per assembly",
+    reason: "Adjust spacing", measurement: "4 mm clear", shortages: "", orderImpact: "",
+    workOrders: [], salesOrders: [],
+  };
+  const studyB = {
+    tenant: "telemetry", company: "US01", plant: "P100", effectiveDate: "2026-12-15",
+    bomId: "BOM-1", partId: "VALVE", partName: "Valve", unit: "ea",
+    fromRevision: "A", toRevision: "B", change: "Adjust spacing", quantity: 5,
+    currentMaterialCost: 500, materialCost: 650, unitPrice: "150.00", targetMargin: 35,
+    description: "Valve · Proposed revision B · 5 ea",
+    components, evidence: baseEvidence,
+  };
+  const studyC = {
+    ...studyB, toRevision: "C", description: "Valve · Proposed revision C · 5 ea",
+    evidence: { ...baseEvidence, revisionOf: "ENG-1" },
+  };
+  const ticketB = {
+    key: "ENG-1", project_key: "ENG", company: "US01", issue_type: "change_request",
+    status: "returned", resolution: null, blocked_by: [], created_at: "2026-12-15T10:00:00Z",
+    custom_fields: {
+      change_study: studyB,
+      review_log: [{ action: "Return for revision", by: "Pat", actorId: "pat", at: "2026-12-15T11:00:00Z", note: "Fix spacing" }],
+    },
+  };
+  const ticketC = {
+    key: "ENG-2", project_key: "ENG", company: "US01", issue_type: "change_request",
+    status: "closed", resolution: "approved", blocked_by: [], created_at: "2026-12-15T12:00:00Z",
+    custom_fields: {
+      change_study: studyC,
+      review_log: [
+        { action: "Record verification", by: "Pat", actorId: "pat", at: "2026-12-15T12:05:00Z", note: "Verified" },
+        { action: "Approve revision", by: "Pat", actorId: "pat", at: "2026-12-15T12:10:00Z", note: "Approved" },
+      ],
+    },
+  };
+
+  let currentQuote: Record<string, unknown> = {
+    id: "QT-2026-0001", company: "US01", customer_id: "C1", revision: 1,
+    quote_date: "2026-12-15", valid_until: "2027-01-14", title: "Valve · Rev B",
+    mode: "standard_lines", status: "approved", lifecycle_status: "accepted",
+    customer_po: "HPR-834", sent_by_me: true, tax_amount: "0.00", qty_options: [],
+    lines: [{
+      line_no: 10, item_id: "VALVE", description: "Valve · Proposed revision B · 5 ea",
+      qty: "5", unit: "ea", unit_price: "150.00", line_total: "750.00",
+      is_configured_mto: true, configured_bom_json: { lines: components },
+      configured_routing_json: { plant: "P100" },
+      configuration_json: { study: studyB },
+    }],
+  };
+  let revisionList: Record<string, unknown>[] = [];
+  const createCalls: unknown[] = [];
+  const reviseCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
+
+  vi.spyOn(bomcadApi, "downloadSalesQuotePdf").mockResolvedValue({ blob: new Blob(["%PDF"]), filename: "quote-QT-2026-0001-revision-2.pdf", sha256: null });
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input), "http://localhost");
+    const path = url.pathname;
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    const ok = (data: unknown) => jsonResp({ ok: true, data });
+    if (path.endsWith("/master/customers")) return ok({ items: [{ id: "C1", data: northstar }] });
+    if (path.endsWith("/master/items")) return ok({ items: [{ id: valve.id, data: valve }] });
+    if (path.endsWith("/issues/projects")) return ok([]);
+    if (path.endsWith("/issues") && init?.method !== "POST") return ok({ items: [ticketB, ticketC], total: 2 });
+    if (path.endsWith("/issues/ENG-2")) return ok({ issue: ticketC });
+    if (path.endsWith("/issues/ENG-1")) return ok({ issue: ticketB });
+    if (path.endsWith("/sales/quotes") && init?.method === "POST") {
+      createCalls.push(body);
+      return ok({ quote: body });
+    }
+    if (path.endsWith("/sales/quotes/QT-2026-0001/revise") && init?.method === "POST") {
+      reviseCalls.push({ path, body });
+      revisionList = [
+        {
+          revision: 1, title: currentQuote.title, quote_date: currentQuote.quote_date,
+          valid_until: currentQuote.valid_until, lifecycle_status: "revised",
+          grand_total: "750.00", accepted_at: "2026-12-15T10:30:00Z", customer_po: "HPR-834",
+          lines: currentQuote.lines, study: studyB,
+        },
+        {
+          revision: 2, title: body.title, quote_date: "2026-12-15",
+          valid_until: body.valid_until, lifecycle_status: "draft",
+          grand_total: "820.00", lines: body.proposed_lines,
+          study: body.proposed_lines[0].configuration_json.study, reason: body.reason,
+        },
+      ];
+      currentQuote = {
+        ...currentQuote, revision: 2, title: body.title, valid_until: body.valid_until,
+        status: "draft", lifecycle_status: "draft", customer_po: undefined,
+        lines: body.proposed_lines,
+      };
+      return ok({ revision: 2, lifecycle_status: "draft", quote: currentQuote });
+    }
+    if (path.endsWith("/sales/quotes/QT-2026-0001/revisions")) {
+      return ok({ quote_id: "QT-2026-0001", revision: 2, revisions: revisionList });
+    }
+    if (path.endsWith("/sales/quotes")) return ok({ quotes: [currentQuote] });
+    return ok({ items: [], positions: [], members: [], escalations: [], estimates: [], quotes: [] });
+  });
+
+  renderLive("telemetry", "hardware_d2c", <SalesCpqView workspace="quotes" />, {
+    capabilities: { can_write_sales: true },
+  });
+
+  fireEvent.click(await screen.findByTestId("quote-row-QT-2026-0001"));
+  fireEvent.click(await screen.findByRole("button", { name: "Review corrected quote" }));
+  const terms = screen.getByRole("region", { name: "Compare quote terms" });
+  expect(terms).toHaveTextContent("Revision 1 · Accepted");
+  expect(terms).toHaveTextContent("Revision 2 · ENG-2");
+  expect(terms).toHaveTextContent("HPR-834 stays with Revision 1.");
+  fireEvent.change(screen.getByTestId("quote-price-0"), { target: { value: "164.00" } });
+  fireEvent.click(screen.getByTestId("save-standard-quote-btn"));
+
+  expect(await screen.findByTestId("quote-review-QT-2026-0001")).toHaveTextContent("Revision 2");
+  expect(createCalls).toHaveLength(0);
+  expect(reviseCalls).toHaveLength(1);
+  expect(reviseCalls[0].body.proposed_lines).toMatchObject([
+    { unit_price: "164.00", configuration_json: { study: { ticketId: "ENG-2", toRevision: "C" } } },
+  ]);
+  expect((reviseCalls[0].body.proposed_lines as Array<{ configuration_json: Record<string, unknown> }>)[0].configuration_json)
+    .not.toHaveProperty("replaces_quote_id");
+  const reviewTerms = await screen.findByRole("region", { name: "Compare quote terms" });
+  expect(reviewTerms).toHaveTextContent("Revision 1 · Accepted");
+  expect(reviewTerms).toHaveTextContent("Revision 2 · ENG-2");
+  expect(reviewTerms).toHaveTextContent("HPR-834 stays with Revision 1.");
+  expect(reviewTerms).toHaveTextContent("$750.00");
+  expect(reviewTerms).toHaveTextContent("$820.00");
+});

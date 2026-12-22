@@ -37,7 +37,7 @@ pub use po::{
 };
 pub use received::{received_goods, ReceivedGoods};
 pub use sap_extensions::{
-    reconcile_ekbe_history_v2, EkbeHistoryRowV2, EkbeLocalCurrencySummary,
+    reconcile_ekbe_history, EkbeHistoryRow, EkbeLocalCurrencySummary,
 };
 pub use sourcing::{
     best_source_for, rank_sources_for, PriceBreak, PurchaseRequisition, PurchaseRequisitionLine,

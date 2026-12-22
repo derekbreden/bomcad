@@ -828,9 +828,19 @@ pub fn record_loan_payment(
                         req.date
                     )));
                 }
-                let ppy = Decimal::from(loan.payment_frequency.periods_per_year());
+                let ppy = loan.payment_frequency.periods_per_year().max(1);
+                let months_per_period = 12 / ppy;
+                let periodic_rate = rate / Decimal::from(ppy);
+                let next_full_due = add_months(anchor, months_per_period);
+                let effective_rate = if req.date < next_full_due {
+                    let full_days = (next_full_due - anchor).num_days().max(1);
+                    let actual_days = (req.date - anchor).num_days().max(0);
+                    periodic_rate * Decimal::from(actual_days) / Decimal::from(full_days)
+                } else {
+                    periodic_rate
+                };
                 round_ccy(
-                    loan.accrued_unpaid_interest + loan.current_principal_balance * rate / ppy,
+                    loan.accrued_unpaid_interest + loan.current_principal_balance * effective_rate,
                     ccy,
                 )
             };

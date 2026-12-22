@@ -46,7 +46,23 @@ pub enum EkbeEventKind {
     Other,
 }
 
-/// One raw or pre-scaled row from SAP `EKBE` (History per Purchasing Document).
+fn default_shkzg_s() -> String {
+    "S".to_string()
+}
+
+/// Companion local-currency (`HWAER` / `DMBTR`) summary when SAP `EKBE` rows carry company-code
+/// local-currency amounts alongside PO document currency (`WAERS` / `WRBTR`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EkbeLocalCurrencySummary {
+    pub currency: Currency,
+    pub net_received_value: Money,
+    pub invoiced_value: Money,
+    pub gr_ir_imbalance_value: Money,
+    pub row_count: usize,
+}
+
+/// One raw or pre-scaled row from SAP `EKBE` (History per Purchasing Document), separating PO
+/// document currency (`WRBTR`/`WAERS`) from optional company-code local currency (`DMBTR`/`HWAER`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EkbeHistoryRow {
     pub po_number: String,
@@ -67,82 +83,12 @@ pub struct EkbeHistoryRow {
     /// Quantity magnitude (`EKBE.MENGE`).
     #[serde(with = "rust_decimal::serde::str")]
     pub qty: Decimal,
-    /// Monetary amount (`EKBE.WRBTR` or `DMBTR`), either raw HANA `CURR` (set `tcurx_currdec`)
-    /// or already scaled (`tcurx_currdec: None`).
-    #[serde(with = "rust_decimal::serde::str")]
-    pub raw_amount: Decimal,
-    pub currency: Currency,
-    /// Optional `TCURX.CURRDEC` decimal override (e.g. `Some(0)` for raw HANA `JPY` `÷100` amounts).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tcurx_currdec: Option<u8>,
-}
-
-fn default_shkzg_s() -> String {
-    "S".to_string()
-}
-
-impl EkbeHistoryRow {
-    pub fn classify(&self) -> EkbeEventKind {
-        match self.vgabe.trim() {
-            "1" => match self.bwart.as_deref().map(str::trim) {
-                Some("101") => EkbeEventKind::GoodsReceipt101,
-                Some("122") => EkbeEventKind::ReturnToVendor122,
-                Some("102") => EkbeEventKind::GoodsReceiptReversal102,
-                _ if self.shkzg.trim().eq_ignore_ascii_case("H") => {
-                    EkbeEventKind::GoodsReceiptReversal102
-                }
-                _ => EkbeEventKind::GoodsReceipt101,
-            },
-            "2" => {
-                if self.shkzg.trim().eq_ignore_ascii_case("H") {
-                    EkbeEventKind::VendorCreditMemo
-                } else {
-                    EkbeEventKind::InvoiceReceipt
-                }
-            }
-            "3" => EkbeEventKind::SubsequentAdjustment,
-            _ => EkbeEventKind::Other,
-        }
-    }
-
-    pub fn scaled_amount(&self) -> Money {
-        scale_sap_currency_amount(self.raw_amount, self.currency, self.tcurx_currdec)
-    }
-}
-
-/// Companion local-currency (`HWAER` / `DMBTR`) summary when SAP `EKBE` rows carry company-code
-/// local-currency amounts alongside PO document currency (`WAERS` / `WRBTR`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EkbeLocalCurrencySummary {
-    pub currency: Currency,
-    pub net_received_value: Money,
-    pub invoiced_value: Money,
-    pub gr_ir_imbalance_value: Money,
-    pub row_count: usize,
-}
-
-/// Extended SAP `EKBE` history row separating PO document currency (`WRBTR`/`WAERS`) from optional
-/// company-code local currency (`DMBTR`/`HWAER`), preserving [`EkbeHistoryRow`] fields unchanged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EkbeHistoryRowV2 {
-    pub po_number: String,
-    pub po_line: String,
-    pub doc_number: String,
-    pub doc_year: u16,
-    pub doc_item: String,
-    pub vgabe: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bwart: Option<String>,
-    #[serde(default = "default_shkzg_s")]
-    pub shkzg: String,
-    pub posting_date: NaiveDate,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub qty: Decimal,
     /// Document currency amount (`EKBE.WRBTR`) in `doc_currency` (`EKKO.WAERS`).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "rust_decimal::serde::str_option")]
     pub doc_amount: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc_currency: Option<Currency>,
+    /// Optional `TCURX.CURRDEC` decimal override for `doc_amount` (e.g. `Some(0)` for raw HANA `JPY` `÷100`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc_tcurx_currdec: Option<u8>,
     /// Local company-code currency amount (`EKBE.DMBTR`) in `local_currency` (`T001.WAERS` / `HWAER`).
@@ -154,30 +100,7 @@ pub struct EkbeHistoryRowV2 {
     pub local_tcurx_currdec: Option<u8>,
 }
 
-impl From<EkbeHistoryRow> for EkbeHistoryRowV2 {
-    fn from(r: EkbeHistoryRow) -> Self {
-        Self {
-            po_number: r.po_number,
-            po_line: r.po_line,
-            doc_number: r.doc_number,
-            doc_year: r.doc_year,
-            doc_item: r.doc_item,
-            vgabe: r.vgabe,
-            bwart: r.bwart,
-            shkzg: r.shkzg,
-            posting_date: r.posting_date,
-            qty: r.qty,
-            doc_amount: Some(r.raw_amount),
-            doc_currency: Some(r.currency),
-            doc_tcurx_currdec: r.tcurx_currdec,
-            local_amount: None,
-            local_currency: None,
-            local_tcurx_currdec: None,
-        }
-    }
-}
-
-impl EkbeHistoryRowV2 {
+impl EkbeHistoryRow {
     pub fn classify(&self) -> EkbeEventKind {
         match self.vgabe.trim() {
             "1" => match self.bwart.as_deref().map(str::trim) {
@@ -269,34 +192,16 @@ pub struct PoExecutionState {
     pub mixed_currency_rows: usize,
 }
 
-/// Reconciles SAP `EKBE` purchase order history rows into exact `net_received`, `open_gr`,
-/// `invoiced_qty`, `invoiced_value`, and `TCURX`-scaled `gr_ir_imbalance` state.
-///
-/// Mixed PO document currency (`WAERS`) vs company-code local currency (`HWAER` / `DMBTR`) rows
-/// are reconciled consistently in PO document currency without failing with `CurrencyMismatch`,
-/// preserving the original local-currency amounts in `local_currency_summary` and
-/// `EkbeTimelineEntry::local_signed_amount`.
+/// Multi-currency SAP `EKBE` reconciler separating PO document currency (`WRBTR`/`WAERS`) from
+/// company-code local currency (`DMBTR`/`HWAER`). Compares consistently in PO document currency
+/// when `doc_amount` matches `WAERS`, falling back to `qty * unit_price` if a row only supplies
+/// a different local currency, and reports the companion local-currency summary.
 pub fn reconcile_ekbe_history(
     po_number: impl Into<String>,
     po_line: impl Into<String>,
     ordered_qty: Decimal,
     unit_price: Money,
     rows: &[EkbeHistoryRow],
-) -> ErpResult<PoExecutionState> {
-    let v2_rows: Vec<EkbeHistoryRowV2> = rows.iter().cloned().map(EkbeHistoryRowV2::from).collect();
-    reconcile_ekbe_history_v2(po_number, po_line, ordered_qty, unit_price, &v2_rows)
-}
-
-/// Multi-currency SAP `EKBE` reconciler separating PO document currency (`WRBTR`/`WAERS`) from
-/// company-code local currency (`DMBTR`/`HWAER`). Compares consistently in PO document currency
-/// when `doc_amount` matches `WAERS`, falling back to `qty * unit_price` if a row only supplies
-/// a different local currency, and reports the companion local-currency summary.
-pub fn reconcile_ekbe_history_v2(
-    po_number: impl Into<String>,
-    po_line: impl Into<String>,
-    ordered_qty: Decimal,
-    unit_price: Money,
-    rows: &[EkbeHistoryRowV2],
 ) -> ErpResult<PoExecutionState> {
     if ordered_qty < Decimal::ZERO {
         return Err(ErpError::Validation(format!(
@@ -321,7 +226,7 @@ pub fn reconcile_ekbe_history_v2(
     let mut local_invoiced_val = Decimal::ZERO;
     let mut local_row_count: usize = 0;
 
-    let mut sorted_rows: Vec<&EkbeHistoryRowV2> = rows.iter().collect();
+    let mut sorted_rows: Vec<&EkbeHistoryRow> = rows.iter().collect();
     sorted_rows.sort_by(|a, b| {
         a.posting_date
             .cmp(&b.posting_date)
@@ -352,9 +257,9 @@ pub fn reconcile_ekbe_history_v2(
                     (scaled_doc, local_pair)
                 }
                 (Some(da), Some(dc), la, lc) => {
-                    // Row supplied a currency differing from PO WAERS (e.g. DMBTR/HWAER passed
-                    // via v1 EkbeHistoryRow): preserve it as local currency and value the PO
-                    // document currency leg consistently at `qty * unit_price` in WAERS!
+                    // Row supplied a currency differing from PO WAERS (e.g. DMBTR/HWAER placed
+                    // in doc_amount): preserve it as local currency and value the PO document
+                    // currency leg consistently at `qty * unit_price` in WAERS.
                     mixed_currency_rows += 1;
                     let local_pair = match (la, lc) {
                         (Some(a), Some(c)) => {
@@ -968,9 +873,12 @@ mod tests {
                 shkzg: "S".into(),
                 posting_date: d(2026, 3, 10),
                 qty: dec("10"),
-                raw_amount: dec("1000.00"),
-                currency: Currency::USD,
-                tcurx_currdec: None,
+                doc_amount: Some(dec("1000.00")),
+                doc_currency: Some(Currency::USD),
+                doc_tcurx_currdec: None,
+                local_amount: None,
+                local_currency: None,
+                local_tcurx_currdec: None,
             },
             EkbeHistoryRow {
                 po_number: "4500000101".into(),
@@ -983,9 +891,12 @@ mod tests {
                 shkzg: "S".into(),
                 posting_date: d(2026, 3, 12),
                 qty: dec("10"),
-                raw_amount: dec("920.00"),
-                currency: Currency::EUR,
-                tcurx_currdec: None,
+                doc_amount: Some(dec("920.00")),
+                doc_currency: Some(Currency::EUR),
+                doc_tcurx_currdec: None,
+                local_amount: None,
+                local_currency: None,
+                local_tcurx_currdec: None,
             },
         ];
 
@@ -1008,9 +919,9 @@ mod tests {
         assert_eq!(local.invoiced_value.amount, dec("920.00"));
         assert_eq!(state.timeline[1].local_signed_amount, Some(Money::new(dec("920.00"), Currency::EUR)));
 
-        // V2 with explicit WRBTR (USD) + DMBTR (EUR) on BOTH rows
-        let v2_rows = vec![
-            EkbeHistoryRowV2 {
+        // Explicit WRBTR (USD) + DMBTR (EUR) on both rows
+        let dual_ccy_rows = vec![
+            EkbeHistoryRow {
                 po_number: "4500000101".into(),
                 po_line: "00010".into(),
                 doc_number: "5000000010".into(),
@@ -1028,7 +939,7 @@ mod tests {
                 local_currency: Some(Currency::EUR),
                 local_tcurx_currdec: None,
             },
-            EkbeHistoryRowV2 {
+            EkbeHistoryRow {
                 po_number: "4500000101".into(),
                 po_line: "00010".into(),
                 doc_number: "5105600022".into(),
@@ -1047,17 +958,17 @@ mod tests {
                 local_tcurx_currdec: None,
             },
         ];
-        let v2 = reconcile_ekbe_history_v2(
+        let dual = reconcile_ekbe_history(
             "4500000101",
             "00010",
             dec("10"),
             Money::new(dec("100.00"), Currency::USD),
-            &v2_rows,
+            &dual_ccy_rows,
         )
         .unwrap();
-        assert_eq!(v2.gr_ir_imbalance_value.amount, dec("50.00"));
+        assert_eq!(dual.gr_ir_imbalance_value.amount, dec("50.00"));
         assert_eq!(
-            v2.local_currency_summary.unwrap().gr_ir_imbalance_value.amount,
+            dual.local_currency_summary.unwrap().gr_ir_imbalance_value.amount,
             dec("46.00")
         );
     }

@@ -4,7 +4,7 @@
 Pure Python 3 standard library only — zero third-party packages and zero LLM keys.
 
 Safety and architectural invariants:
-  - Polls ``GET /api/v2/tenants/<tenant>/proposals?area=engineering&status=draft``
+  - Polls ``GET /api/tenants/<tenant>/proposals?area=engineering&status=draft``
     via the authenticated ``ProposalBus`` HTTP API (stdlib ``urllib.request``).
   - Parses only bounded foot-thickness requests (``FOOT_T`` in ``[2.0, 12.0]`` mm)
     and safely declines out-of-scope or out-of-bounds prompts without mutating
@@ -18,7 +18,7 @@ Safety and architectural invariants:
     ``slice.status = "unmeasured"`` if BambuStudio is absent.
   - Measures real Fit, Slice, and Cost evidence via ``bomcad --no-daemon --json``
     against the isolated temp workspace vs baseline ``<project>``.
-  - Stages a verified ``eco_proposal`` through ``POST /api/v2/tenants/<tenant>/proposals``
+  - Stages a verified ``eco_proposal`` through ``POST /api/tenants/<tenant>/proposals``
     using a read-only ``Role::Agent`` bearer token (human approval remains required).
   - Never modifies any operator source file in the project workspace
     (verified by before/after SHA-256 checksums of all non-``.bomcad/`` files).
@@ -72,7 +72,7 @@ AFFECTED_FILES = [
     "docs/assembly.pdf",
 ]
 
-# Authoritative schema allowlists matching the unified ProposalBus (`POST /api/v2/tenants/{tenant}/proposals`).
+# Authoritative schema allowlists matching the unified ProposalBus (`POST /api/tenants/{tenant}/proposals`).
 PROPOSAL_KEYS = frozenset(
     {"agent_name", "summary", "rationale", "affected_files", "fit", "slice", "cost"}
 )
@@ -888,7 +888,7 @@ def _proposal_bus_request(
     body: dict[str, Any] | None = None,
     timeout_seconds: int = 30,
 ) -> dict[str, Any]:
-    """Call the unified Bomcad v2 ProposalBus HTTP API via stdlib ``urllib.request``."""
+    """Call the unified Bomcad ProposalBus HTTP API via stdlib ``urllib.request``."""
     base = api_url.rstrip("/")
     tenant_seg = urllib.parse.quote(tenant, safe="")
     url = f"{base}/api/tenants/{tenant_seg}{path_suffix}"
@@ -1116,7 +1116,7 @@ def evaluate_and_propose_request(
             encoding="utf-8",
         )
 
-        # 6. Stage verified engineering proposal via unified ProposalBus `/api/v2/tenants/{tenant}/proposals`.
+        # 6. Stage verified engineering proposal via unified ProposalBus `/api/tenants/{tenant}/proposals`.
         bus_call = http_fn or _proposal_bus_request
         propose_reply = bus_call(
             api_url,
@@ -1173,7 +1173,7 @@ def poll_pending_requests(
     part_id: str = DEFAULT_PART_ID,
     http_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Query pending engineering draft proposals via ``GET /api/v2/tenants/{tenant}/proposals``."""
+    """Query pending engineering draft proposals via ``GET /api/tenants/{tenant}/proposals``."""
     bus_call = http_fn or _proposal_bus_request
     reply = bus_call(
         api_url,
@@ -1264,7 +1264,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Bounded offline reference agent worker for Pump Mount bracket (PM-0003) "
-            "staging verified proposals via ProposalBus /api/v2/tenants/{tenant}/proposals."
+            "staging verified proposals via ProposalBus /api/tenants/{tenant}/proposals."
         )
     )
     parser.add_argument(
@@ -1280,12 +1280,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--api-url",
         default=os.environ.get("BOMCAD_API_URL", "http://127.0.0.1:3480"),
-        help="Bomcad v2 HTTP server origin (default: $BOMCAD_API_URL or http://127.0.0.1:3480).",
+        help="Bomcad HTTP server origin (default: $BOMCAD_API_URL or http://127.0.0.1:3480).",
     )
     parser.add_argument(
         "--tenant",
         default=os.environ.get("BOMCAD_TENANT", "default"),
-        help="Target tenant slug on /api/v2/tenants/{tenant}/proposals.",
+        help="Target tenant slug on /api/tenants/{tenant}/proposals.",
     )
     parser.add_argument(
         "--token",

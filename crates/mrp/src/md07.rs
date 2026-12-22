@@ -460,36 +460,36 @@ mod tests {
     use rust_decimal::Decimal;
 
     use super::*;
-    use crate::engine::run_mrp_v2;
-    use crate::model::{DemandSource, IndependentDemand, MakeOrBuyV2, MrpPartV2, MrpV2Input};
+    use crate::engine::run_mrp;
+    use crate::model::{DemandSource, IndependentDemand, MakeOrBuy, MrpInput, MrpPart};
 
     #[test]
     fn md07_separates_stock_transfers_from_purchase_requisitions() {
         let cal = BusinessCalendar::standard_mon_fri("GLOBAL");
         let planning_date = NaiveDate::from_ymd_opt(2027, 2, 1).unwrap();
 
-        let mut input = MrpV2Input::new(planning_date, cal)
-            .with_part(MrpPartV2::new(
+        let mut input = MrpInput::new(planning_date, cal)
+            .with_part(MrpPart::new(
                 "TRANSFER-PART",
                 "P200",
-                MakeOrBuyV2::Transfer {
+                MakeOrBuy::Transfer {
                     source_plant: PlantId::new("P100"),
                     transit_days: 3,
                 },
                 3,
                 Decimal::from(25),
             ))
-            .with_part(MrpPartV2::new(
+            .with_part(MrpPart::new(
                 "TRANSFER-PART",
                 "P100",
-                MakeOrBuyV2::Make,
+                MakeOrBuy::Make,
                 4,
                 Decimal::from(25),
             ))
-            .with_part(MrpPartV2::new(
+            .with_part(MrpPart::new(
                 "BUY-PART",
                 "P200",
-                MakeOrBuyV2::Buy,
+                MakeOrBuy::Buy,
                 2,
                 Decimal::from(15),
             ))
@@ -516,7 +516,7 @@ mod tests {
             },
         ];
 
-        let out = run_mrp_v2(&input).expect("run mrp");
+        let out = run_mrp(&input).expect("run mrp");
         let cockpit = build_md07_cockpit(&out, None, None);
 
         let transfer_row = cockpit

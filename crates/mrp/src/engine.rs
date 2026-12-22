@@ -9,8 +9,8 @@ use crate::allocation::split_qty_by_weights;
 use crate::bom::{MultiPlantBom, MultiPlantDagEdge, MultiPlantEdgeKind};
 use crate::model::{
     BatchExpiryExclusion, ByProductPlannedReceipt, DemandSource, DiscontinuationTransfer,
-    ForecastConsumption, LotSizingPolicy, LotSizingRule, MakeOrBuyV2, Md04ElementKind, Md04List,
-    Md04Row, MrpException, MrpExceptionKind, MrpInput, MrpOutput, MrpPartV2, MrpType, MrpV2Input,
+    ForecastConsumption, LotSizingPolicy, LotSizingRule, MakeOrBuy, Md04ElementKind, Md04List,
+    Md04Row, MrpException, MrpExceptionKind, MrpInput, MrpOutput, MrpPart, MrpType,
     PeggingLink, PlannedOrder, PlannedOrderKind, PlanningSegment, PlanningStrategy, PlantPartKey,
     RescheduledReceipt, RootPegChain, ScheduledReceipt, SubcontractPlannedOrder, SupplyPeggingLink,
     SupplyRef, SupplySource,
@@ -547,18 +547,8 @@ pub fn trace_supply_to_root_demands(plan: &MrpOutput, doc_id: &str) -> Vec<RootP
     plan.trace_supply_to_root_demands(doc_id)
 }
 
-/// Executes full level-by-level time-phased multi-plant MRP (`MD04`) on a legacy [`MrpInput`].
-///
-/// Routes directly through the v2 multi-plant MRP II engine, delivering strict per-plant stock
-/// isolation, STO `SOBSL=40` propagation, discrete `FX` lot splitting, deterministic stable
-/// planned-order IDs, and iterative `OMDU` rescheduling with zero duplicate ordering.
+/// Executes full level-by-level time-phased multi-plant SAP PP MRP II on [`MrpInput`].
 pub fn run_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
-    let v2 = input.to_v2();
-    run_mrp_v2(&v2)
-}
-
-/// Executes full level-by-level time-phased multi-plant SAP PP MRP II on [`MrpV2Input`].
-pub fn run_mrp_v2(input: &MrpV2Input) -> ErpResult<MrpOutput> {
     let plan = compile_multiplant_plan(input)?;
     let mut pending_demands = plan.initial_demands.clone();
     let mut node_outcomes: Vec<NodePlanOutcome> = Vec::with_capacity(plan.bom.idx_to_node.len());
@@ -598,7 +588,7 @@ pub(crate) struct CompiledMrpPlan {
     pub rescheduling_horizon_days: u32,
     pub isolate_wbs_segments: bool,
     pub bom: MultiPlantBom,
-    pub part_map: BTreeMap<(PartId, PlantId), MrpPartV2>,
+    pub part_map: BTreeMap<(PartId, PlantId), MrpPart>,
     pub declared_plants_by_part: BTreeMap<PartId, Vec<PlantId>>,
     pub legacy_initial_stock: BTreeMap<PartId, Decimal>,
     pub plant_initial_stock: BTreeMap<(PartId, PlantId), Decimal>,
@@ -666,8 +656,8 @@ pub(crate) fn take_node_demands(
     out
 }
 
-pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledMrpPlan> {
-    let mut part_map: BTreeMap<(PartId, PlantId), MrpPartV2> = BTreeMap::new();
+pub(crate) fn compile_multiplant_plan(input: &MrpInput) -> ErpResult<CompiledMrpPlan> {
+    let mut part_map: BTreeMap<(PartId, PlantId), MrpPart> = BTreeMap::new();
     let mut declared_plants_by_part: BTreeMap<PartId, Vec<PlantId>> = BTreeMap::new();
     let mut known_plants: BTreeSet<PlantId> = BTreeSet::new();
 
@@ -993,7 +983,7 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
             // A receiving plant of an STO (`Transfer`) does NOT explode the BOM locally;
             // the supplying `source_plant` (`Make`) explodes the BOM!
             if let Some(p_master) = part_map.get(&parent_node) {
-                if matches!(p_master.make_or_buy, MakeOrBuyV2::Transfer { .. }) {
+                if matches!(p_master.make_or_buy, MakeOrBuy::Transfer { .. }) {
                     continue;
                 }
             }
@@ -1027,7 +1017,7 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
     // Add `SOBSL=40` cross-plant STO transfer edges into the combined BOM + STO DAG!
     let mut transfer_targets: BTreeMap<(PartId, PlantId), (PlantId, u32)> = BTreeMap::new();
     for ((part_id, dest_plant), p_master) in &part_map {
-        if let MakeOrBuyV2::Transfer {
+        if let MakeOrBuy::Transfer {
             source_plant,
             transit_days,
         } = &p_master.make_or_buy
@@ -1107,7 +1097,7 @@ pub(crate) fn compile_multiplant_plan(input: &MrpV2Input) -> ErpResult<CompiledM
         let arrival_days = part_map
             .get(&(part_id.clone(), dest_plant.clone()))
             .map(|p| match p.make_or_buy {
-                MakeOrBuyV2::Transfer { transit_days, .. } => i64::from(transit_days),
+                MakeOrBuy::Transfer { transit_days, .. } => i64::from(transit_days),
                 _ => 0,
             })
             .unwrap_or(0);
@@ -1320,13 +1310,13 @@ pub(crate) fn plan_node_at_level(
         .part_map
         .get(&(part_id.clone(), plant_id.clone()))
         .cloned()
-        .unwrap_or_else(|| MrpPartV2 {
+        .unwrap_or_else(|| MrpPart {
             part_id: part_id.clone(),
             plant: plant_id.clone(),
             lead_days: 0,
             safety_stock: Decimal::ZERO,
             lot_sizing: LotSizingRule::LotForLot,
-            make_or_buy: MakeOrBuyV2::Buy,
+            make_or_buy: MakeOrBuy::Buy,
             unit_cost: Decimal::ZERO,
             mrp_type: MrpType::Pd,
             mrp_controller: None,
@@ -1426,7 +1416,7 @@ fn plan_single_segment(
     plan: &CompiledMrpPlan,
     node_idx: u32,
     level: u32,
-    part: &MrpPartV2,
+    part: &MrpPart,
     key: &PlantPartKey,
     incoming_slots: Vec<DemandSlot>,
     outcome: &mut NodePlanOutcome,
@@ -2736,7 +2726,7 @@ fn plan_single_segment(
     //        - Supports live per-order date-effective BOM + `ALPGR`/`EWAHR` splits
     //        - Emits negative BOM edges (`qty_per < 0`) as `ByProduct531` planned supply receipts
     //        - Nets `SOBSL=30` vendor `O`-stock (`AtSubcontractor`) cleanly before component demand!
-    //    (b) `SOBSL=40` (`MakeOrBuyV2::Transfer { source_plant, transit_days }`): propagate STO demand!
+    //    (b) `SOBSL=40` (`MakeOrBuy::Transfer { source_plant, transit_days }`): propagate STO demand!
     let mut links_by_plo: BTreeMap<&str, Vec<&PeggingLink>> = BTreeMap::new();
     for l in &part_pegging {
         links_by_plo
@@ -2746,7 +2736,7 @@ fn plan_single_segment(
     }
 
     let explodes_bom =
-        matches!(part.make_or_buy, MakeOrBuyV2::Make) || part.subcontract_vendor.is_some();
+        matches!(part.make_or_buy, MakeOrBuy::Make) || part.subcontract_vendor.is_some();
     let live_de_edges = plan
         .date_effective_bom_by_parent
         .get(&(part.part_id.clone(), part.plant.clone()));
@@ -3242,7 +3232,7 @@ pub(crate) fn assemble_mrp_output(
 #[allow(clippy::too_many_arguments)]
 fn emit_planned_order_with_sourcing(
     plan: &CompiledMrpPlan,
-    part: &MrpPartV2,
+    part: &MrpPart,
     key: &PlantPartKey,
     level: u32,
     kind: &PlannedOrderKind,
@@ -3419,7 +3409,7 @@ fn emit_planned_order_with_sourcing(
 #[allow(clippy::too_many_arguments)]
 fn explode_live_date_effective_for_order(
     plan: &CompiledMrpPlan,
-    part: &MrpPartV2,
+    part: &MrpPart,
     key: &PlantPartKey,
     plo: &PlannedOrder,
     edges: &[DateEffectiveBomEdge],
@@ -3686,11 +3676,11 @@ fn explode_live_date_effective_for_order(
     Ok(())
 }
 
-fn planned_order_kind(mob: &MakeOrBuyV2) -> PlannedOrderKind {
+fn planned_order_kind(mob: &MakeOrBuy) -> PlannedOrderKind {
     match mob {
-        MakeOrBuyV2::Make => PlannedOrderKind::Make,
-        MakeOrBuyV2::Buy => PlannedOrderKind::Buy,
-        MakeOrBuyV2::Transfer { source_plant, .. } => PlannedOrderKind::Transfer {
+        MakeOrBuy::Make => PlannedOrderKind::Make,
+        MakeOrBuy::Buy => PlannedOrderKind::Buy,
+        MakeOrBuy::Transfer { source_plant, .. } => PlannedOrderKind::Transfer {
             source_plant: source_plant.clone(),
         },
     }
@@ -3861,7 +3851,7 @@ fn apply_strategy_40_consumption(
 /// masking redundant surplus receipts.
 #[allow(clippy::too_many_arguments)]
 fn analyze_defer_and_cancel(
-    part: &MrpPartV2,
+    part: &MrpPart,
     segment: &PlanningSegment,
     safety_stock: Decimal,
     initial_on_hand: Decimal,
@@ -4256,7 +4246,7 @@ fn compute_fifo_pegging(
 
 #[allow(clippy::too_many_arguments)]
 fn build_md04_list(
-    part: &MrpPartV2,
+    part: &MrpPart,
     segment: &PlanningSegment,
     llc: u32,
     planning_date: NaiveDate,
@@ -4393,7 +4383,7 @@ fn low_stock_words(projected: Decimal, safety: Decimal, date: NaiveDate) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{IndependentDemand, MakeOrBuy, MrpPart};
+    use crate::model::IndependentDemand;
 
     fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).expect("valid date")
@@ -4413,6 +4403,7 @@ mod tests {
                     lot_sizing: LotSizingRule::LotForLot,
                     make_or_buy: MakeOrBuy::Make,
                     unit_cost: Decimal::from(245),
+                    ..Default::default()
                 },
                 MrpPart {
                     part_id: PartId::new("PART-DEFER-OK"),
@@ -4422,6 +4413,7 @@ mod tests {
                     lot_sizing: LotSizingRule::LotForLot,
                     make_or_buy: MakeOrBuy::Buy,
                     unit_cost: Decimal::from(10),
+                    ..Default::default()
                 },
             ],
             bom_edges: Vec::new(),
@@ -4464,6 +4456,7 @@ mod tests {
                     qty: Decimal::from(10),
                 },
             ],
+            ..Default::default()
         };
 
         let out = run_mrp(&input).expect("run mrp");
@@ -4512,21 +4505,21 @@ mod tests {
             estimated_cost: Decimal::from(900),
         };
 
-        let mut input = MrpV2Input::new(planning_date, cal)
-            .with_part(MrpPartV2::new(
+        let mut input = MrpInput::new(planning_date, cal)
+            .with_part(MrpPart::new(
                 "MHC-BODY-01",
                 "P100",
-                MakeOrBuyV2::Transfer {
+                MakeOrBuy::Transfer {
                     source_plant: PlantId::new("P200"),
                     transit_days: 8,
                 },
                 8,
                 Decimal::from(100),
             ))
-            .with_part(MrpPartV2::new(
+            .with_part(MrpPart::new(
                 "MHC-BODY-01",
                 "P200",
-                MakeOrBuyV2::Buy,
+                MakeOrBuy::Buy,
                 5,
                 Decimal::from(100),
             ))
@@ -4540,7 +4533,7 @@ mod tests {
             qty: Decimal::from(9),
         }];
 
-        let out = run_mrp_v2(&input).expect("run mrp");
+        let out = run_mrp(&input).expect("run mrp");
         let p100_orders: Vec<&PlannedOrder> = out
             .planned_orders
             .iter()
@@ -4603,18 +4596,18 @@ mod tests {
             estimated_cost: Decimal::from(300),
         };
 
-        let mut input = MrpV2Input::new(planning_date, cal)
-            .with_part(MrpPartV2::new(
+        let mut input = MrpInput::new(planning_date, cal)
+            .with_part(MrpPart::new(
                 "PART-PARTIAL",
                 "P100",
-                MakeOrBuyV2::Buy,
+                MakeOrBuy::Buy,
                 5,
                 Decimal::from(50),
             ))
-            .with_part(MrpPartV2::new(
+            .with_part(MrpPart::new(
                 "PART-SLACK",
                 "P100",
-                MakeOrBuyV2::Buy,
+                MakeOrBuy::Buy,
                 5,
                 Decimal::from(50),
             ))
@@ -4638,7 +4631,7 @@ mod tests {
             },
         ];
 
-        let out = run_mrp_v2(&input).expect("run mrp");
+        let out = run_mrp(&input).expect("run mrp");
 
         let partial_orders: Vec<&PlannedOrder> = out
             .planned_orders
@@ -4686,11 +4679,11 @@ mod tests {
             estimated_cost: Decimal::from(500),
         };
 
-        let mut input = MrpV2Input::new(planning_date, cal)
-            .with_part(MrpPartV2::new(
+        let mut input = MrpInput::new(planning_date, cal)
+            .with_part(MrpPart::new(
                 "SHAFT-LOCKED",
                 "P100",
-                MakeOrBuyV2::Buy,
+                MakeOrBuy::Buy,
                 7,
                 Decimal::from(50),
             ))
@@ -4704,7 +4697,7 @@ mod tests {
             qty: Decimal::from(10),
         }];
 
-        let out = run_mrp_v2(&input).expect("run mrp");
+        let out = run_mrp(&input).expect("run mrp");
 
         let orders: Vec<&PlannedOrder> = out
             .planned_orders
@@ -4767,11 +4760,11 @@ mod tests {
             estimated_cost: Decimal::from(400),
         };
 
-        let mut input = MrpV2Input::new(planning_date, cal)
-            .with_part(MrpPartV2::new(
+        let mut input = MrpInput::new(planning_date, cal)
+            .with_part(MrpPart::new(
                 "ROTOR-EXP",
                 "P100",
-                MakeOrBuyV2::Buy,
+                MakeOrBuy::Buy,
                 5,
                 Decimal::from(50),
             ))
@@ -4785,7 +4778,7 @@ mod tests {
             qty: Decimal::from(8),
         }];
 
-        let out = run_mrp_v2(&input).expect("run mrp");
+        let out = run_mrp(&input).expect("run mrp");
 
         let orders: Vec<&PlannedOrder> = out
             .planned_orders
@@ -4817,13 +4810,13 @@ mod tests {
         let cal = BusinessCalendar::standard_mon_fri("STD");
         let planning_date = ymd(2026, 12, 14);
 
-        let mut input = MrpV2Input::new(planning_date, cal)
+        let mut input = MrpInput::new(planning_date, cal)
             .with_part(
-                MrpPartV2::new("SPOOL-LATE", "P100", MakeOrBuyV2::Buy, 7, Decimal::from(92))
+                MrpPart::new("SPOOL-LATE", "P100", MakeOrBuy::Buy, 7, Decimal::from(92))
                     .with_safety_stock(Decimal::from(15)),
             )
             .with_part(
-                MrpPartV2::new("SPOOL-ONTIME", "P100", MakeOrBuyV2::Buy, 2, Decimal::from(92))
+                MrpPart::new("SPOOL-ONTIME", "P100", MakeOrBuy::Buy, 2, Decimal::from(92))
                     .with_safety_stock(Decimal::from(15)),
             )
             .with_plant_stock("SPOOL-LATE", "P100", Decimal::from(18))
@@ -4850,7 +4843,7 @@ mod tests {
             },
         ];
 
-        let out = run_mrp_v2(&input).expect("run mrp");
+        let out = run_mrp(&input).expect("run mrp");
 
         let late_plo = out
             .planned_orders

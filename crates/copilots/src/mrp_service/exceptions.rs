@@ -14,7 +14,7 @@ use bomcad_master::{
     PurchaseOrderStatus, SpecialProcurement, WorkOrderRecord,
     WorkOrderStatus as MasterWorkOrderStatus, has_master_schema,
 };
-use bomcad_mrp::{MrpException, MrpExceptionKind, MrpOutput, PlannedOrderKind, run_mrp_v2};
+use bomcad_mrp::{MrpException, MrpExceptionKind, MrpOutput, PlannedOrderKind, run_mrp};
 use bomcad_ops::{OpsEngine, WorkOrderId};
 use bomcad_platform_db::{MrpExceptionTriageRow, TenantDb};
 use bomcad_procure::{PoStatus, PurchaseOrder};
@@ -361,7 +361,7 @@ fn load_live_mrp<'a>(
 ) -> MrpResult<&'a (HydratedTenantMrp, MrpOutput)> {
     if cache.is_none() {
         let hydrated = hydrate_live_tenant_mrp(db, company, None, planning_date, None)?;
-        let out = run_mrp_v2(&hydrated.mrp_input)?;
+        let out = run_mrp(&hydrated.mrp_input)?;
         *cache = Some((hydrated, out));
     }
     Ok(cache.as_ref().expect("populated above"))

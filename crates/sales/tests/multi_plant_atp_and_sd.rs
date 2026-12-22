@@ -401,6 +401,7 @@ fn global_stockout_computes_finite_capacity_ctp_make_to_order_with_outage_and_bo
             lot_sizing: LotSizingRule::LotForLot,
             make_or_buy: MakeOrBuy::Make,
             unit_cost: dec("4200"),
+            ..Default::default()
         },
         MrpPart {
             part_id: drum.clone(),
@@ -410,6 +411,7 @@ fn global_stockout_computes_finite_capacity_ctp_make_to_order_with_outage_and_bo
             lot_sizing: LotSizingRule::LotForLot,
             make_or_buy: MakeOrBuy::Buy,
             unit_cost: dec("900"),
+            ..Default::default()
         },
         MrpPart {
             part_id: motor.clone(),
@@ -419,6 +421,7 @@ fn global_stockout_computes_finite_capacity_ctp_make_to_order_with_outage_and_bo
             lot_sizing: LotSizingRule::LotForLot,
             make_or_buy: MakeOrBuy::Buy,
             unit_cost: dec("1800"),
+            ..Default::default()
         },
     ];
     let us_bom = vec![
@@ -967,6 +970,7 @@ fn sales_validation_guards_expired_quote_serial_mismatch_and_split_stock_plus_ct
                     lot_sizing: LotSizingRule::LotForLot,
                     make_or_buy: MakeOrBuy::Make,
                     unit_cost: dec("300"),
+                    ..Default::default()
                 }],
                 vec![],
                 Some(aps),

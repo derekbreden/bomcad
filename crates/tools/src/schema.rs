@@ -1497,7 +1497,7 @@ pub(crate) fn cnc_mrp_hana_tools() -> Vec<Tool> {
         // 4. quote_matrix_evaluate
         Tool::new(
             "quote_matrix_evaluate",
-            "Evaluate a multi-quantity CNC job-shop RFQ pricing matrix (`JobQuoteCostModelV2`) across mutually \
+            "Evaluate a multi-quantity CNC job-shop RFQ pricing matrix (`JobQuoteCostModel`) across mutually \
              exclusive quantity tiers (never summed): amortizes setup + CAM/FAI NRE, prices attended vs lights-out \
              spindle hours, carbide tooling wear, primary + multi-step outside-processing min-lot floors, material \
              scrap factor, and target gross margin. \
@@ -1570,7 +1570,7 @@ pub(crate) fn cnc_mrp_hana_tools() -> Vec<Tool> {
         // 8. mrp_md04
         Tool::new(
             "mrp_md04",
-            "Run live SAP-grade multi-plant MRP II (`run_mrp_v2`) directly over `TenantDb` (`MasterStore`, \
+            "Run live SAP-grade multi-plant MRP II (`run_mrp`) directly over `TenantDb` (`MasterStore`, \
              `StockLedger` with Q/E/O/InTransit isolation, batch FEFO `vfdat`, open POs/PRs/STOs/WOs/RESB/SOs/PIRs, \
              EORD source lists, EQUK quota arrangements, and firmed PLOs) and return paginated `MD04` \
              Stock/Requirements lists, planned orders, and OMDU exceptions. \

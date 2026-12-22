@@ -13,7 +13,7 @@ use bomcad_master::{
     WorkOrderComponentRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
     check_item_mmsta_block_db, has_master_schema,
 };
-use bomcad_mrp::{MrpOutput, PlannedOrderKind, PlanningSegment, run_mrp_v2};
+use bomcad_mrp::{MrpOutput, PlannedOrderKind, PlanningSegment, run_mrp};
 use bomcad_ops::service::OpsServiceError;
 use bomcad_ops::service::transfers::{plant_stock_report, save_transfer};
 use bomcad_ops::service::work_orders::evaluate_work_order_availability;
@@ -1049,7 +1049,7 @@ pub fn convert_planned_order(
     let planning_date = parse_planning_date(req.planning_date.as_deref())?;
     let hydrated =
         hydrate_live_tenant_mrp(db, &company, req.plant.as_deref(), planning_date, None)?;
-    let live_out = run_mrp_v2(&hydrated.mrp_input)?;
+    let live_out = run_mrp(&hydrated.mrp_input)?;
 
     let outcome = convert_single_planned_order(
         db,
@@ -1099,7 +1099,7 @@ fn hydrate_live_planned_order_record(
     planned_order_id: &str,
 ) -> MrpResult<PlannedOrderRecord> {
     let hydrated = hydrate_live_tenant_mrp(db, company, plant, planning_date, None)?;
-    let live_out = run_mrp_v2(&hydrated.mrp_input)?;
+    let live_out = run_mrp(&hydrated.mrp_input)?;
     let plo = live_out
         .planned_orders
         .iter()
@@ -1454,7 +1454,7 @@ pub fn batch_convert_planned_orders(
     let planning_date = parse_planning_date(req.planning_date.as_deref())?;
     let hydrated =
         hydrate_live_tenant_mrp(db, &company, req.plant.as_deref(), planning_date, None)?;
-    let live_out = run_mrp_v2(&hydrated.mrp_input)?;
+    let live_out = run_mrp(&hydrated.mrp_input)?;
 
     let mut converted: Vec<Value> = Vec::with_capacity(req.conversions.len());
     let mut errors: Vec<Value> = Vec::new();

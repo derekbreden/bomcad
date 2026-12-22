@@ -87,7 +87,10 @@ pub struct BooksBill {
     pub lines: Vec<BillLineInput>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Vendor bill request supporting either a single `offset_account` or
+/// multi-line `lines: Vec<BillLineInput>` (with optional per-line `dimensions`) under one vendor
+/// invoice number, plus automatic `2110` GR/IR -> `5100` PPV variance sweep on receipt match.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RecordBillRequest {
     pub bill_id: String,
     pub date: NaiveDate,
@@ -105,35 +108,6 @@ pub struct RecordBillRequest {
     /// Optional offset account (defaults to `2110` GR/IR when `receipt_id` is set, else resolved
     /// semantically from the active tenant's CoA by profile/role — e.g. `6280` Farm Supplies on
     /// `ag_farm`, never SMB code `6320` Commodity Checkoff Fees).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offset_account: Option<String>,
-    #[serde(default)]
-    pub description: String,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub amount: Decimal,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attachment_id: Option<String>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// Vendor bill request supporting either a single `offset_account` or
-/// multi-line `lines: Vec<BillLineInput>` (with optional per-line `dimensions`) under one vendor
-/// invoice number, plus automatic `2110` GR/IR -> `5100` PPV variance sweep on receipt match.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordBillV2Request {
-    pub bill_id: String,
-    pub date: NaiveDate,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub due_date: Option<NaiveDate>,
-    #[serde(default = "default_vendor_id")]
-    pub vendor_id: String,
-    #[serde(default = "default_vendor_name")]
-    pub vendor_name: String,
-    #[serde(default)]
-    pub printed_reference: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receipt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset_account: Option<String>,
     #[serde(default)]
@@ -162,34 +136,10 @@ pub struct RecordBillV2Request {
     pub sign_off: ActionSignOff,
 }
 
-impl From<RecordBillRequest> for RecordBillV2Request {
-    fn from(r: RecordBillRequest) -> Self {
-        Self {
-            bill_id: r.bill_id,
-            date: r.date,
-            due_date: r.due_date,
-            vendor_id: r.vendor_id,
-            vendor_name: r.vendor_name,
-            printed_reference: r.printed_reference,
-            receipt_id: r.receipt_id,
-            offset_account: r.offset_account,
-            description: r.description,
-            amount: Some(r.amount),
-            currency: None,
-            fx_rate_to_functional: None,
-            lines: Vec::new(),
-            dimensions: None,
-            final_receipt_match: false,
-            attachment_id: r.attachment_id,
-            sign_off: r.sign_off,
-        }
-    }
-}
-
 #[derive(Deserialize)]
 pub(crate) struct VendorBillSubmission {
     #[serde(flatten)]
-    bill: RecordBillV2Request,
+    bill: RecordBillRequest,
     original_invoice: Option<OriginalInvoiceUpload>,
 }
 
@@ -268,29 +218,12 @@ fn invoice_media_type(bytes: &[u8]) -> Option<&'static str> {
     Some(media_type)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Bill payment request optionally linking a check-register entry (`books.check_written`)
+/// when `issue_check == true` or `payment_method == Some("check")`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PayBillRequest {
     pub payment_id: String,
     /// Either `internal_bill_id` or `bill_id` (if unambiguous).
-    pub bill_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vendor_id: Option<String>,
-    pub date: NaiveDate,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub amount: Decimal,
-    /// Paying account (`1100` Checking, `2050` Business Credit Card, or any custom Bank/Card account).
-    pub pay_from_account: String,
-    #[serde(default)]
-    pub reference: String,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// Extended v2 bill payment request optionally linking a check-register entry (`books.check_written`)
-/// when `issue_check == true` or `payment_method == Some("check")`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PayBillV2Request {
-    pub payment_id: String,
     pub bill_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor_id: Option<String>,
@@ -305,6 +238,7 @@ pub struct PayBillV2Request {
         deserialize_with = "de_opt_decimal_flex"
     )]
     pub fx_rate_to_functional: Option<Decimal>,
+    /// Paying account (`1100` Checking, `2050` Business Credit Card, or any custom Bank/Card account).
     pub pay_from_account: String,
     #[serde(default)]
     pub reference: String,
@@ -318,26 +252,6 @@ pub struct PayBillV2Request {
     pub check_number: Option<String>,
     #[serde(default)]
     pub sign_off: ActionSignOff,
-}
-
-impl From<PayBillRequest> for PayBillV2Request {
-    fn from(r: PayBillRequest) -> Self {
-        Self {
-            payment_id: r.payment_id,
-            bill_id: r.bill_id,
-            vendor_id: r.vendor_id,
-            date: r.date,
-            amount: r.amount,
-            currency: None,
-            fx_rate_to_functional: None,
-            pay_from_account: r.pay_from_account,
-            reference: r.reference,
-            payment_method: None,
-            issue_check: false,
-            check_number: None,
-            sign_off: r.sign_off,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -509,9 +423,9 @@ pub(crate) fn resolve_default_bill_expense_account(
 /// ONE vendor invoice number. Idempotent by `(vendor_id, bill_id)`.
 pub fn record_vendor_bill(
     ws: &BooksWorkspace,
-    req: impl Into<RecordBillV2Request>,
+    req: RecordBillRequest,
 ) -> ErpResult<BooksBill> {
-    submit_vendor_bill(ws, req.into(), None)
+    submit_vendor_bill(ws, req, None)
 }
 
 pub(crate) fn record_vendor_bill_submission(
@@ -523,7 +437,7 @@ pub(crate) fn record_vendor_bill_submission(
 
 fn submit_vendor_bill(
     ws: &BooksWorkspace,
-    req: RecordBillV2Request,
+    req: RecordBillRequest,
     upload: Option<OriginalInvoiceUpload>,
 ) -> ErpResult<BooksBill> {
     let actor = req
@@ -553,7 +467,7 @@ fn submit_vendor_bill(
 
 fn prepare_vendor_bill(
     ws: &BooksWorkspace,
-    req: &RecordBillV2Request,
+    req: &RecordBillRequest,
     actor: &Actor,
     original: Option<&OriginalInvoice>,
 ) -> ErpResult<(BooksBill, Vec<EventEnvelope>)> {
@@ -1185,15 +1099,14 @@ fn settle_receipt(
 /// optionally recording a linked Check Register entry. Idempotent by `payment_id`.
 pub fn pay_vendor_bill(
     ws: &BooksWorkspace,
-    req: impl Into<PayBillV2Request>,
+    req: PayBillRequest,
 ) -> ErpResult<SubledgerSettlementPosting> {
-    let req: PayBillV2Request = req.into();
     ws.post_events(|| prepare_bill_payment(ws, &req))
 }
 
 fn prepare_bill_payment(
     ws: &BooksWorkspace,
-    req: &PayBillV2Request,
+    req: &PayBillRequest,
 ) -> ErpResult<(SubledgerSettlementPosting, Vec<EventEnvelope>)> {
     let actor = req
         .sign_off

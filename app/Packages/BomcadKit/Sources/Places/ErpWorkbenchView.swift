@@ -121,7 +121,7 @@ public final class ErpWorkbenchModel {
     public var section: ErpSection = .overview
     public var selectedTenantSlug: String?
     public private(set) var tenants: [OperationsTenantSummary] = []
-    public private(set) var v2Healthy = false
+    public private(set) var apiHealthy = false
     public private(set) var statusError: String?
     public var reloadToken = 0
 
@@ -180,7 +180,7 @@ public final class ErpWorkbenchModel {
                     "path": .string("/api/status"),
                 ]
             )
-            v2Healthy = health.status == 200
+            apiHealthy = health.status == 200
             let list: BridgeReply = try await requests.call(
                 "api.request",
                 [
@@ -200,7 +200,7 @@ public final class ErpWorkbenchModel {
                 }
             }
         } catch {
-            v2Healthy = false
+            apiHealthy = false
             statusError = String(describing: error)
         }
     }
@@ -269,7 +269,7 @@ public struct OperationsInspector: View {
                     .textSelection(.enabled)
                 Divider()
                 LabeledContent("Transport", value: "In-process /api")
-                LabeledContent("Status", value: model.v2Healthy ? "Connected" : "Checking…")
+                LabeledContent("Status", value: model.apiHealthy ? "Connected" : "Checking…")
                 if let error = model.statusError {
                     Text(error)
                         .font(.callout)

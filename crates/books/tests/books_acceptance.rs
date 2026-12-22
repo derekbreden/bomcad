@@ -109,6 +109,7 @@ fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors
             name: "Treasury Reserve".into(),
             account_type: AccountType::Asset,
             role: AccountRole::Bank,
+            parent_code: None,
             tax_line_hint: None,
             sign_off: owner(),
         },
@@ -121,6 +122,7 @@ fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors
             name: "Workshop Rent".into(),
             account_type: AccountType::Expense,
             role: AccountRole::Expense,
+            parent_code: None,
             tax_line_hint: Some("Rent".into()),
             sign_off: owner(),
         },
@@ -178,9 +180,10 @@ fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors
             receipt_id: None,
             offset_account: Some("6450".into()),
             description: "June Rent A".into(),
-            amount: dec("500.00"),
+            amount: Some(dec("500.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -196,9 +199,10 @@ fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors
             receipt_id: None,
             offset_account: Some("6450".into()),
             description: "June Rent B".into(),
-            amount: dec("600.00"),
+            amount: Some(dec("600.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -221,6 +225,7 @@ fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors
             pay_from_account: "1100".into(),
             reference: "Wire A".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -265,10 +270,12 @@ fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors
                 quantity: dec("10"),
                 unit_price: dec("100.00"),
                 is_service: true,
+                ..Default::default()
             }],
             tax_amount: Some(dec("0.00")),
             tax_note: "Exempt B2B service".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -331,6 +338,7 @@ fn custom_accounts_multi_bank_transfers_partials_credits_overdue_and_two_vendors
             deposit_account: "1100".into(),
             reference: "Partial deposit".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -656,6 +664,7 @@ Total: $107.00
             exemption_certificate_id: None,
             buyer_tax_id: None,
             custom_rate_table_csv: None,
+            item_category: None,
         },
     )
     .unwrap();
@@ -676,6 +685,7 @@ Total: $107.00
             exemption_certificate_id: None,
             buyer_tax_id: None,
             custom_rate_table_csv: None,
+            item_category: None,
         },
     )
     .unwrap();
@@ -695,9 +705,11 @@ Total: $107.00
             employer_taxes: dec("306.00"),
             employee_withholdings: dec("900.00"),
             net_pay: dec("3100.00"),
+            ..Default::default()
         }],
         tax_remittance_date: Some(d(2026, 6, 16)),
         sign_off: owner(),
+        ..Default::default()
     };
     let pr1 = import_payroll_register(&ws, pr_req.clone()).unwrap();
     assert!(!pr1.idempotent_replay);
@@ -775,9 +787,10 @@ fn payment_and_collection_retry_strict_idempotency_and_matched_purchase_interop(
             receipt_id: None,
             offset_account: Some("6320".into()),
             description: "Supplies 1".into(),
-            amount: dec("100.00"),
+            amount: Some(dec("100.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -793,9 +806,10 @@ fn payment_and_collection_retry_strict_idempotency_and_matched_purchase_interop(
             receipt_id: None,
             offset_account: Some("6320".into()),
             description: "Supplies 2".into(),
-            amount: dec("100.00"),
+            amount: Some(dec("100.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -812,6 +826,7 @@ fn payment_and_collection_retry_strict_idempotency_and_matched_purchase_interop(
             pay_from_account: "1100".into(),
             reference: "ACH-1".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -826,6 +841,7 @@ fn payment_and_collection_retry_strict_idempotency_and_matched_purchase_interop(
             pay_from_account: "1100".into(),
             reference: "ACH-1".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -844,6 +860,7 @@ fn payment_and_collection_retry_strict_idempotency_and_matched_purchase_interop(
             pay_from_account: "1100".into(),
             reference: "ACH-1".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     );
     assert!(reuse_ap_err.is_err(), "reusing payment_id on a second AP bill must fail");
@@ -866,10 +883,12 @@ fn payment_and_collection_retry_strict_idempotency_and_matched_purchase_interop(
                     quantity: dec("1"),
                     unit_price: dec("250.00"),
                     is_service: true,
+                    ..Default::default()
                 }],
                 tax_amount: None,
                 tax_note: String::new(),
                 sign_off: owner(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -885,6 +904,7 @@ fn payment_and_collection_retry_strict_idempotency_and_matched_purchase_interop(
             deposit_account: "1100".into(),
             reference: "DEP".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -898,6 +918,7 @@ fn payment_and_collection_retry_strict_idempotency_and_matched_purchase_interop(
             deposit_account: "1100".into(),
             reference: "DEP".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -914,6 +935,7 @@ fn payment_and_collection_retry_strict_idempotency_and_matched_purchase_interop(
             deposit_account: "1100".into(),
             reference: "DEP".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     );
     assert!(reuse_ar_err.is_err(), "reusing payment_id on a second AR invoice must fail");
@@ -1126,9 +1148,10 @@ fn copilot_matched_purchase_ap_interop() {
             receipt_id: None,
             offset_account: Some("6320".into()),
             description: "Duplicate manual attempt".into(),
-            amount: dec("300.00"),
+            amount: Some(dec("300.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     );
     assert!(dup_manual.is_err(), "manual bill must not duplicate a copilot-matched AP item");
@@ -1145,6 +1168,7 @@ fn copilot_matched_purchase_ap_interop() {
             pay_from_account: "1100".into(),
             reference: "ACH-COP".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();

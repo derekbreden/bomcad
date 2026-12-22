@@ -32,8 +32,8 @@ use bomcad_master::{
     WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_mrp::{
-    ApsConfig, DemandSource, IndependentDemand, MakeOrBuyV2, MrpInput, MrpPartV2,
-    MrpV2Input, PlanningSegment, PlantBomEdge, PlantPartKey,
+    ApsConfig, DemandSource, IndependentDemand, MakeOrBuy, MrpInput, MrpPart,
+    PlanningSegment, PlantBomEdge, PlantPartKey,
     PmBreakdownOutage, ScheduledReceipt, SupplySource, hydrate_scenario_from_store,
 };
 use bomcad_ops::{
@@ -153,7 +153,7 @@ pub struct VoltTrackSeedSummary {
 /// Complete live-hydrated multi-plant MRP II + APS state read directly from `TenantDb` + `MasterStore`.
 #[derive(Debug, Clone)]
 pub struct VoltTrackHydratedMrp {
-    pub planning: MrpV2Input,
+    pub planning: MrpInput,
     pub aps_config: ApsConfig,
     pub pm_outages: Vec<PmBreakdownOutage>,
     pub excluded_q_stock_positions: usize,
@@ -476,7 +476,7 @@ pub fn seed_volttrack_into_db(
     })
 }
 
-/// Hydrates a complete multi-plant [`MrpV2Input`] and [`ApsConfig`] directly from live
+/// Hydrates a complete multi-plant [`MrpInput`] and [`ApsConfig`] directly from live
 /// [`TenantDb`] (`StockLedger`, `po.*`, `so.*`, `pm.*`) and [`MasterStore`] (`ItemRecord`,
 /// `BomRecord`, `WorkCenterRecord`, `RoutingRecord`, `WorkOrderRecord`) with zero frozen JSON files.
 pub fn hydrate_volttrack_mrp(
@@ -495,7 +495,7 @@ pub fn hydrate_volttrack_mrp(
         .map(|c| (c.company_code.as_str().to_string(), c.base_currency))
         .collect();
 
-    let mut planning = MrpV2Input::new(planning_date, calendar.clone());
+    let mut planning = MrpInput::new(planning_date, calendar.clone());
     planning.isolate_wbs_segments = true;
 
     // 1. Multi-plant BOM edges from MasterStore.
@@ -534,7 +534,7 @@ pub fn hydrate_volttrack_mrp(
         }
     }
 
-    // 2. Multi-plant SAP MRP 1-4 ItemRecords -> MrpPartV2.
+    // 2. Multi-plant SAP MRP 1-4 ItemRecords -> MrpPart.
     let mut registered_part_plants: BTreeSet<(PartId, PlantId)> = BTreeSet::new();
     let mut items_by_id: BTreeMap<PartId, ItemRecord> = BTreeMap::new();
     for item in items {
@@ -543,7 +543,7 @@ pub fn hydrate_volttrack_mrp(
             let has_bom = bom_parents_by_plant.contains(&(item.id.clone(), plant.clone()));
             planning
                 .parts
-                .push(MrpPartV2::from_master(&item, &plant, settings, has_bom));
+                .push(MrpPart::from_master(&item, &plant, settings, has_bom));
             registered_part_plants.insert((item.id.clone(), plant));
         }
         items_by_id.insert(item.id.clone(), item);
@@ -558,20 +558,20 @@ pub fn hydrate_volttrack_mrp(
                         .get(edge.plant.as_str())
                         .cloned()
                         .unwrap_or_default();
-                    planning.parts.push(MrpPartV2::from_master(
+                    planning.parts.push(MrpPart::from_master(
                         item,
                         &edge.plant,
                         &settings,
                         is_parent,
                     ));
                 } else {
-                    planning.parts.push(MrpPartV2::new(
+                    planning.parts.push(MrpPart::new(
                         pid.clone(),
                         edge.plant.clone(),
                         if is_parent {
-                            MakeOrBuyV2::Make
+                            MakeOrBuy::Make
                         } else {
-                            MakeOrBuyV2::Buy
+                            MakeOrBuy::Buy
                         },
                         5,
                         Decimal::ZERO,
@@ -726,15 +726,7 @@ pub fn hydrate_volttrack_mrp(
     }
 
     // 7. Live persistent `pm.breakdown_reported` outages hydrated via `hydrate_scenario_from_store`.
-    let probe = MrpInput {
-        planning_date,
-        calendar: calendar.clone(),
-        parts: Vec::new(),
-        bom_edges: Vec::new(),
-        initial_stock: BTreeMap::new(),
-        scheduled_receipts: Vec::new(),
-        independent_demands: Vec::new(),
-    };
+    let probe = MrpInput::new(planning_date, calendar.clone());
     let pm_outages = hydrate_scenario_from_store(&probe, None, db, planning_date)?
         .hydrated_pm_outages;
 
@@ -3813,8 +3805,8 @@ mod tests {
     use std::sync::Arc;
 
     use bomcad_mrp::{
-        Md04ElementKind, PlannedOrderKind, build_md07_cockpit, run_fast_multiplant_mrp_v2,
-        run_mrp_v2, schedule_finite_capacity,
+        Md04ElementKind, PlannedOrderKind, build_md07_cockpit, run_fast_multiplant_mrp,
+        run_mrp, schedule_finite_capacity,
     };
     use bomcad_wire::{LiveODataProvider, TenantDbODataProvider};
 
@@ -3964,7 +3956,7 @@ mod tests {
             "MX-01 available VT-CABLE-400V must strictly exclude 60 ProjectQStock!"
         );
 
-        // 5. Hydrate live into `bomcad_mrp::run_mrp_v2` + `run_fast_multiplant_mrp_v2` + APS!
+        // 5. Hydrate live into `bomcad_mrp::run_mrp` + `run_fast_multiplant_mrp` + APS!
         let hydrated = hydrate_volttrack_mrp(db.as_ref(), as_of)
             .expect("hydrate_volttrack_mrp");
         assert_eq!(hydrated.excluded_q_stock_positions, 4);
@@ -3980,12 +3972,12 @@ mod tests {
         assert_eq!(hydrated.pm_outages[0].work_center_id.as_str(), "WC-US-FAB");
         assert!(hydrated.pm_outages[0].is_breakdown);
 
-        let mrp_out = run_mrp_v2(&hydrated.planning).expect("run_mrp_v2 on live VoltTrack tenant");
-        let fast_out = run_fast_multiplant_mrp_v2(&hydrated.planning)
-            .expect("run_fast_multiplant_mrp_v2 parity");
+        let mrp_out = run_mrp(&hydrated.planning).expect("run_mrp on live VoltTrack tenant");
+        let fast_out = run_fast_multiplant_mrp(&hydrated.planning)
+            .expect("run_fast_multiplant_mrp parity");
         assert_eq!(
             fast_out.planned_orders, mrp_out.planned_orders,
-            "run_fast_multiplant_mrp_v2 must match run_mrp_v2 100%"
+            "run_fast_multiplant_mrp must match run_mrp 100%"
         );
 
         // Verify strict plant & Q-stock isolation inside live MD04 Stock/Requirements Lists!
@@ -4161,7 +4153,7 @@ mod tests {
 
         let hydrated = hydrate_volttrack_mrp(&db, today).expect("hydrate today");
         assert_eq!(hydrated.pm_outages.len(), 1);
-        let mrp = run_mrp_v2(&hydrated.planning).expect("run_mrp_v2 today");
+        let mrp = run_mrp(&hydrated.planning).expect("run_mrp today");
         assert!(!mrp.planned_orders.is_empty());
     }
 }

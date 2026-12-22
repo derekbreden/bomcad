@@ -239,17 +239,15 @@ pub(crate) fn default_unit_ea() -> String {
 
 /// The company's next purchase order number in the order date's year that no purchase order
 /// of the tenant already has. Numbers are counted per company and kept tenant-wide.
-pub(crate) fn next_po_id(
-    db: &TenantDb,
+pub(crate) fn next_po_id_in_tx(
+    tx: &rusqlite::Transaction<'_>,
     company: &CompanyCode,
     order_date: NaiveDate,
-) -> ProcureServiceResult<String> {
+) -> bomcad_erp_core::ErpResult<String> {
     loop {
-        let seq = db.next_sequence(&format!("PO-{}", company.as_str()))?;
+        let seq = TenantDb::next_sequence_in_tx(tx, &format!("PO-{}", company.as_str()))?;
         let id = format!("PO-{}-{seq:04}", order_date.format("%Y"));
-        let taken = db.with_reader(|conn| {
-            Ok(MasterStore::get::<PurchaseOrderRecord>(conn, &id)?.is_some())
-        })?;
+        let taken = MasterStore::get::<PurchaseOrderRecord>(tx, &id)?.is_some();
         if !taken {
             return Ok(id);
         }

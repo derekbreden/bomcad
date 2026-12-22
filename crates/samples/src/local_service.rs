@@ -362,10 +362,12 @@ pub(crate) fn seed_local_service_workspace(
                 quantity: dec("1"),
                 unit_price: dec("680.00"),
                 is_service: true,
+                ..Default::default()
             }],
             tax_amount: Some(Decimal::ZERO),
             tax_note: "Commercial landscaping services".to_string(),
             sign_off: sign_off.clone(),
+            ..Default::default()
         },
     )?;
 

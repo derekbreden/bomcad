@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use bomcad_books::{
     ActionSignOff, BooksWorkspace, CreateInvoiceV3Request, ImportStatementOptionsRequest,
-    InvoiceLineV2, ProcessorPayoutRequest, RawStatementLine, RecognizeCustomerDepositRequest,
-    RecordCustomerDepositRequest, RecordCustomerPaymentV2Request, StatementFormat,
+    InvoiceLineInput, ProcessorPayoutRequest, RawStatementLine, RecognizeCustomerDepositRequest,
+    RecordCustomerDepositRequest, RecordCustomerPaymentRequest, StatementFormat,
     create_customer_invoice, import_statement_with_options, list_customer_deposits,
     recognize_customer_deposit, record_customer_deposit, record_customer_payment,
     record_processor_payout, small_biz_accounts,
@@ -289,7 +289,7 @@ fn ingest_verified_webhook_event(
                         && let Some(inv_id) = invoice_id
                         && let Ok(pmt) = record_customer_payment(
                             ws,
-                            RecordCustomerPaymentV2Request {
+                            RecordCustomerPaymentRequest {
                                 payment_id: format!("STRIPE-{external_event_id}"),
                                 invoice_id: inv_id.to_string(),
                                 date,
@@ -503,7 +503,7 @@ fn ingest_verified_webhook_event(
                     }
                 } else {
                     let ship = event.get("shipping_address").unwrap_or(&Value::Null);
-                    let mut lines: Vec<InvoiceLineV2> = event
+                    let mut lines: Vec<InvoiceLineInput> = event
                         .get("line_items")
                         .and_then(Value::as_array)
                         .map(|arr| {
@@ -512,7 +512,7 @@ fn ingest_verified_webhook_event(
                                     let qty = parse_json_decimal_opt(item.get("quantity"))
                                         .unwrap_or(Decimal::ONE);
                                     let price = parse_json_decimal_opt(item.get("price"))?;
-                                    Some(InvoiceLineV2 {
+                                    Some(InvoiceLineInput {
                                         part_id: item
                                             .get("sku")
                                             .and_then(Value::as_str)
@@ -536,7 +536,7 @@ fn ingest_verified_webhook_event(
                         })
                         .unwrap_or_default();
                     if lines.is_empty() {
-                        lines.push(InvoiceLineV2 {
+                        lines.push(InvoiceLineInput {
                             part_id: String::new(),
                             description: format!("Shopify order {order_name}"),
                             quantity: Decimal::ONE,
@@ -601,7 +601,7 @@ fn ingest_verified_webhook_event(
                         if (fin_status.eq_ignore_ascii_case("paid") || topic == "orders/paid")
                             && let Ok(pmt) = record_customer_payment(
                                 ws,
-                                RecordCustomerPaymentV2Request {
+                                RecordCustomerPaymentRequest {
                                     payment_id: format!("PMT-{inv_id}"),
                                     invoice_id: inv_id.clone(),
                                     date,

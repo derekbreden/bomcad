@@ -453,6 +453,7 @@ pub(crate) fn bill_service(
                 quantity: bl.quantity,
                 unit_price: bl.unit_price,
                 is_service: true,
+                ..Default::default()
             });
             tax_lines.push(TaxInvoiceLine {
                 line_no: (l_idx + 1) as u32,

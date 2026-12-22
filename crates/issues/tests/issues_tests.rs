@@ -109,7 +109,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
         Err(ErpError::Validation(_))
     ));
 
-    let v2 = IssueEngine::transition_issue(
+    let investigating = IssueEngine::transition_issue(
         &db,
         &bot,
         "ENG-1",
@@ -123,7 +123,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
         },
     )
     .expect("investigating");
-    assert_eq!(v2.issue.version, 2);
+    assert_eq!(investigating.issue.version, 2);
 
     let v3 = IssueEngine::transition_issue(
         &db,

@@ -2,7 +2,7 @@ import Foundation
 
 /// `/api/auth/*` and `/api/tenants` wire models matching `contracts/openapi.yaml`.
 
-public struct V2UserRecord: Equatable, Hashable, Sendable, Codable {
+public struct AuthUserRecord: Equatable, Hashable, Sendable, Codable {
     public let userID: String
     public let email: String
     public let displayName: String
@@ -31,7 +31,7 @@ public struct V2UserRecord: Equatable, Hashable, Sendable, Codable {
     }
 }
 
-public struct V2TenantMembership: Equatable, Hashable, Sendable, Codable {
+public struct TenantMembership: Equatable, Hashable, Sendable, Codable {
     public let tenantSlug: String
     public let roles: [String]
     public let allowedCompanies: [String]
@@ -66,23 +66,23 @@ public struct V2TenantMembership: Equatable, Hashable, Sendable, Codable {
 }
 
 /// Response payload of `GET /api/auth/me`.
-public struct V2AuthMeResponse: Equatable, Sendable, Codable {
-    public let user: V2UserRecord?
+public struct AuthMeResponse: Equatable, Sendable, Codable {
+    public let user: AuthUserRecord?
     public let userID: String
     public let email: String
     public let displayName: String
     public let isAgent: Bool
     public let tenants: [String]
-    public let memberships: [V2TenantMembership]
+    public let memberships: [TenantMembership]
 
     public init(
-        user: V2UserRecord? = nil,
+        user: AuthUserRecord? = nil,
         userID: String,
         email: String,
         displayName: String,
         isAgent: Bool = false,
         tenants: [String] = [],
-        memberships: [V2TenantMembership] = []
+        memberships: [TenantMembership] = []
     ) {
         self.user = user
         self.userID = userID
@@ -105,19 +105,19 @@ public struct V2AuthMeResponse: Equatable, Sendable, Codable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        user = try? c.decodeIfPresent(V2UserRecord.self, forKey: .user)
+        user = try? c.decodeIfPresent(AuthUserRecord.self, forKey: .user)
         userID = (try? c.decodeIfPresent(String.self, forKey: .userID)) ?? user?.userID ?? ""
         email = (try? c.decodeIfPresent(String.self, forKey: .email)) ?? user?.email ?? ""
         displayName = (try? c.decodeIfPresent(String.self, forKey: .displayName)) ?? user?.displayName ?? ""
         isAgent = (try? c.decodeIfPresent(Bool.self, forKey: .isAgent)) ?? false
         tenants = (try? c.decode([String].self, forKey: .tenants)) ?? []
-        memberships = (try? c.decode([V2TenantMembership].self, forKey: .memberships)) ?? []
+        memberships = (try? c.decode([TenantMembership].self, forKey: .memberships)) ?? []
     }
 }
 
 /// Response payload of `POST /api/auth/loopback-exchange` and `POST /api/auth/login`.
-public struct V2AuthSessionResponse: Equatable, Sendable, Codable {
-    public let user: V2UserRecord?
+public struct AuthSessionResponse: Equatable, Sendable, Codable {
+    public let user: AuthUserRecord?
     public let tenants: [String]
     public let expiresAt: String?
     public let authMode: String?
@@ -129,7 +129,7 @@ public struct V2AuthSessionResponse: Equatable, Sendable, Codable {
     }
 
     public init(
-        user: V2UserRecord? = nil,
+        user: AuthUserRecord? = nil,
         tenants: [String] = [],
         expiresAt: String? = nil,
         authMode: String? = nil
@@ -142,7 +142,7 @@ public struct V2AuthSessionResponse: Equatable, Sendable, Codable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        user = try? c.decodeIfPresent(V2UserRecord.self, forKey: .user)
+        user = try? c.decodeIfPresent(AuthUserRecord.self, forKey: .user)
         tenants = (try? c.decode([String].self, forKey: .tenants)) ?? []
         expiresAt = try? c.decodeIfPresent(String.self, forKey: .expiresAt)
         authMode = try? c.decodeIfPresent(String.self, forKey: .authMode)
@@ -150,7 +150,7 @@ public struct V2AuthSessionResponse: Equatable, Sendable, Codable {
 }
 
 /// Single tenant entry from `GET /api/tenants`.
-public struct V2TenantSummary: Identifiable, Equatable, Hashable, Sendable, Codable {
+public struct TenantSummary: Identifiable, Equatable, Hashable, Sendable, Codable {
     public var id: String { slug }
     public let slug: String
     public let businessProfile: String?
@@ -178,11 +178,11 @@ public struct V2TenantSummary: Identifiable, Equatable, Hashable, Sendable, Coda
         self.walMode = walMode
     }
 
-    public var asBooksVaultEntry: BooksVaultEntry {
+    public var asBooksCompanyEntry: BooksCompanyEntry {
         let primaryCompany = companies.first
-        return BooksVaultEntry(
+        return BooksCompanyEntry(
             slug: slug,
-            summary: BooksVaultSummary(
+            summary: BooksCompanySummary(
                 meta: nil,
                 legalName: primaryCompany?.legalName ?? slug,
                 companyCode: primaryCompany?.code,
@@ -214,10 +214,10 @@ public struct V2TenantSummary: Identifiable, Equatable, Hashable, Sendable, Coda
 }
 
 /// Response payload of `GET /api/tenants`.
-public struct V2TenantListResponse: Equatable, Sendable, Codable {
-    public let tenants: [V2TenantSummary]
+public struct TenantListResponse: Equatable, Sendable, Codable {
+    public let tenants: [TenantSummary]
 
-    public init(tenants: [V2TenantSummary]) {
+    public init(tenants: [TenantSummary]) {
         self.tenants = tenants
     }
 }

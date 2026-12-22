@@ -5,13 +5,13 @@ use bomcad_erp_core::{
     Revision, StorageLocation, WbsId,
 };
 use bomcad_mrp::{
-    apply_lot_sizing, run_fast_multiplant_mrp_v2, run_mrp, run_mrp_v2, run_what_if_v2_diff,
-    run_what_if_v2_diff_with_aps, schedule_finite_capacity, trace_supply_to_root_demands,
+    apply_lot_sizing, run_fast_multiplant_mrp, run_mrp, run_what_if_diff,
+    run_what_if_diff_with_aps, schedule_finite_capacity, trace_supply_to_root_demands,
     ApsConfig, BomChangeDelta, BomEdge, CapacityExceptionKind, CompactBom, DemandSource,
     DependentReservation, FastMrpEngine, IndependentDemand, LotSizingPolicy, LotSizingRule,
-    MakeOrBuy, MakeOrBuyV2, Md04ElementKind, MrpExceptionKind, MrpInput, MrpPart, MrpPartV2,
-    MrpV2Input, PeggingLink, PlannedOrder, PlannedOrderKind, PlanningSegment, PmBreakdownOutage,
-    ScheduledReceipt, SupplyRef, SupplySource, WhatIfDelta, WhatIfScenario,
+    MakeOrBuy, Md04ElementKind, MrpExceptionKind, MrpInput, MrpPart, PeggingLink, PlannedOrder,
+    PlannedOrderKind, PlanningSegment, PmBreakdownOutage, ScheduledReceipt, SupplyRef,
+    SupplySource, WhatIfDelta, WhatIfScenario,
 };
 use bomcad_mrp::sap_extensions::{
     BatchExpiryRecord, DateEffectiveBomEdge, QuotaArrangement, QuotaArrangementItem,
@@ -90,6 +90,7 @@ fn time_phased_mrp_lot_sizing_pegging_and_sap_exceptions() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Make,
                 unit_cost: Decimal::from(500),
+                ..Default::default()
             },
             // LLC 1: Stator subassembly (Make, PeriodOfSupply 5 working days, lead 3 working days)
             MrpPart {
@@ -100,6 +101,7 @@ fn time_phased_mrp_lot_sizing_pegging_and_sap_exceptions() {
                 lot_sizing: LotSizingRule::PeriodOfSupply(5),
                 make_or_buy: MakeOrBuy::Make,
                 unit_cost: Decimal::from(180),
+                ..Default::default()
             },
             // LLC 2: Copper wire (Buy, PackMultiple 25, lead 5 working days)
             MrpPart {
@@ -110,6 +112,7 @@ fn time_phased_mrp_lot_sizing_pegging_and_sap_exceptions() {
                 lot_sizing: LotSizingRule::PackMultiple(Decimal::from(25)),
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: Decimal::from(4),
+                ..Default::default()
             },
             // LLC 1: Bearing transferred from DE-01 (Transfer, FixedOrderQty 20, lead 4 working days)
             MrpPart {
@@ -120,8 +123,10 @@ fn time_phased_mrp_lot_sizing_pegging_and_sap_exceptions() {
                 lot_sizing: LotSizingRule::FixedOrderQty(Decimal::from(20)),
                 make_or_buy: MakeOrBuy::Transfer {
                     source_plant: PlantId::new("DE-01"),
+                    transit_days: 4,
                 },
                 unit_cost: Decimal::from(6),
+                ..Default::default()
             },
             // Independent exception-test SKUs (Expedite, Defer, Cancel)
             MrpPart {
@@ -132,6 +137,7 @@ fn time_phased_mrp_lot_sizing_pegging_and_sap_exceptions() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: Decimal::from(10),
+                ..Default::default()
             },
             MrpPart {
                 part_id: PartId::new("SKU-DEFER"),
@@ -141,6 +147,7 @@ fn time_phased_mrp_lot_sizing_pegging_and_sap_exceptions() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: Decimal::from(10),
+                ..Default::default()
             },
             MrpPart {
                 part_id: PartId::new("SKU-CANCEL"),
@@ -150,6 +157,7 @@ fn time_phased_mrp_lot_sizing_pegging_and_sap_exceptions() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: Decimal::from(10),
+                ..Default::default()
             },
         ],
         bom_edges: vec![
@@ -234,6 +242,7 @@ fn time_phased_mrp_lot_sizing_pegging_and_sap_exceptions() {
                 qty: Decimal::from(10),
             },
         ],
+        ..Default::default()
     };
 
     let out = run_mrp(&input).unwrap();
@@ -485,6 +494,7 @@ fn aps_finite_capacity_and_branchable_what_if_simulation() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Make,
                 unit_cost: Decimal::from(600),
+                ..Default::default()
             },
             MrpPart {
                 part_id: PartId::new("HOUSING"),
@@ -494,6 +504,7 @@ fn aps_finite_capacity_and_branchable_what_if_simulation() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Make,
                 unit_cost: Decimal::from(200),
+                ..Default::default()
             },
             MrpPart {
                 part_id: PartId::new("AL-BILLET"),
@@ -503,6 +514,7 @@ fn aps_finite_capacity_and_branchable_what_if_simulation() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: Decimal::from(50),
+                ..Default::default()
             },
             MrpPart {
                 part_id: PartId::new("TITANIUM-BILLET"),
@@ -512,6 +524,7 @@ fn aps_finite_capacity_and_branchable_what_if_simulation() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: Decimal::from(180),
+                ..Default::default()
             },
         ],
         bom_edges: vec![
@@ -528,6 +541,7 @@ fn aps_finite_capacity_and_branchable_what_if_simulation() {
             due_date: d(2026, 7, 24), // Comfortable lead time in baseline
             qty: Decimal::from(5),
         }],
+        ..Default::default()
     };
 
     let aps_cfg = ApsConfig::new(
@@ -670,6 +684,7 @@ fn rt5_p1_04_run_mrp_nets_negative_initial_stock_on_planning_date_and_expedites_
             lot_sizing: LotSizingRule::LotForLot,
             make_or_buy: MakeOrBuy::Buy,
             unit_cost: Decimal::from(10),
+            ..Default::default()
         }],
         bom_edges: vec![],
         initial_stock: initial_stock.clone(),
@@ -682,6 +697,7 @@ fn rt5_p1_04_run_mrp_nets_negative_initial_stock_on_planning_date_and_expedites_
             due_date: plus_30d,
             qty: Decimal::from(25),
         }],
+        ..Default::default()
     };
 
     let mrp_a = run_mrp(&input_a).unwrap();
@@ -734,6 +750,7 @@ fn rt5_p1_04_run_mrp_nets_negative_initial_stock_on_planning_date_and_expedites_
             qty: Decimal::from(5),
         }],
         independent_demands: vec![],
+        ..Default::default()
     };
     let mrp_b = run_mrp(&input_b).unwrap();
     let expedites: Vec<_> = mrp_b
@@ -826,6 +843,7 @@ fn rt5_p1_05_aps_bottleneck_attribution_and_sub_day_queue_minutes() {
             lot_sizing: LotSizingRule::LotForLot,
             make_or_buy: MakeOrBuy::Make,
             unit_cost: Decimal::from(200),
+            ..Default::default()
         }],
         bom_edges: vec![],
         initial_stock: BTreeMap::new(),
@@ -838,6 +856,7 @@ fn rt5_p1_05_aps_bottleneck_attribution_and_sub_day_queue_minutes() {
             due_date: d(2026, 12, 15),
             qty: Decimal::from(25),
         }],
+        ..Default::default()
     };
     let mrp_out = run_mrp(&mrp_input).unwrap();
     let aps_cfg = ApsConfig::new(vec![wc_mach, wc_3dp], routings, vec![]);
@@ -886,6 +905,7 @@ fn rt4_p2_p1_06_fast_mrp_detects_bom_cycle_through_undeclared_part() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Make,
                 unit_cost: Decimal::from(10),
+                ..Default::default()
             },
             MrpPart {
                 part_id: PartId::new("B"),
@@ -895,6 +915,7 @@ fn rt4_p2_p1_06_fast_mrp_detects_bom_cycle_through_undeclared_part() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: Decimal::from(5),
+                ..Default::default()
             },
         ],
         // Part C is omitted from `parts`, forming a cycle A -> C -> A.
@@ -905,6 +926,7 @@ fn rt4_p2_p1_06_fast_mrp_detects_bom_cycle_through_undeclared_part() {
         initial_stock: BTreeMap::new(),
         scheduled_receipts: vec![],
         independent_demands: vec![],
+        ..Default::default()
     };
 
     assert!(run_mrp(&input).is_err());
@@ -939,6 +961,7 @@ fn rt5_p2_p1_01_negative_initial_stock_preserves_wbs_pegging_through_bom_explosi
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Make,
                 unit_cost: Decimal::from(50),
+                ..Default::default()
             },
             MrpPart {
                 part_id: leaf.clone(),
@@ -948,6 +971,7 @@ fn rt5_p2_p1_01_negative_initial_stock_preserves_wbs_pegging_through_bom_explosi
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: Decimal::from(10),
+                ..Default::default()
             },
         ],
         bom_edges: vec![BomEdge::new("SUB", "LEAF", Decimal::from(2))],
@@ -968,6 +992,7 @@ fn rt5_p2_p1_01_negative_initial_stock_preserves_wbs_pegging_through_bom_explosi
             due_date: day_20,
             qty: Decimal::from(10),
         }],
+        ..Default::default()
     };
 
     let out = run_mrp(&input).unwrap();
@@ -1344,6 +1369,7 @@ fn rt5_p3_p0_03_compact_bom_and_run_mrp_reject_decimal_overflow_without_panickin
         lot_sizing: LotSizingRule::LotForLot,
         make_or_buy: MakeOrBuy::Buy,
         unit_cost: Decimal::MAX,
+        ..Default::default()
     };
     let input = MrpInput {
         planning_date: d(2026, 12, 12),
@@ -1360,6 +1386,7 @@ fn rt5_p3_p0_03_compact_bom_and_run_mrp_reject_decimal_overflow_without_panickin
             due_date: d(2026, 12, 20),
             qty: Decimal::from(2),
         }],
+        ..Default::default()
     };
     let err_mrp = run_mrp(&input).unwrap_err();
     assert!(matches!(err_mrp, bomcad_erp_core::ErpError::Validation(_)));
@@ -1739,6 +1766,7 @@ fn rt5_p4_p0_02_run_mrp_checked_arithmetic_no_panic_on_overflow() {
             lot_sizing: LotSizingRule::LotForLot,
             make_or_buy: MakeOrBuy::Buy,
             unit_cost: Decimal::ONE,
+            ..Default::default()
         }],
         bom_edges: vec![],
         initial_stock: BTreeMap::new(),
@@ -1768,6 +1796,7 @@ fn rt5_p4_p0_02_run_mrp_checked_arithmetic_no_panic_on_overflow() {
                 qty: Decimal::ONE,
             },
         ],
+        ..Default::default()
     };
     let res_a = std::panic::catch_unwind(|| run_mrp(&input_a)).expect("case (a) must not panic");
     assert!(
@@ -1789,11 +1818,13 @@ fn rt5_p4_p0_02_run_mrp_checked_arithmetic_no_panic_on_overflow() {
             lot_sizing: LotSizingRule::LotForLot,
             make_or_buy: MakeOrBuy::Buy,
             unit_cost: Decimal::ONE,
+            ..Default::default()
         }],
         bom_edges: vec![],
         initial_stock: initial_b,
         scheduled_receipts: vec![],
         independent_demands: vec![],
+        ..Default::default()
     };
     let res_b = std::panic::catch_unwind(|| run_mrp(&input_b)).expect("case (b) must not panic");
     assert!(
@@ -1814,6 +1845,7 @@ fn rt5_p4_p0_02_run_mrp_checked_arithmetic_no_panic_on_overflow() {
             lot_sizing: LotSizingRule::PeriodOfSupply(5),
             make_or_buy: MakeOrBuy::Buy,
             unit_cost: Decimal::ONE,
+            ..Default::default()
         }],
         bom_edges: vec![],
         initial_stock: BTreeMap::new(),
@@ -1836,6 +1868,7 @@ fn rt5_p4_p0_02_run_mrp_checked_arithmetic_no_panic_on_overflow() {
                 qty: Decimal::ONE,
             },
         ],
+        ..Default::default()
     };
     let res_c = std::panic::catch_unwind(|| run_mrp(&input_c)).expect("case (c) must not panic");
     assert!(
@@ -2012,6 +2045,7 @@ fn rt5_p6_p1_02_fast_mrp_rejects_overflowing_quantities_costs_scrap_instead_of_p
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Make,
                 unit_cost: Decimal::from(10),
+                ..Default::default()
             },
             MrpPart {
                 part_id: p_b.clone(),
@@ -2021,6 +2055,7 @@ fn rt5_p6_p1_02_fast_mrp_rejects_overflowing_quantities_costs_scrap_instead_of_p
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: Decimal::from(5),
+                ..Default::default()
             },
         ],
         bom_edges: vec![BomEdge {
@@ -2040,6 +2075,7 @@ fn rt5_p6_p1_02_fast_mrp_rejects_overflowing_quantities_costs_scrap_instead_of_p
             due_date: due,
             qty: Decimal::from(10),
         }],
+        ..Default::default()
     };
 
     let huge_1e16 = Decimal::from(10_000_000_000_000_000i64);
@@ -2150,6 +2186,7 @@ fn rt5_p7_p1_01_fast_mrp_run_no_wrap_or_panic_and_aligned_input_validation() {
                 safety_stock: Decimal::ZERO,
                 lot_sizing: LotSizingRule::LotForLot,
                 unit_cost: Decimal::ONE,
+                ..Default::default()
             },
             MrpPart {
                 part_id: p_b.clone(),
@@ -2159,6 +2196,7 @@ fn rt5_p7_p1_01_fast_mrp_run_no_wrap_or_panic_and_aligned_input_validation() {
                 safety_stock: Decimal::ZERO,
                 lot_sizing: LotSizingRule::LotForLot,
                 unit_cost: Decimal::ONE,
+                ..Default::default()
             },
         ],
         bom_edges: vec![BomEdge {
@@ -2178,6 +2216,7 @@ fn rt5_p7_p1_01_fast_mrp_run_no_wrap_or_panic_and_aligned_input_validation() {
             due_date: due,
             qty: Decimal::from(10_000_000_000i64),
         }],
+        ..Default::default()
     };
 
     // (1a) BOM explosion > i64::MAX: run() MUST NOT wrap negative or drop child B orders;
@@ -2396,7 +2435,7 @@ fn w1c_lot_sizing_hb_wb_mb_and_universal_bstrf_rounding() {
     // 1. HB (ReplenishToMax = 100) + BSTRF rounding = 25:
     //    Stock = 30, demand = 20 on Jun 5 -> projected drops to 10 (< safety 20),
     //    replenish to 100 needs 90 -> rounded up to BSTRF 25 = 100!
-    let mut part_hb = MrpPartV2::new("PART-HB", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(5));
+    let mut part_hb = MrpPart::new("PART-HB", plant.clone(), MakeOrBuy::Buy, 2, Decimal::from(5));
     part_hb.safety_stock = Decimal::from(20);
     part_hb.lot_sizing_policy = Some(LotSizingPolicy::ReplenishToMax {
         max_stock_level: Decimal::from(100),
@@ -2406,18 +2445,18 @@ fn w1c_lot_sizing_hb_wb_mb_and_universal_bstrf_rounding() {
     // 2. WB (WeeklyBucket ISO week) + BSTRF rounding = 10:
     //    Two demands in ISO week 23 (Mon Jun 1: 7, Thu Jun 4: 8 -> total 15 -> BSTRF 10 => 20!)
     //    One demand in ISO week 24 (Mon Jun 8: 6 -> BSTRF 10 => 10, covered partially by 5 leftover -> net 1 -> BSTRF 10 => 10!)
-    let mut part_wb = MrpPartV2::new("PART-WB", plant.clone(), MakeOrBuyV2::Buy, 1, Decimal::from(3));
+    let mut part_wb = MrpPart::new("PART-WB", plant.clone(), MakeOrBuy::Buy, 1, Decimal::from(3));
     part_wb.lot_sizing_policy = Some(LotSizingPolicy::WeeklyBucket);
     part_wb.rounding_value = Some(Decimal::from(10));
 
     // 3. MB (MonthlyBucket) + BSTRF rounding = 15:
     //    Jun 3: 10, Jun 25: 12 (same calendar month => pooled 22 -> BSTRF 15 => 30!)
     //    Jul 2: 20 (next month, 8 surplus carried over => net 12 -> BSTRF 15 => 15!)
-    let mut part_mb = MrpPartV2::new("PART-MB", plant.clone(), MakeOrBuyV2::Buy, 1, Decimal::from(4));
+    let mut part_mb = MrpPart::new("PART-MB", plant.clone(), MakeOrBuy::Buy, 1, Decimal::from(4));
     part_mb.lot_sizing_policy = Some(LotSizingPolicy::MonthlyBucket);
     part_mb.rounding_value = Some(Decimal::from(15));
 
-    let mut input = MrpV2Input::new(plan_dt, cal)
+    let mut input = MrpInput::new(plan_dt, cal)
         .with_part(part_hb)
         .with_part(part_wb)
         .with_part(part_mb);
@@ -2483,7 +2522,7 @@ fn w1c_lot_sizing_hb_wb_mb_and_universal_bstrf_rounding() {
         },
     ];
 
-    let out = run_mrp_v2(&input).unwrap();
+    let out = run_mrp(&input).unwrap();
     let hb_orders: Vec<_> = out
         .planned_orders
         .iter()
@@ -2521,10 +2560,10 @@ fn w1c_negative_bom_byproducts_531_netting_and_parallel_parity() {
     let plan_dt = d(2026, 6, 1);
     let plant = PlantId::new("US-01");
 
-    let mut input = MrpV2Input::new(plan_dt, cal)
-        .with_part(MrpPartV2::new("HOUSING", plant.clone(), MakeOrBuyV2::Make, 2, Decimal::from(50)))
-        .with_part(MrpPartV2::new("BAR-6061", plant.clone(), MakeOrBuyV2::Buy, 3, Decimal::from(12)))
-        .with_part(MrpPartV2::new("AL-SWARF", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(2)));
+    let mut input = MrpInput::new(plan_dt, cal)
+        .with_part(MrpPart::new("HOUSING", plant.clone(), MakeOrBuy::Make, 2, Decimal::from(50)))
+        .with_part(MrpPart::new("BAR-6061", plant.clone(), MakeOrBuy::Buy, 3, Decimal::from(12)))
+        .with_part(MrpPart::new("AL-SWARF", plant.clone(), MakeOrBuy::Buy, 2, Decimal::from(2)));
 
     // Each machined HOUSING consumes 1 BAR-6061 and yields 2 kg of AL-SWARF (`qty_per = -2`, 531)!
     input.bom_edges = vec![
@@ -2552,8 +2591,8 @@ fn w1c_negative_bom_byproducts_531_netting_and_parallel_parity() {
         },
     ];
 
-    let seq = run_mrp_v2(&input).unwrap();
-    let par = run_fast_multiplant_mrp_v2(&input).unwrap();
+    let seq = run_mrp(&input).unwrap();
+    let par = run_fast_multiplant_mrp(&input).unwrap();
 
     assert_eq!(seq.by_product_receipts.len(), 1);
     assert_eq!(seq.by_product_receipts[0].part_id, PartId::new("AL-SWARF"));
@@ -2580,15 +2619,15 @@ fn w1c_live_date_effective_bom_alpgr_eord_equk_and_fefo_vfdat_mhdrz() {
     let plan_dt = d(2026, 6, 1);
     let plant = PlantId::new("US-01");
 
-    let mut seal = MrpPartV2::new("SEAL-VITON", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(4));
+    let mut seal = MrpPart::new("SEAL-VITON", plant.clone(), MakeOrBuy::Buy, 2, Decimal::from(4));
     seal.min_remaining_shelf_life_days = 10; // MHDRZ = 10 days
 
-    let mut input = MrpV2Input::new(plan_dt, cal)
-        .with_part(MrpPartV2::new("VALVE-ASM", plant.clone(), MakeOrBuyV2::Make, 2, Decimal::from(100)))
-        .with_part(MrpPartV2::new("BODY-REV-A", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(20)))
-        .with_part(MrpPartV2::new("BODY-REV-B", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(22)))
-        .with_part(MrpPartV2::new("SPRING-ALT1", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(3)))
-        .with_part(MrpPartV2::new("SPRING-ALT2", plant.clone(), MakeOrBuyV2::Buy, 2, Decimal::from(4)))
+    let mut input = MrpInput::new(plan_dt, cal)
+        .with_part(MrpPart::new("VALVE-ASM", plant.clone(), MakeOrBuy::Make, 2, Decimal::from(100)))
+        .with_part(MrpPart::new("BODY-REV-A", plant.clone(), MakeOrBuy::Buy, 2, Decimal::from(20)))
+        .with_part(MrpPart::new("BODY-REV-B", plant.clone(), MakeOrBuy::Buy, 2, Decimal::from(22)))
+        .with_part(MrpPart::new("SPRING-ALT1", plant.clone(), MakeOrBuy::Buy, 2, Decimal::from(3)))
+        .with_part(MrpPart::new("SPRING-ALT2", plant.clone(), MakeOrBuy::Buy, 2, Decimal::from(4)))
         .with_part(seal);
 
     // Date-effective BOM: BODY-REV-A active through Jun 30, BODY-REV-B active starting Jul 1!
@@ -2706,7 +2745,7 @@ fn w1c_live_date_effective_bom_alpgr_eord_equk_and_fefo_vfdat_mhdrz() {
         },
     ];
 
-    let out = run_mrp_v2(&input).unwrap();
+    let out = run_mrp(&input).unwrap();
 
     // Verify per-order date-effective BOM switch within ONE MRP run!
     let rev_a_qty: Decimal = out
@@ -2770,23 +2809,23 @@ fn w1c_sobsl30_subcontractor_o_stock_and_sobsl40_in_transit_netting() {
     let us = PlantId::new("US-01");
     let de = PlantId::new("DE-01");
 
-    let mut subcon_part = MrpPartV2::new("ANODIZED-BODY", us.clone(), MakeOrBuyV2::Buy, 5, Decimal::from(40));
+    let mut subcon_part = MrpPart::new("ANODIZED-BODY", us.clone(), MakeOrBuy::Buy, 5, Decimal::from(40));
     subcon_part.subcontract_vendor = Some("V-ANODIZE".into());
 
-    let mut input = MrpV2Input::new(plan_dt, cal)
+    let mut input = MrpInput::new(plan_dt, cal)
         .with_part(subcon_part)
-        .with_part(MrpPartV2::new("RAW-BLANK", us.clone(), MakeOrBuyV2::Buy, 3, Decimal::from(15)))
-        .with_part(MrpPartV2::new(
+        .with_part(MrpPart::new("RAW-BLANK", us.clone(), MakeOrBuy::Buy, 3, Decimal::from(15)))
+        .with_part(MrpPart::new(
             "PUMP-HEAD",
             us.clone(),
-            MakeOrBuyV2::Transfer {
+            MakeOrBuy::Transfer {
                 source_plant: de.clone(),
                 transit_days: 4,
             },
             1,
             Decimal::from(120),
         ))
-        .with_part(MrpPartV2::new("PUMP-HEAD", de.clone(), MakeOrBuyV2::Make, 3, Decimal::from(120)));
+        .with_part(MrpPart::new("PUMP-HEAD", de.clone(), MakeOrBuy::Make, 3, Decimal::from(120)));
 
     input.bom_edges = vec![BomEdge::new("ANODIZED-BODY", "RAW-BLANK", Decimal::ONE)];
     // Vendor already holds 6 RAW-BLANK units in O-stock (`AtSubcontractor`)!
@@ -2818,7 +2857,7 @@ fn w1c_sobsl30_subcontractor_o_stock_and_sobsl40_in_transit_netting() {
         },
     ];
 
-    let out = run_mrp_v2(&input).unwrap();
+    let out = run_mrp(&input).unwrap();
     // 10 ANODIZED-BODY need 10 RAW-BLANK, minus 6 already at V-ANODIZE O-stock => net 4 RAW-BLANK!
     let blank_qty: Decimal = out
         .planned_orders
@@ -2851,9 +2890,9 @@ fn w1c_multilevel_supply_pegging_across_po_resb_wo_to_sales_order() {
     let plan_dt = d(2026, 6, 1);
     let plant = PlantId::new("US-01");
 
-    let mut input = MrpV2Input::new(plan_dt, cal)
-        .with_part(MrpPartV2::new("FINAL-ASM", plant.clone(), MakeOrBuyV2::Make, 2, Decimal::from(200)))
-        .with_part(MrpPartV2::new("RAW-FORGING", plant.clone(), MakeOrBuyV2::Buy, 5, Decimal::from(35)));
+    let mut input = MrpInput::new(plan_dt, cal)
+        .with_part(MrpPart::new("FINAL-ASM", plant.clone(), MakeOrBuy::Make, 2, Decimal::from(200)))
+        .with_part(MrpPart::new("RAW-FORGING", plant.clone(), MakeOrBuy::Buy, 5, Decimal::from(35)));
     input.bom_edges = vec![BomEdge::new("FINAL-ASM", "RAW-FORGING", Decimal::ONE)];
 
     // 2 units on hand + open WO-200 (8 units) satisfy Customer Sales Order SO-900 (10 units)!
@@ -2899,7 +2938,7 @@ fn w1c_multilevel_supply_pegging_across_po_resb_wo_to_sales_order() {
         qty: Decimal::from(10),
     }];
 
-    let out = run_mrp_v2(&input).unwrap();
+    let out = run_mrp(&input).unwrap();
     // Both ON_HAND and open ScheduledReceipts MUST appear in `supply_pegging_links`!
     assert!(out
         .supply_pegging_links
@@ -2923,7 +2962,7 @@ fn w1c_multilevel_supply_pegging_across_po_resb_wo_to_sales_order() {
 }
 
 #[test]
-fn w1c_multiplant_aps_overflow_leveling_and_pure_v2_what_if_diff() {
+fn multiplant_aps_overflow_leveling_and_what_if_diff() {
     let cal = BusinessCalendar::standard_mon_fri("US-STD");
     let plan_dt = d(2026, 6, 1); // Monday
     let us = PlantId::new("US-01");
@@ -3072,15 +3111,15 @@ fn w1c_multiplant_aps_overflow_leveling_and_pure_v2_what_if_diff() {
         1920
     );
 
-    // Pure v2 multi-plant What-If diff (preserving `plant_initial_stock` without empty v1 downgrade!)
-    let mut v2_in = MrpV2Input::new(plan_dt, cal)
-        .with_part(MrpPartV2::new("BRACKET", us.clone(), MakeOrBuyV2::Make, 2, Decimal::from(100)))
-        .with_part(MrpPartV2::new("RAW-BAR", us.clone(), MakeOrBuyV2::Buy, 3, Decimal::from(20)));
-    v2_in.bom_edges = vec![BomEdge::new("BRACKET", "RAW-BAR", Decimal::ONE)];
-    v2_in
+    // Multi-plant What-If diff preserving `plant_initial_stock`.
+    let mut what_if_input = MrpInput::new(plan_dt, cal)
+        .with_part(MrpPart::new("BRACKET", us.clone(), MakeOrBuy::Make, 2, Decimal::from(100)))
+        .with_part(MrpPart::new("RAW-BAR", us.clone(), MakeOrBuy::Buy, 3, Decimal::from(20)));
+    what_if_input.bom_edges = vec![BomEdge::new("BRACKET", "RAW-BAR", Decimal::ONE)];
+    what_if_input
         .plant_initial_stock
         .insert((PartId::new("BRACKET"), us.clone()), Decimal::from(5));
-    v2_in.scheduled_receipts = vec![ScheduledReceipt {
+    what_if_input.scheduled_receipts = vec![ScheduledReceipt {
         id: "PO-BAR-50".into(),
         part_id: PartId::new("RAW-BAR"),
         plant: us.clone(),
@@ -3088,7 +3127,7 @@ fn w1c_multiplant_aps_overflow_leveling_and_pure_v2_what_if_diff() {
         due_date: d(2026, 6, 8),
         qty: Decimal::from(10),
     }];
-    v2_in.independent_demands = vec![IndependentDemand {
+    what_if_input.independent_demands = vec![IndependentDemand {
         id: "SO-BRK-1".into(),
         part_id: PartId::new("BRACKET"),
         plant: us.clone(),
@@ -3099,8 +3138,8 @@ fn w1c_multiplant_aps_overflow_leveling_and_pure_v2_what_if_diff() {
 
     // Baseline uses 5 plant_initial_stock -> only 5 BRACKET + 0 RAW-BAR (covered by PO-BAR-50).
     // Scenario cancels PO-BAR-50 + shifts SO-BRK-1 qty by +5 -> forces 10 RAW-BAR buy!
-    let res = run_what_if_v2_diff(
-        &v2_in,
+    let res = run_what_if_diff(
+        &what_if_input,
         &[
             WhatIfDelta::CancelPo {
                 receipt_id: "PO-BAR-50".into(),
@@ -3121,7 +3160,7 @@ fn w1c_multiplant_aps_overflow_leveling_and_pure_v2_what_if_diff() {
             .map(|o| o.qty)
             .sum::<Decimal>(),
         Decimal::from(5),
-        "v2 baseline MUST respect plant_initial_stock = 5!"
+        "baseline must respect plant_initial_stock = 5"
     );
     assert_eq!(
         res.scenario_mrp
@@ -3134,10 +3173,10 @@ fn w1c_multiplant_aps_overflow_leveling_and_pure_v2_what_if_diff() {
     );
     assert!(res.diff.delta_spend > Decimal::ZERO);
 
-    // Also exercise ReschedulePo + RescheduleWo + CapacityOutage via `run_what_if_v2_diff_with_aps`!
-    let res_aps = run_what_if_v2_diff_with_aps(
+    // Also exercise ReschedulePo + RescheduleWo + CapacityOutage via `run_what_if_diff_with_aps`!
+    let res_aps = run_what_if_diff_with_aps(
         "reschedule-and-outage",
-        &v2_in,
+        &what_if_input,
         Some(&aps),
         &[
             WhatIfDelta::ReschedulePo {

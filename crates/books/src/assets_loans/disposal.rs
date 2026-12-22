@@ -7,9 +7,8 @@ use super::*;
 /// gain/loss (`4910`) or Schedule F Line 1 feeder livestock (`4110`).
 pub fn dispose_fixed_asset(
     ws: &BooksWorkspace,
-    req: impl Into<DisposeFixedAssetV2Request>,
+    req: DisposeFixedAssetRequest,
 ) -> ErpResult<AssetDisposalRecord> {
-    let req: DisposeFixedAssetV2Request = req.into();
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.assets.dispose")?;

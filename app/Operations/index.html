@@ -113,7 +113,7 @@
       <div class="meta">
         <span class="pill" id="pill-area">area: —</span>
         <span class="pill" id="pill-route">route: —</span>
-        <span class="pill" id="pill-v2">v2: checking…</span>
+        <span class="pill" id="pill-api">api: checking…</span>
       </div>
     </section>
     <section class="card">
@@ -137,7 +137,7 @@
       const subtitle = document.getElementById("subtitle");
       const pillArea = document.getElementById("pill-area");
       const pillRoute = document.getElementById("pill-route");
-      const pillV2 = document.getElementById("pill-v2");
+      const pillApi = document.getElementById("pill-api");
       const tenantsList = document.getElementById("tenants-list");
 
       const updateHeader = (area, route) => {
@@ -161,9 +161,9 @@
           if (!healthResp.ok) throw new Error("HTTP " + healthResp.status);
           const health = await healthResp.json();
           const statusText = (health.data && health.data.status) || "ok";
-          pillV2.textContent = "v2: " + statusText;
-          pillV2.className = "pill pill-ok";
-          stage.dataset.v2Status = statusText;
+          pillApi.textContent = "api: " + statusText;
+          pillApi.className = "pill pill-ok";
+          stage.dataset.apiStatus = statusText;
 
           const tenantsResp = await fetch("/api/tenants");
           if (tenantsResp.ok) {
@@ -185,8 +185,8 @@
             }
           }
         } catch (err) {
-          pillV2.textContent = "v2: error";
-          pillV2.className = "pill pill-warn";
+          pillApi.textContent = "api: error";
+          pillApi.className = "pill pill-warn";
           subtitle.textContent = "Bridge check failed: " + (err && err.message ? err.message : String(err));
           stage.setAttribute("role", "alert");
         }

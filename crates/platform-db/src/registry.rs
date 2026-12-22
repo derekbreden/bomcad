@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use bomcad_erp_core::{CompanyCode, ErpError, ErpResult};
 
-use crate::projections::sha256_hex;
+use crate::projections::{TenantHealthStats, sha256_hex};
 use crate::sqlite_pool::{
     DEFAULT_READER_POOL_SIZE, MAX_READER_POOL_SIZE, MIN_READER_POOL_SIZE, TenantDb,
     reject_symlink_path, set_private_dir_perms, set_private_file_perms,
@@ -412,23 +412,25 @@ impl TenantRegistry {
         }
 
         let db = self.open_tenant(slug)?;
-        let stats = db.health_stats()?;
         let tenant_dir = self.canon_tenants_dir.join(slug);
         let nonce = uuid::Uuid::now_v7();
         let snap_path = tenant_dir.join(format!(".backup-snap-{nonce}.sqlite"));
         let jsonl_path = tenant_dir.join(format!(".backup-events-{nonce}.jsonl"));
 
-        let snap_res: ErpResult<(Vec<u8>, Vec<u8>)> = (|| {
+        let snap_res: ErpResult<(TenantHealthStats, Vec<u8>, Vec<u8>)> = (|| {
             db.vacuum_into(&snap_path)?;
-            db.export_jsonl_audit_log(&jsonl_path)?;
+            let snap_db = TenantDb::open_read_only(&snap_path)?;
+            let stats = snap_db.health_stats()?;
+            snap_db.export_jsonl_audit_log(&jsonl_path)?;
+            drop(snap_db);
             let sqlite_bytes = fs::read(&snap_path)?;
             let jsonl_bytes = fs::read(&jsonl_path)?;
-            Ok((sqlite_bytes, jsonl_bytes))
+            Ok((stats, sqlite_bytes, jsonl_bytes))
         })();
 
         let _ = fs::remove_file(&snap_path);
         let _ = fs::remove_file(&jsonl_path);
-        let (sqlite_bytes, jsonl_bytes) = snap_res?;
+        let (stats, sqlite_bytes, jsonl_bytes) = snap_res?;
 
         let mut extra_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for dir_name in ["attachments", "files"] {
@@ -613,12 +615,20 @@ impl TenantRegistry {
         }
         db.set_tenant_metadata(Some(target_slug), manifest.business_profile.as_deref())?;
         let stats = db.health_stats()?;
-        if stats.event_count != manifest.event_count {
+        if stats.event_count != manifest.event_count
+            || stats.last_seq != manifest.last_seq
+            || stats.schema_version != manifest.schema_version
+        {
             drop(db);
             let _ = fs::remove_dir_all(&dir);
             return Err(ErpError::Validation(format!(
-                "restored event_count ({}) does not match manifest ({})",
-                stats.event_count, manifest.event_count
+                "restored snapshot stats (events={}, last_seq={}, schema={}) do not match manifest (events={}, last_seq={}, schema={})",
+                stats.event_count,
+                stats.last_seq,
+                stats.schema_version,
+                manifest.event_count,
+                manifest.last_seq,
+                manifest.schema_version
             )));
         }
 
@@ -1413,6 +1423,12 @@ pub fn stage_verified_backup_bundle(archive_bytes: &[u8], dest_dir: &Path) -> Er
         return Err(ErpError::Validation("backup archive is empty".into()));
     }
     let extracted = decode_and_verify_backup_entries(archive_bytes)?;
+    let manifest_bytes = extracted.get("manifest.json").ok_or_else(|| {
+        ErpError::Validation("backup archive missing required 'manifest.json'".into())
+    })?;
+    let manifest: TenantBackupManifest = serde_json::from_slice(manifest_bytes).map_err(|e| {
+        ErpError::Validation(format!("backup manifest.json could not be parsed: {e}"))
+    })?;
     let sqlite_bytes = extracted.get(TENANT_DB_FILENAME).ok_or_else(|| {
         ErpError::Validation(format!(
             "backup archive missing required '{TENANT_DB_FILENAME}'"
@@ -1428,6 +1444,30 @@ pub fn stage_verified_backup_bundle(archive_bytes: &[u8], dest_dir: &Path) -> Er
     let sqlite_path = canon_dest.join(TENANT_DB_FILENAME);
     fs::write(&sqlite_path, sqlite_bytes)?;
     set_private_file_perms(&sqlite_path)?;
+    let staged_db = TenantDb::open_read_only(&sqlite_path)?;
+    let chain = staged_db.verify_event_hash_chain()?;
+    if !chain.issues.is_empty() {
+        return Err(ErpError::Validation(format!(
+            "backup archive failed event hash chain verification: {}",
+            chain.issues.join("; ")
+        )));
+    }
+    let stats = staged_db.health_stats()?;
+    if stats.event_count != manifest.event_count
+        || stats.last_seq != manifest.last_seq
+        || stats.schema_version != manifest.schema_version
+    {
+        return Err(ErpError::Validation(format!(
+            "backup snapshot stats (events={}, last_seq={}, schema={}) do not match manifest (events={}, last_seq={}, schema={})",
+            stats.event_count,
+            stats.last_seq,
+            stats.schema_version,
+            manifest.event_count,
+            manifest.last_seq,
+            manifest.schema_version
+        )));
+    }
+    drop(staged_db);
     for (rel, data) in &extracted {
         if !rel.starts_with("attachments/") && !rel.starts_with("files/") {
             continue;

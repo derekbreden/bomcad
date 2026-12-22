@@ -442,22 +442,9 @@ struct AccountUpdatedEvent {
     active: Option<bool>,
 }
 
-/// Request to add a custom small-business account or expense category.
+/// Request to add a custom small-business account or expense category, with optional `parent_code` hierarchy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateAccountRequest {
-    pub code: String,
-    pub name: String,
-    pub account_type: AccountType,
-    pub role: AccountRole,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tax_line_hint: Option<String>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// Extended v2 account creation request supporting optional `parent_code` hierarchy.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateAccountV2Request {
     pub code: String,
     pub name: String,
     pub account_type: AccountType,
@@ -468,20 +455,6 @@ pub struct CreateAccountV2Request {
     pub tax_line_hint: Option<String>,
     #[serde(default)]
     pub sign_off: ActionSignOff,
-}
-
-impl From<CreateAccountRequest> for CreateAccountV2Request {
-    fn from(r: CreateAccountRequest) -> Self {
-        Self {
-            code: r.code,
-            name: r.name,
-            account_type: r.account_type,
-            role: r.role,
-            parent_code: None,
-            tax_line_hint: r.tax_line_hint,
-            sign_off: r.sign_off,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1088,9 +1061,9 @@ pub fn list_accounts(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Vec<Boo
 /// Adds a custom account/category (with optional `parent_code` hierarchy) to the company's chart.
 pub fn create_account(
     ws: &BooksWorkspace,
-    req: impl Into<CreateAccountV2Request>,
+    req: CreateAccountRequest,
 ) -> ErpResult<BooksAccount> {
-    let (created, event) = prepare_account(ws, req.into())?;
+    let (created, event) = prepare_account(ws, req)?;
     ws.store().append(&[event])?;
     sync_account_to_master_store(ws, &created)?;
     Ok(created)
@@ -1098,7 +1071,7 @@ pub fn create_account(
 
 pub(crate) fn prepare_account(
     ws: &BooksWorkspace,
-    req: CreateAccountV2Request,
+    req: CreateAccountRequest,
 ) -> ErpResult<(BooksAccount, EventEnvelope)> {
     let actor = req
         .sign_off
@@ -1110,7 +1083,7 @@ pub(crate) fn prepare_account(
 pub(crate) fn prepare_account_by(
     ws: &BooksWorkspace,
     actor: &bomcad_erp_core::Actor,
-    req: CreateAccountV2Request,
+    req: CreateAccountRequest,
 ) -> ErpResult<(BooksAccount, EventEnvelope)> {
     let code_str = req.code.trim();
     let name_str = req.name.trim();

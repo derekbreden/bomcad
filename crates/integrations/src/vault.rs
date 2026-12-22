@@ -1189,7 +1189,7 @@ mod tests {
         let dir_a = tempfile::tempdir().expect("dir_a");
         let dir_b = tempfile::tempdir().expect("dir_b");
         let master_v1 = sample_master_key();
-        let master_v2 = alt_master_key();
+        let rotated_master = alt_master_key();
 
         let mut vault_a =
             TenantCredentialVault::open(dir_a.path(), "tenant-alpha", master_v1.clone())
@@ -1224,12 +1224,12 @@ mod tests {
             Err(VaultError::DecryptionFailed)
         ));
 
-        // Rotate alpha's master key from v1 -> v2.
+        // Rotate alpha's master key.
         let old_salt_b64 = env_a.tenant_salt_b64.clone();
         let old_nonce_b64 = env_a.entries["avalara::prod"].nonce_b64.clone();
 
         let report = vault_a
-            .rotate_master_key(master_v2.clone())
+            .rotate_master_key(rotated_master.clone())
             .expect("rotate_master_key");
         assert_eq!(report.old_key_version, 1);
         assert_eq!(report.new_key_version, 2);

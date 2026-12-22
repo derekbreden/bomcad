@@ -556,6 +556,7 @@ fn bearing_trees_reject_declining_balance_macrs_classes_and_accept_macrs10_sl() 
                 serial_or_vin: None,
                 notes: String::new(),
                 sign_off: owner(),
+                ..Default::default()
             },
         )
         .expect_err("declining balance MACRS must be rejected on bearing fruit trees");
@@ -581,6 +582,7 @@ fn bearing_trees_reject_declining_balance_macrs_classes_and_accept_macrs10_sl() 
             serial_or_vin: None,
             notes: String::new(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -739,10 +741,12 @@ fn direct_invoice_enforces_sku_resolution_plant_wo_reserve_cap_and_fifo_arrival_
                     quantity: dec(qty),
                     unit_price: dec("50.00"),
                     is_service,
+                    ..Default::default()
                 }],
                 tax_amount: Some(Decimal::ZERO),
                 tax_note: String::new(),
                 sign_off: owner(),
+                ..Default::default()
             },
         )
     };
@@ -989,7 +993,7 @@ fn farm_schedule_f_same_day_loan_bank_csv_obbba_sec179_and_baseline_manifest_gua
     // 5. OBBBA 100% bonus requires explicit acquisition_date and Sec 179 requires business_income_limit.
     let obbba_err = register_fixed_asset(
         &ws,
-        bomcad_books::RegisterFixedAssetV2Request {
+        bomcad_books::RegisterFixedAssetRequest {
             asset_id: "OBBBA-NO-ACQ".into(),
             name: "Orchard Sprayer".into(),
             category: "machinery".into(),
@@ -1040,12 +1044,13 @@ fn farm_schedule_f_same_day_loan_bank_csv_obbba_sec179_and_baseline_manifest_gua
             serial_or_vin: None,
             notes: String::new(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
     let sec179_err = bomcad_books::preview_depreciation(
         &ws,
-        &bomcad_books::PostDepreciationRunV2Request {
+        &bomcad_books::PostDepreciationRunRequest {
             run_id: "DEPR-NO-LIMIT".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),

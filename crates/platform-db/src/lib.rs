@@ -19,8 +19,8 @@ pub use http_idempotency::{
     HttpIdempotencyScopeGuard, enter_http_idempotency_scope,
 };
 pub use migrations::{
-    AppliedMigration, LATEST_SCHEMA_VERSION, MIGRATION_HTTP_IDEMPOTENCY_SQL, MIGRATION_V1_SQL,
-    MIGRATION_V2_SQL, MIGRATION_V3_SQL, MIGRATIONS, Migration, applied_migrations,
+    AppliedMigration, LATEST_SCHEMA_VERSION, MIGRATION_01_SQL, MIGRATION_02_SQL, MIGRATION_03_SQL,
+    MIGRATION_HTTP_IDEMPOTENCY_SQL, MIGRATIONS, Migration, applied_migrations,
     apply_custom_migration, current_schema_version, run_migrations,
 };
 pub use projections::{
@@ -1092,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_v2_in_tx_append_companion_tables_and_full_backup_restore() {
+    fn migration_in_tx_append_companion_tables_and_full_backup_restore() {
         let dir = tempfile::tempdir().expect("tempdir");
         let registry = TenantRegistry::open(dir.path()).expect("open registry");
         let db = registry

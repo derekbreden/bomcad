@@ -590,48 +590,11 @@ pub enum LivestockClass {
     FeederResale,
 }
 
-/// Request to register a fixed asset or livestock basis lot in the subledger.
+/// Request to register a fixed asset or livestock basis lot in the subledger, supporting opt-in
+/// IRC § 168(k) Bonus Depreciation, real-property classification (blocks § 179 / Mid-Quarter),
+/// and livestock herd head counts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterFixedAssetRequest {
-    pub asset_id: String,
-    pub name: String,
-    #[serde(default = "default_asset_category")]
-    pub category: String,
-    pub in_service_date: NaiveDate,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub cost_basis: Decimal,
-    #[serde(default, deserialize_with = "de_decimal_flex")]
-    pub salvage_value: Decimal,
-    pub method: DepreciationMethod,
-    /// Useful life in months (used by `StraightLine`; defaults to 60 months).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub useful_life_months: Option<u32>,
-    /// Optional partial Section 179 immediate expensing election taken in the in-service year
-    /// before MACRS is applied to the remaining depreciable basis.
-    #[serde(default, deserialize_with = "crate::types::de_opt_decimal_flex")]
-    pub section_179_election: Option<Decimal>,
-    #[serde(default)]
-    pub livestock_class: LivestockClass,
-    #[serde(default = "default_fixed_asset_acct")]
-    pub asset_account: String,
-    /// Optional funding account (e.g. `1100` Bank or `2500` Loans Payable). When provided and
-    /// `cost_basis > 0`, posts balanced `Dr 1500 Fixed Assets / Cr funding_account`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub funding_account: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enterprise_tag: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial_or_vin: Option<String>,
-    #[serde(default)]
-    pub notes: String,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// Extended v2 fixed asset registration supporting opt-in IRC § 168(k) Bonus Depreciation,
-/// real-property classification (blocks § 179 / Mid-Quarter), and livestock herd head counts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RegisterFixedAssetV2Request {
     pub asset_id: String,
     pub name: String,
     #[serde(default = "default_asset_category")]
@@ -646,8 +609,11 @@ pub struct RegisterFixedAssetV2Request {
     #[serde(default, deserialize_with = "de_decimal_flex")]
     pub salvage_value: Decimal,
     pub method: DepreciationMethod,
+    /// Useful life in months (used by `StraightLine`; defaults to 60 months).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub useful_life_months: Option<u32>,
+    /// Optional partial Section 179 immediate expensing election taken in the in-service year
+    /// before MACRS is applied to the remaining depreciable basis.
     #[serde(default, deserialize_with = "crate::types::de_opt_decimal_flex")]
     pub section_179_election: Option<Decimal>,
     /// Opt-in IRC § 168(k) Special (Bonus) Depreciation election (defaults to `false`).
@@ -666,6 +632,8 @@ pub struct RegisterFixedAssetV2Request {
     pub livestock_class: LivestockClass,
     #[serde(default = "default_fixed_asset_acct")]
     pub asset_account: String,
+    /// Optional funding account (e.g. `1100` Bank or `2500` Loans Payable). When provided and
+    /// `cost_basis > 0`, posts balanced `Dr 1500 Fixed Assets / Cr funding_account`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub funding_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -697,35 +665,35 @@ pub struct RegisterFixedAssetV2Request {
     pub sign_off: ActionSignOff,
 }
 
-impl From<RegisterFixedAssetRequest> for RegisterFixedAssetV2Request {
-    fn from(r: RegisterFixedAssetRequest) -> Self {
+impl Default for RegisterFixedAssetRequest {
+    fn default() -> Self {
         Self {
-            asset_id: r.asset_id,
-            name: r.name,
-            category: r.category,
-            in_service_date: r.in_service_date,
+            asset_id: String::new(),
+            name: String::new(),
+            category: default_asset_category(),
+            in_service_date: NaiveDate::default(),
             acquisition_date: None,
-            cost_basis: r.cost_basis,
-            salvage_value: r.salvage_value,
-            method: r.method,
-            useful_life_months: r.useful_life_months,
-            section_179_election: r.section_179_election,
+            cost_basis: Decimal::ZERO,
+            salvage_value: Decimal::ZERO,
+            method: DepreciationMethod::StraightLine,
+            useful_life_months: None,
+            section_179_election: None,
             bonus_depreciation_elected: false,
             bonus_depreciation_rate_override: None,
-            is_real_property: r.method.is_mid_month_real_property(),
+            is_real_property: false,
             head_count: None,
-            livestock_class: r.livestock_class,
-            asset_account: r.asset_account,
-            funding_account: r.funding_account,
-            enterprise_tag: r.enterprise_tag,
-            serial_or_vin: r.serial_or_vin,
+            livestock_class: LivestockClass::default(),
+            asset_account: default_fixed_asset_acct(),
+            funding_account: None,
+            enterprise_tag: None,
+            serial_or_vin: None,
             declining_balance_pct: None,
             tax_regime: None,
             opening_accumulated_depreciation: None,
             opening_depreciated_through_year: None,
             opening_section_179_carryforward: None,
-            notes: r.notes,
-            sign_off: r.sign_off,
+            notes: String::new(),
+            sign_off: ActionSignOff::default(),
         }
     }
 }
@@ -803,25 +771,14 @@ pub struct FixedAsset {
     pub partial_disposals: Vec<AssetDisposalRecord>,
 }
 
-/// Request to compute and post an annual depreciation run (`Dr Depreciation / Cr Accum Depr`) with `DimensionTags`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Request to compute and post an annual depreciation run (`Dr Depreciation / Cr Accum Depr`) with `DimensionTags`,
+/// supporting optional taxable business income cap for IRC § 179(b)(3).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PostDepreciationRunRequest {
     pub run_id: String,
     pub tax_year: i32,
     pub posting_date: NaiveDate,
     /// Optional subset of `asset_id`s; empty runs all eligible active depreciable assets.
-    #[serde(default)]
-    pub asset_ids: Vec<String>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// Extended v2 depreciation run request supporting optional taxable business income cap for IRC § 179(b)(3).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PostDepreciationRunV2Request {
-    pub run_id: String,
-    pub tax_year: i32,
-    pub posting_date: NaiveDate,
     #[serde(default)]
     pub asset_ids: Vec<String>,
     /// Optional taxable business income ceiling for IRC § 179(b)(3); excess carries forward.
@@ -832,20 +789,6 @@ pub struct PostDepreciationRunV2Request {
     pub tax_regime: Option<DepreciationTaxRegime>,
     #[serde(default)]
     pub sign_off: ActionSignOff,
-}
-
-impl From<PostDepreciationRunRequest> for PostDepreciationRunV2Request {
-    fn from(r: PostDepreciationRunRequest) -> Self {
-        Self {
-            run_id: r.run_id,
-            tax_year: r.tax_year,
-            posting_date: r.posting_date,
-            asset_ids: r.asset_ids,
-            business_income_limit: None,
-            tax_regime: None,
-            sign_off: r.sign_off,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -897,7 +840,7 @@ pub struct DepreciationRunResult {
     pub lines: Vec<DepreciationLineSummary>,
 }
 
-/// Request to dispose (sell or trade in) a fixed asset or livestock lot and compute Form 4797.
+/// Request to dispose (sell, trade in, or partially cull) a fixed asset or livestock lot and compute Form 4797.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisposeFixedAssetRequest {
     pub disposal_id: String,
@@ -918,29 +861,6 @@ pub struct DisposeFixedAssetRequest {
     /// for swine/sheep/machinery).
     #[serde(default = "default_true_flag")]
     pub is_cattle_or_horse: bool,
-    #[serde(default)]
-    pub notes: String,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// Extended v2 disposal request supporting partial livestock herd culling (`culled_head_count`)
-/// and safe opt-in disposal-year depreciation (`auto_post_disposal_year_depreciation`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DisposeFixedAssetV2Request {
-    pub disposal_id: String,
-    pub asset_id: String,
-    pub disposal_date: NaiveDate,
-    #[serde(deserialize_with = "de_decimal_flex")]
-    pub sale_proceeds: Decimal,
-    #[serde(default, deserialize_with = "de_decimal_flex")]
-    pub disposal_costs: Decimal,
-    #[serde(default = "default_checking_acct")]
-    pub proceeds_account: String,
-    #[serde(default = "default_true_flag")]
-    pub post_to_ledger: bool,
-    #[serde(default = "default_true_flag")]
-    pub is_cattle_or_horse: bool,
     /// Optional number of head culled from a multi-head livestock lot (computes pro-rata basis).
     #[serde(default, alias = "head_count_disposed", skip_serializing_if = "Option::is_none")]
     pub culled_head_count: Option<u32>,
@@ -954,21 +874,21 @@ pub struct DisposeFixedAssetV2Request {
     pub sign_off: ActionSignOff,
 }
 
-impl From<DisposeFixedAssetRequest> for DisposeFixedAssetV2Request {
-    fn from(r: DisposeFixedAssetRequest) -> Self {
+impl Default for DisposeFixedAssetRequest {
+    fn default() -> Self {
         Self {
-            disposal_id: r.disposal_id,
-            asset_id: r.asset_id,
-            disposal_date: r.disposal_date,
-            sale_proceeds: r.sale_proceeds,
-            disposal_costs: r.disposal_costs,
-            proceeds_account: r.proceeds_account,
-            post_to_ledger: r.post_to_ledger,
-            is_cattle_or_horse: r.is_cattle_or_horse,
+            disposal_id: String::new(),
+            asset_id: String::new(),
+            disposal_date: NaiveDate::default(),
+            sale_proceeds: Decimal::ZERO,
+            disposal_costs: Decimal::ZERO,
+            proceeds_account: default_checking_acct(),
+            post_to_ledger: true,
+            is_cattle_or_horse: true,
             culled_head_count: None,
             auto_post_disposal_year_depreciation: false,
-            notes: r.notes,
-            sign_off: r.sign_off,
+            notes: String::new(),
+            sign_off: ActionSignOff::default(),
         }
     }
 }

@@ -21,7 +21,7 @@ import { OfferChoices, OfferCosts, OptionDelivery, useBatchOffer } from "./Batch
 import { DeliveryCheck } from "./DeliveryCheck";
 import { requestedShipDate, revisionLine, studyOf } from "./SalesStudy";
 import { checkCorrection } from "./quoteCorrections";
-import { CorrectionTerms } from "./QuoteCorrection";
+import { CorrectionTerms, priorFromQuote } from "./QuoteCorrection";
 import { normalizeOrderUnit, nonStock } from "./SalesQuoteModel";
 import { makeEntry, readInquiry, readQuoteSheet, type QuoteEntry } from "./SalesQuoteInput";
 import { readTableFile, spreadsheetFiles, tableText } from "../../lib/table/table";
@@ -97,7 +97,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
   const revision = draft ?? prior;
   const [customerId, setCustomerId] = useState(estimate?.customerId ?? reply?.quote.customerId ?? original?.customerId ?? repeat?.customer_id ?? (!live && (draft || source === "design") ? customers[0]?.id ?? "" : ""));
   const [title, setTitle] = useState(() => estimate ? estimate.title : reply ? reply.quote.title : revision ? [
-    revision.partName, "Rev " + revision.toRevision, original && original.status !== "draft" && "Update to " + original.id,
+    revision.partName, "Rev " + revision.toRevision,
   ].filter(Boolean).join(" · ") : "");
   const [chosenTarget, setChosenTarget] = useState<number>();
   const [sellerName, setSellerName] = useState("");
@@ -239,9 +239,6 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
       lines[0].configuration_json = { ...lines[0].configuration_json, requested_ship_date: shipDate };
     }
     if (repeat) repeatReference(lines, entries, repeat, !study && budget ? extra : "");
-    if (original) {
-      lines[0].configuration_json = { ...lines[0].configuration_json, replaces_quote_id: original.id };
-    }
     const enteredTitle = title.trim();
     const subject = enteredTitle || lines[0].description + (lines.length > 1 ? ` + ${lines.length - 1} more` : "");
     const payload = {
@@ -250,18 +247,29 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
       mode: offer ? "mutually_exclusive_qty_breaks" : "standard_lines",
       qty_options: offer?.options(entries[0].description.trim(), shipDate), notes: notes.trim() || undefined,
     };
+    const correcting = Boolean(original && study);
     setSaving(true);
     try {
       if (original && study) await checkCorrection(tenant, original, study);
-      const sample = { ...payload, id: `QT-${String(Date.now()).slice(-6)}`, status:"draft", offer_key:live ? undefined : newSampleKey(),
-        payment_terms_days:customer.payment_terms_days ?? 30, offer_buyer:customer.name,
+      const sample = {
+        ...payload,
+        id: original && study ? original.id : `QT-${String(Date.now()).slice(-6)}`,
+        ...(original && study ? { revision: original.revision + 1 } : {}),
+        status: "draft",
+        offer_key: live ? undefined : newSampleKey(),
+        payment_terms_days: customer.payment_terms_days ?? 30,
+        offer_buyer: customer.name,
         offer_seller: needsSellerName ? sellerName.trim() : undefined,
-        ...(needsSellerName && enteredTitle ? { printable_job: enteredTitle } : {}) };
+        ...(needsSellerName && enteredTitle ? { printable_job: enteredTitle } : {}),
+      };
       const key = ["sales-quotes", tenant, company];
       const revision = reply && !live ? sampleRevision(queryClient.getQueryData<{quotes:Record<string,unknown>[]}>(key)?.quotes ?? [], reply, sample) : undefined;
       const saved = live ? reply ? await bomcadApi.reviseQuote(tenant, reply.quote.id, {
         company, title:subject, notes:notes.trim(), valid_until:validUntil, proposed_lines:lines,
         customer_request:describeReply(reply), offer_key:reply.quote.offerKey,
+      }) : original && study ? await bomcadApi.reviseQuote(tenant, original.id, {
+        company, title: subject, notes: notes.trim(), valid_until: validUntil, proposed_lines: lines,
+        reason: ["Engineering correction", study.ticketId].filter(Boolean).join(" · "),
       }) : await bomcadApi.createSalesQuote(tenant, payload) : {quote:revision?.quote ?? sample};
       const quote = saved.quote as Record<string, unknown> | undefined;
       const id = String(quote?.id ?? ("id" in saved ? saved.id : "") ?? "");
@@ -276,9 +284,9 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
       if (live) await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["sales-quotes", tenant] }),
         queryClient.invalidateQueries({ queryKey: ["sales-customer-360", tenant] }),
-        ...(reply ? [queryClient.invalidateQueries({ queryKey:["quote-revisions",tenant] })] : []),
+        ...(reply || correcting ? [queryClient.invalidateQueries({ queryKey:["quote-revisions",tenant] })] : []),
       ]);
-      onSaved(id);
+      onSaved(original && study ? original.id : id);
     } catch (err) {
       setError(formatApiError(err).message);
     } finally {
@@ -323,9 +331,10 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
   const shipDateField = <label className="sq-field">Requested ship date
     <input type="date" className="input" value={shipDate} min={today} onChange={(e) => setShipDate(e.target.value)}/>
   </label>;
-  const quoteNumber = live && !reply && <label className="sq-field">{service ? "Estimate number" : "Quote number"}
+  const quoteNumber = live && !reply && !original && <label className="sq-field">{service ? "Estimate number" : "Quote number"}
     <input className="input" value={reference} placeholder="Automatic" onChange={(e) => setReference(e.target.value)} />
   </label>;
+  const priorTerms = original ? priorFromQuote(original) : undefined;
   const CostSummary = serviceEstimate ? "details" : "div";
   return (
     <>
@@ -350,7 +359,7 @@ function QuoteForm({ tenant, company, source, study: draft, batches, original, r
       <fieldset disabled={saving} className="sq-fields">
         {reply && <OfferRequest reply={reply}/>}
         {repeat && history && <PreviousOrder order={repeat} history={history}/> }
-        {original && study && <CorrectionTerms original={original} revised={study} price={priced[0].valid ? formatMoney(priced[0].unit) : "—"}
+        {priorTerms && study && <CorrectionTerms prior={priorTerms} revised={study} price={priced[0].valid ? formatMoney(priced[0].unit) : "—"}
           total={complete ? formatMoney(subtotal) : "—"} shipDate={shipDate} validUntil={validUntil}/>}
         {isInquiry && <details className="sq-inquiry" open={!entries.some((l) => l.part)}>
           <summary>Customer message · private</summary><p>{paste}</p>

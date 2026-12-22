@@ -13,7 +13,7 @@ use bomcad_master::{
 };
 use bomcad_mrp::{
     MrpOutput, PlannedOrderKind, WhatIfDelta, build_md07_cockpit,
-    filter_mrp_output_by_plant, run_mrp_v2, run_what_if_v2_diff_with_aps,
+    filter_mrp_output_by_plant, run_what_if_diff_with_aps,
     trace_supply_to_root_demands,
 };
 use bomcad_platform_db::TenantDb;
@@ -117,7 +117,7 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
     let hydrated =
         hydrate_live_tenant_mrp(db, &company, query.plant.as_deref(), planning_date, None)?;
 
-    let mut output: MrpOutput = run_mrp_v2(&hydrated.mrp_input)?;
+    let mut output: MrpOutput = bomcad_mrp::run_mrp(&hydrated.mrp_input)?;
     let requested_plant_id = query
         .plant
         .as_deref()
@@ -296,7 +296,7 @@ pub fn get_md07(db: &TenantDb, caller: &MrpCaller, query: &Md07Query) -> MrpResu
 
     let planning_date = parse_planning_date(query.planning_date.as_deref())?;
     let hydrated = hydrate_live_tenant_mrp(db, &company, plant_filter, planning_date, None)?;
-    let output = run_mrp_v2(&hydrated.mrp_input)?;
+    let output = bomcad_mrp::run_mrp(&hydrated.mrp_input)?;
     let controller_filter = query
         .controller
         .as_deref()
@@ -362,7 +362,7 @@ pub fn run_mrp(db: &TenantDb, caller: &MrpCaller, req: RunMrpRequest) -> MrpResu
         None,
     )?;
 
-    let full_output = run_mrp_v2(&hydrated.mrp_input)?;
+    let full_output = bomcad_mrp::run_mrp(&hydrated.mrp_input)?;
     let output = match &plant_filter {
         Some(pl) => filter_mrp_output_by_plant(&full_output, pl),
         None => full_output,
@@ -532,7 +532,7 @@ pub fn get_pegging(
     let planning_date = parse_planning_date(query.planning_date.as_deref())?;
     let hydrated =
         hydrate_live_tenant_mrp(db, &company, query.plant.as_deref(), planning_date, None)?;
-    let output = run_mrp_v2(&hydrated.mrp_input)?;
+    let output = bomcad_mrp::run_mrp(&hydrated.mrp_input)?;
 
     let root_demands = trace_supply_to_root_demands(&output, doc_id);
     let mut chain_doc_ids: BTreeSet<&str> = BTreeSet::new();
@@ -598,7 +598,7 @@ pub fn run_what_if(db: &TenantDb, caller: &MrpCaller, req: WhatIfRequest) -> Mrp
         None
     };
 
-    let what_if = run_what_if_v2_diff_with_aps(
+    let what_if = run_what_if_diff_with_aps(
         &req.scenario_name,
         &hydrated.mrp_input,
         baseline_aps_cfg.as_ref(),

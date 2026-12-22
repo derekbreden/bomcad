@@ -3316,8 +3316,8 @@ async fn regression_rt4_p3_p1_03_odata_post_sales_order_auto_id_never_collides_w
     let resp2 = app.clone().oneshot(req2).await.unwrap();
     assert_eq!(resp2.status(), StatusCode::CREATED);
     let bytes2 = axum::body::to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
-    let v2: Value = serde_json::from_slice(&bytes2).unwrap();
-    let auto_id = v2["SalesOrder"].as_str().expect("SalesOrder string");
+    let second_resp: Value = serde_json::from_slice(&bytes2).unwrap();
+    let auto_id = second_resp["SalesOrder"].as_str().expect("SalesOrder string");
     assert_ne!(
         auto_id, "SO-100001",
         "auto-generated SalesOrder ID must never collide with existing explicit key"

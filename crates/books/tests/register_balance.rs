@@ -172,6 +172,7 @@ fn account_codes_are_exact_and_carry_opening_postings_into_the_register() {
             name: "Fixture parts".into(),
             account_type: AccountType::Expense,
             role: AccountRole::Cogs,
+            parent_code: None,
             tax_line_hint: None,
             sign_off: owner(),
         },

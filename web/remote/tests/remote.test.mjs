@@ -1005,7 +1005,6 @@ describe("Paired PWA mounted shell behavior (app.js)", () => {
       { project: "p1", name: "Pump Mount", counts: { parts: 3, fits: 1 }, standing: { checks: 1, fail: 0 } },
     ];
     let currentAccess = {
-      v2: true,
       operations: "engineer",
       books: "accountant",
       vault: "works",

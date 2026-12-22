@@ -5,7 +5,7 @@ use bomcad_mrp::sap_extensions::{
     allocate_by_quota_and_source_list, explode_date_effective_bom_with_alpgr, filter_valid_batches,
     run_sap_mrp_explosion,
 };
-use bomcad_mrp::{DemandSource, IndependentDemand, MakeOrBuyV2, MrpPartV2, MrpV2Input};
+use bomcad_mrp::{DemandSource, IndependentDemand, MakeOrBuy, MrpPart, MrpInput};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
@@ -225,20 +225,20 @@ fn h6_12_and_h6_13_quota_arrangement_and_eord_source_list_rules() {
 #[test]
 fn run_sap_mrp_explosion_combines_batches_date_effective_bom_phantoms_alpgr_and_quotas() {
     let planning_date = date(2026, 6, 15);
-    let mut base = MrpV2Input::new(planning_date, BusinessCalendar::standard_mon_fri("DE"))
-        .with_part(MrpPartV2::new("BK-ACT-4000", "2010", MakeOrBuyV2::Make, 3, d("8500")))
+    let mut base = MrpInput::new(planning_date, BusinessCalendar::standard_mon_fri("DE"))
+        .with_part(MrpPart::new("BK-ACT-4000", "2010", MakeOrBuy::Make, 3, d("8500")))
         .with_part(
-            MrpPartV2::new("BK-PHANTOM-HARNESS", "2010", MakeOrBuyV2::Make, 1, d("0"))
+            MrpPart::new("BK-PHANTOM-HARNESS", "2010", MakeOrBuy::Make, 1, d("0"))
                 .with_phantom(true),
         )
-        .with_part(MrpPartV2::new("BK-CONN-M12", "2010", MakeOrBuyV2::Buy, 2, d("18")))
-        .with_part(MrpPartV2::new("BK-CABLE-SHLD", "2010", MakeOrBuyV2::Buy, 2, d("6")))
-        .with_part(MrpPartV2::new("BK-ENC-HEIDEN", "2010", MakeOrBuyV2::Buy, 5, d("460")))
-        .with_part(MrpPartV2::new("BK-ENC-RENISHAW", "2010", MakeOrBuyV2::Buy, 5, d("440")))
-        .with_part(MrpPartV2::new("BK-BEARING-OLD", "2010", MakeOrBuyV2::Buy, 4, d("120")))
-        .with_part(MrpPartV2::new("BK-BEARING-CERAMIC", "2010", MakeOrBuyV2::Buy, 4, d("195")))
-        .with_part(MrpPartV2::new("BK-CASTING-400", "2010", MakeOrBuyV2::Buy, 6, d("610")))
-        .with_part(MrpPartV2::new("BK-SEAL-VITON-80", "3010", MakeOrBuyV2::Buy, 5, d("14")))
+        .with_part(MrpPart::new("BK-CONN-M12", "2010", MakeOrBuy::Buy, 2, d("18")))
+        .with_part(MrpPart::new("BK-CABLE-SHLD", "2010", MakeOrBuy::Buy, 2, d("6")))
+        .with_part(MrpPart::new("BK-ENC-HEIDEN", "2010", MakeOrBuy::Buy, 5, d("460")))
+        .with_part(MrpPart::new("BK-ENC-RENISHAW", "2010", MakeOrBuy::Buy, 5, d("440")))
+        .with_part(MrpPart::new("BK-BEARING-OLD", "2010", MakeOrBuy::Buy, 4, d("120")))
+        .with_part(MrpPart::new("BK-BEARING-CERAMIC", "2010", MakeOrBuy::Buy, 4, d("195")))
+        .with_part(MrpPart::new("BK-CASTING-400", "2010", MakeOrBuy::Buy, 6, d("610")))
+        .with_part(MrpPart::new("BK-SEAL-VITON-80", "3010", MakeOrBuy::Buy, 5, d("14")))
         // Deliberately seed stale 80 EA on BK-SEAL-VITON-80 so batch filter proves it overwrites to 50 EA
         .with_plant_stock("BK-SEAL-VITON-80", "3010", d("80"));
 

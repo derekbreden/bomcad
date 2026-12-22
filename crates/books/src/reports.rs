@@ -282,50 +282,11 @@ pub struct OwnerDashboard {
     pub review_alerts: Vec<String>,
 }
 
-/// Single line in a manual General Journal entry (`books.journal.post`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Single line in a manual General Journal entry (`books.journal.post`), supporting optional
+/// physical `quantity` and `unit` metadata (e.g., bushels `"bu"` or livestock `"head"`) for
+/// Enterprise / Dimension P&L unit economics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManualJournalLineInput {
-    #[serde(alias = "account_code")]
-    pub account: String,
-    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
-    pub debit: Option<Decimal>,
-    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
-    pub credit: Option<Decimal>,
-    #[serde(default)]
-    pub memo: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dimensions: Option<DimensionTags>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_center: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wbs: Option<String>,
-}
-
-/// Request to post a multi-debit / multi-credit balanced manual General Journal entry with
-/// optional per-line [`DimensionTags`] (depreciation, P+I loan splits, co-op patronage dividends,
-/// equipment trade-ins, Kickstarter `2400` Deferred Revenue recognition, etc.).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PostManualJournalRequest {
-    #[serde(alias = "journal_id")]
-    pub entry_id: String,
-    #[serde(alias = "posting_date")]
-    pub date: NaiveDate,
-    #[serde(default)]
-    pub reference: String,
-    #[serde(default)]
-    pub memo: String,
-    /// When true on a December date, posts into Year-End Adjustment Period 13 (`YYYY-13`).
-    #[serde(default)]
-    pub period_13_adjustment: bool,
-    pub lines: Vec<ManualJournalLineInput>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// Extended manual journal line supporting optional physical `quantity` and `unit` metadata
-/// (e.g., bushels `"bu"` or livestock `"head"`) for Enterprise / Dimension P&L unit economics.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManualJournalLineV2Input {
     #[serde(alias = "account_code")]
     pub account: String,
     #[serde(default, deserialize_with = "de_opt_decimal_flex")]
@@ -346,25 +307,12 @@ pub struct ManualJournalLineV2Input {
     pub unit: Option<String>,
 }
 
-impl From<ManualJournalLineInput> for ManualJournalLineV2Input {
-    fn from(l: ManualJournalLineInput) -> Self {
-        Self {
-            account: l.account,
-            debit: l.debit,
-            credit: l.credit,
-            memo: l.memo,
-            dimensions: l.dimensions,
-            cost_center: l.cost_center,
-            wbs: l.wbs,
-            quantity: None,
-            unit: None,
-        }
-    }
-}
-
-/// Extended v2 manual journal request accepting optional physical `quantity` & `unit` per line.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PostManualJournalV2Request {
+/// Request to post a multi-debit / multi-credit balanced manual General Journal entry with
+/// optional per-line [`DimensionTags`] and optional physical `quantity` & `unit` metadata
+/// (depreciation, P+I loan splits, co-op patronage dividends, equipment trade-ins,
+/// Kickstarter `2400` Deferred Revenue recognition, etc.).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PostManualJournalRequest {
     #[serde(alias = "journal_id")]
     pub entry_id: String,
     #[serde(alias = "posting_date")]
@@ -373,25 +321,12 @@ pub struct PostManualJournalV2Request {
     pub reference: String,
     #[serde(default)]
     pub memo: String,
+    /// When true on a December date, posts into Year-End Adjustment Period 13 (`YYYY-13`).
     #[serde(default)]
     pub period_13_adjustment: bool,
-    pub lines: Vec<ManualJournalLineV2Input>,
+    pub lines: Vec<ManualJournalLineInput>,
     #[serde(default)]
     pub sign_off: ActionSignOff,
-}
-
-impl From<PostManualJournalRequest> for PostManualJournalV2Request {
-    fn from(r: PostManualJournalRequest) -> Self {
-        Self {
-            entry_id: r.entry_id,
-            date: r.date,
-            reference: r.reference,
-            memo: r.memo,
-            period_13_adjustment: r.period_13_adjustment,
-            lines: r.lines.into_iter().map(Into::into).collect(),
-            sign_off: r.sign_off,
-        }
-    }
 }
 
 /// Request to post an immutable append-only balanced reversal (`reverses: Some(orig_id)`).
@@ -650,19 +585,19 @@ mod tests {
 
     use super::*;
     use crate::accounts::{
-        CreateAccountRequest, CreateAccountV2Request, DeactivateAccountRequest, OpeningBalanceLine,
+        CreateAccountRequest, DeactivateAccountRequest, OpeningBalanceLine,
         OpeningBalanceRequest, TransferRequest, create_account, list_accounts,
         record_opening_balances, record_transfer, set_account_active,
     };
     use crate::builds_sales::{
-        CreateInvoiceV2Request, InvoiceLineV2, ProcessorPayoutRequest, ProcessorSettlementItem,
-        RecordCustomerCreditRequest, RecordCustomerPaymentV2Request, RmaRestockInput,
+        CreateInvoiceRequest, InvoiceLineInput, ProcessorPayoutRequest, ProcessorSettlementItem,
+        RecordCustomerCreditRequest, RecordCustomerPaymentRequest, RmaRestockInput,
         create_customer_invoice, record_customer_credit, record_customer_payment,
         record_processor_payout,
     };
     use crate::dispatch::dispatch_json;
     use crate::purchasing::{
-        BillLineInput, PayBillRequest, RecordBillV2Request, pay_vendor_bill, record_vendor_bill,
+        BillLineInput, PayBillRequest, RecordBillRequest, pay_vendor_bill, record_vendor_bill,
     };
     use crate::workspace::testing;
     use serde_json::json;

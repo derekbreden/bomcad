@@ -9,7 +9,7 @@ use bomcad_erp_core::{
 };
 use bomcad_ledger::{StockBucket, StockLedger};
 use bomcad_master::PurchaseOrderStatus;
-use bomcad_mrp::{DemandSource, IndependentDemand, MakeOrBuyV2, MrpPartV2};
+use bomcad_mrp::{DemandSource, IndependentDemand, MakeOrBuy, MrpPart};
 use bomcad_platform_db::TenantDb;
 use chrono::{Duration, Utc};
 use rust_decimal::Decimal;
@@ -21,9 +21,9 @@ use crate::mrp_hydration::hydrate_live_tenant_mrp;
 use crate::proposal_bus::{ProposalBus, VerificationContext};
 use crate::service::{resolve_company_code, resolve_scene_from_input};
 use crate::shortage::{
-    DeterministicShortageReport, DeterministicShortageV2Request, ExpediteOption, RealPirBreak,
+    DeterministicShortageReport, DeterministicShortageRequest, ExpediteOption, RealPirBreak,
     RealVendorSourcing, SubstituteCandidate, SubstituteFitSpec, VerifiedCrossPlantExcess,
-    analyze_shortages_deterministic_v2, stage_shortage_proposals,
+    analyze_shortages_deterministic, stage_shortage_proposals,
 };
 
 /// Caller-supplied substitute candidate with an inline scene or confined CAD file path.
@@ -152,7 +152,7 @@ pub fn run_shortage_analyzer(
     if lead_delta > 0 {
         for part in &mut hydrated.mrp_input.parts {
             if (scope_all_plants || part.plant == target_plant)
-                && (matches!(part.make_or_buy, MakeOrBuyV2::Buy)
+                && (matches!(part.make_or_buy, MakeOrBuy::Buy)
                     || part.subcontract_vendor.is_some())
             {
                 part.lead_days = part.lead_days.saturating_add(lead_delta);
@@ -179,10 +179,10 @@ pub fn run_shortage_analyzer(
             .iter()
             .any(|p| p.part_id == rush_pid && p.plant == target_plant)
         {
-            hydrated.mrp_input.parts.push(MrpPartV2::new(
+            hydrated.mrp_input.parts.push(MrpPart::new(
                 rush_pid.clone(),
                 target_plant.clone(),
-                MakeOrBuyV2::Buy,
+                MakeOrBuy::Buy,
                 5u32.saturating_add(lead_delta),
                 hydrated
                     .items_by_id
@@ -533,12 +533,12 @@ pub fn run_shortage_analyzer(
 
     let aps_enabled = hydrated.aps_config.is_some();
     let excluded_q_positions = hydrated.excluded_q_stock_count;
-    let req = DeterministicShortageV2Request {
+    let req = DeterministicShortageRequest {
         company: company.clone(),
         plant: target_plant.clone(),
         scope_all_plants,
         functional_currency,
-        mrp_v2: hydrated.mrp_input,
+        mrp_input: hydrated.mrp_input,
         baseline_mrp: None,
         aps_config: hydrated.aps_config,
         part_vendors,
@@ -549,7 +549,7 @@ pub fn run_shortage_analyzer(
         tenant_slug: Some(tenant_slug.to_string()),
     };
 
-    let mut report = analyze_shortages_deterministic_v2(&req, actor)?;
+    let mut report = analyze_shortages_deterministic(&req, actor)?;
     let mut staged_proposal_ids = Vec::new();
     if req_body.stage_proposals && !report.recommendations.is_empty() {
         let ctx = VerificationContext::from_tenant_db(db, &company)?;

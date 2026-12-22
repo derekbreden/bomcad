@@ -714,18 +714,28 @@ pub(super) fn collect_cpa_review_exceptions(
             }
         }
         for (code, amt) in &combined_balances {
-            if let Some(acct) = catalog.get(code)
-                && acct.tax_line_hint.as_deref().map(str::trim).unwrap_or("").is_empty()
-                && !crate::reports::account_matches_farm_template(acct)
-            {
-                let inferred = crate::reports::canonical_schedule_f_hint(acct);
-                exceptions.push(format!(
-                    "Account {} ({}) has balance {} and no explicit tax_line_hint; Schedule F placement was inferred as '{}' by account name/role and requires CPA confirmation",
-                    code.as_str(),
-                    acct.name,
-                    fmt_money_2(*amt),
-                    inferred
-                ));
+            if let Some(acct) = catalog.get(code) {
+                let raw_hint = acct.tax_line_hint.as_deref().map(str::trim).unwrap_or("");
+                if raw_hint.is_empty() && !crate::reports::account_matches_farm_template(acct) {
+                    let inferred = crate::reports::canonical_schedule_f_hint(acct);
+                    exceptions.push(format!(
+                        "Account {} ({}) has balance {} and no explicit tax_line_hint; Schedule F placement was inferred as '{}' by account name/role and requires CPA confirmation",
+                        code.as_str(),
+                        acct.name,
+                        fmt_money_2(*amt),
+                        inferred
+                    ));
+                } else if crate::reports::is_explicit_non_schedule_f_hint(raw_hint)
+                    && !crate::reports::is_form_4797_account(Some(acct), code.as_str(), Some(raw_hint), true)
+                {
+                    exceptions.push(format!(
+                        "Account {} ({}) has balance {} assigned to '{}' and was excluded from Schedule F accordingly",
+                        code.as_str(),
+                        acct.name,
+                        fmt_money_2(*amt),
+                        raw_hint
+                    ));
+                }
             }
         }
     }

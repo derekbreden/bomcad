@@ -9,7 +9,7 @@ use crate::engine::{
     assemble_mrp_output, compile_multiplant_plan, plan_node_at_level, take_node_demands,
     DemandSlot, NodePlanOutcome,
 };
-use crate::model::{LotSizingRule, MakeOrBuy, MrpInput, MrpOutput, MrpV2Input, PlanningSegment};
+use crate::model::{LotSizingRule, MakeOrBuy, MrpInput, MrpOutput, PlanningSegment};
 
 /// Fixed-point scaling factor for quantities inside [`FastMrpEngine`] (`1.000` unit = `1_000`).
 pub const MILLI_SCALE: i64 = 1_000;
@@ -924,13 +924,6 @@ fn checked_decimal_to_milli(d: Decimal, ctx: &str) -> ErpResult<i64> {
 /// `md04_by_key`, pegging, SAP exceptions, discrete `FX` splitting, STO `SOBSL=40` propagation,
 /// and iterative `OMDU` rescheduling) that is bit-for-bit deterministic and identical to [`crate::run_mrp`].
 pub fn run_fast_multiplant_mrp(input: &MrpInput) -> ErpResult<MrpOutput> {
-    let v2 = input.to_v2();
-    run_fast_multiplant_mrp_v2(&v2)
-}
-
-/// Full [`MrpV2Input`] variant of [`run_fast_multiplant_mrp`] executing every independent
-/// `(PartId, PlantId)` node within each LLC level concurrently via `rayon`.
-pub fn run_fast_multiplant_mrp_v2(input: &MrpV2Input) -> ErpResult<MrpOutput> {
     let plan = compile_multiplant_plan(input)?;
     let mut pending_demands = plan.initial_demands.clone();
     let mut all_outcomes: Vec<NodePlanOutcome> = Vec::with_capacity(plan.bom.idx_to_node.len());

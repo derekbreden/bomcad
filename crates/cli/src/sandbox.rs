@@ -2221,6 +2221,12 @@ mod tests {
             .expect("at least 1 NHP journal event");
         cloned_journal.id = EventId::now();
         cloned_journal.seq = None;
+        cloned_journal.aggregate_id = format!("{}-LOCAL-DELTA", cloned_journal.aggregate_id);
+        if let Some(obj) = cloned_journal.payload.as_object_mut() {
+            if let Some(id_val) = obj.get_mut("id") {
+                *id_val = serde_json::json!(cloned_journal.aggregate_id);
+            }
+        }
         db.append(&[cloned_journal])
             .expect("append local post-baseline journal event");
 

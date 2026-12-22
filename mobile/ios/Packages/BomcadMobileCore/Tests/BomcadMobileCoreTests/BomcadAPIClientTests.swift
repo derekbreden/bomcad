@@ -207,7 +207,7 @@ struct BomcadAPIClientTests {
         }
 
         let payload = BooksReceiptIngestRequest(
-            vault: "pump-shop",
+            tenantSlug: "pump-shop",
             filename: "../receipt.jpg",
             mimeType: "image/jpeg",
             contentData: Data([0xFF, 0xD8, 0xFF, 0xD9]),

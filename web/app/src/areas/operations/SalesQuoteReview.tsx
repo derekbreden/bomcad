@@ -23,7 +23,7 @@ import { quoteDraft, sampleQuoteDocument } from "./SalesQuoteDocument";
 import type { QuoteStudy } from "../engineering/quoteStudy";
 import { approvedChange, reviewMatches } from "../issues/engineeringReview";
 import type { Correction } from "./quoteCorrections";
-import { CorrectionTerms, QuoteCorrection } from "./QuoteCorrection";
+import { CorrectionTerms, QuoteCorrection, priorFromRevision, type PriorTerms, type QuoteRevisionSummary } from "./QuoteCorrection";
 import { workspaceSalesCopy } from "../books/workspaceSalesCopy";
 import { WorkspaceServiceSale } from "./WorkspaceServiceSale";
 import { savedServiceSalePdf } from "./guest/guestSalesCopy";
@@ -36,9 +36,7 @@ interface ReviewProps {
   company: string;
   seller: string;
   quote: UnifiedQuoteRow;
-  original?: UnifiedQuoteRow;
   correction?: Correction;
-  onOpenQuote: (id: string) => void;
   onCorrect: (study: QuoteStudy) => void;
   email: string;
   live: boolean;
@@ -65,7 +63,7 @@ interface ReviewProps {
   onReply?: (input: ReplyInput) => void;
 }
 
-export function SalesQuoteReview({ tenant, company, seller, quote, original, correction, onOpenQuote, onCorrect, email, live, canWrite, canRevise, canReviseEstimate, canOrder, canInvoice, serviceCompany, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onOpenInvoice, onRevise, onHistory, onReply }: ReviewProps) {
+export function SalesQuoteReview({ tenant, company, seller, quote, correction, onCorrect, email, live, canWrite, canRevise, canReviseEstimate, canOrder, canInvoice, serviceCompany, canCreateItem, kinds, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onOpenInvoice, onRevise, onHistory, onReply }: ReviewProps) {
   const client = useQueryClient();
   const { navigate } = useAppState();
   const [channel, setChannel] = useState("");
@@ -88,6 +86,21 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
   for (const id of demand.keys()) if (nonStock(kinds?.get(id))) demand.delete(id);
   const study = studyOf(quote);
   const decision = useStudyDecision(tenant, study);
+  const revisionsQuery = useQuery({
+    queryKey: ["quote-revisions", tenant, quote.id],
+    queryFn: async () => (await bomcadApi.listQuoteRevisions(tenant, quote.id)) as unknown as {
+      revisions: QuoteRevisionSummary[];
+    },
+    enabled: live && quote.revision > 1 && Boolean(study) && !correction,
+    retry: false,
+  });
+  const priorRevision = study && !correction
+    ? [...(revisionsQuery.data?.revisions ?? [])]
+        .filter((r) => r.revision < quote.revision)
+        .reverse()
+        .map((r) => priorFromRevision(quote, r))
+        .find((p): p is PriorTerms => Boolean(p && p.study.toRevision !== study.toRevision))
+    : undefined;
   const held = study && quote.status.toLowerCase() === "draft" && !quote.convertedSoId &&
     decision.data && !decision.isFetching && !decision.isError && reviewMatches(decision.data.issue, study) &&
     editableReturn(tenant, decision.data, quote.id) ? decision.data.issue : undefined;
@@ -183,7 +196,6 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           <span className={`sq-status is-${stage}`} data-testid={`quote-status-${quote.id}`}>{label}</span>
           <SourceOrder quote={quote} onOpen={onOpenOrder}/>
           {live && <button type="button" className="btn-link" onClick={onHistory}><History size={14}/> History</button>}
-          {original && <button type="button" className="btn-link" onClick={() => onOpenQuote(original.id)}>Original quote · {original.id}</button>}
           {active && canRevise && !correction && ["draft", "sent", "closed"].includes(stage) && quote.status !== "converted" && (
             <button type="button" className="btn-link" data-testid={`quote-revise-${quote.id}`} onClick={onRevise}>Revise quote</button>
           )}
@@ -207,8 +219,8 @@ export function SalesQuoteReview({ tenant, company, seller, quote, original, cor
           </div>
           {createOrder}
         </div>}
-        {correction && <QuoteCorrection quote={quote} change={correction} onOpen={onOpenQuote} onCorrect={canWrite ? onCorrect : undefined}/>}
-        {study && original && !correction && <CorrectionTerms original={original} quote={quote} revised={study} price={formatMoney(quote.lines[0].unit_price)}
+        {correction && <QuoteCorrection quote={quote} change={correction} onCorrect={canWrite ? onCorrect : undefined}/>}
+        {study && priorRevision && !correction && <CorrectionTerms prior={priorRevision} quote={quote} revised={study} price={formatMoney(quote.lines[0].unit_price, quote.currency)}
           total={quote.totalDisplay} shipDate={shipDate || ""} validUntil={quote.validUntil || ""}/>}
         {!accepted && batches.length > 0 && stage !== "closed" && stage !== "converted" &&
           <OptionDelivery key={quantity} studies={quantity ? batches.filter(b => String(b.quantity) === quantity) : batches} tenant={tenant} company={company} live={live} requested={shipDate}/>}

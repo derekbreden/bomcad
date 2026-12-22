@@ -49,7 +49,7 @@ import type {
   AllocationBasis,
   LandedCostCharge,
   LandedCostRequest,
-  WriteCheckV2Request,
+  WriteCheckRequest,
 } from "../../types/domain";
 import {
   VoidCheckConfirmModal,
@@ -622,7 +622,7 @@ export function MoneyOutView() {
     if (isLiveServerConnected) {
       setWritingCheck(true);
       try {
-        const writeReq: WriteCheckV2Request = {
+        const writeReq: WriteCheckRequest = {
           issue_method: choice === "handwritten" ? "handwritten" : "queued",
           check_number: checkNumber.trim() || undefined,
           bank_account_code: checkBankAccount,

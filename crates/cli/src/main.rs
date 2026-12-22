@@ -890,7 +890,10 @@ mod tests {
     fn help_and_primer_point_at_what_the_command_prints() {
         let mut command = cli();
         let help = command.render_long_help().to_string();
-        assert!(help.contains("Start with `bomcad reference`"), "{help}");
+        assert!(
+            help.contains("Start with `bomcad serve") && help.contains("`bomcad reference`"),
+            "{help}"
+        );
         let primer = primer();
         assert!(primer.starts_with(bomcad_tools::INSTRUCTIONS), "the primer is what an agent reads on connecting");
         assert!(primer.contains("project, costs, rules, links, picks, requests"), "{primer}");

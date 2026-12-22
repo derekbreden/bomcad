@@ -366,6 +366,7 @@ fn test_shortage_copilot_rejects_clashing_3d_substitute_and_recommends_verified_
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Make,
                 unit_cost: dec("250.00"),
+                ..Default::default()
             },
             MrpPart {
                 part_id: PartId::new("VT-MOTOR-STD"),
@@ -375,6 +376,7 @@ fn test_shortage_copilot_rejects_clashing_3d_substitute_and_recommends_verified_
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: dec("800.00"),
+                ..Default::default()
             },
         ],
         bom_edges: vec![BomEdge::new("VT-MCR-600", "VT-MOTOR-STD", Decimal::ONE)],
@@ -388,6 +390,7 @@ fn test_shortage_copilot_rejects_clashing_3d_substitute_and_recommends_verified_
             due_date,
             qty: dec("5"),
         }],
+        ..Default::default()
     };
 
     let baseline_mrp = run_mrp(&mrp_input).expect("run baseline mrp");
@@ -1910,6 +1913,7 @@ fn test_shortage_copilot_rejects_tight_clearance_and_handles_fallback_mrp_draft_
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Make,
                 unit_cost: dec("100"),
+                ..Default::default()
             },
             MrpPart {
                 part_id: PartId::new("COMP-LONG"),
@@ -1919,6 +1923,7 @@ fn test_shortage_copilot_rejects_tight_clearance_and_handles_fallback_mrp_draft_
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: dec("400"),
+                ..Default::default()
             },
         ],
         bom_edges: vec![BomEdge::new("ASM-1", "COMP-LONG", Decimal::ONE)],
@@ -1932,6 +1937,7 @@ fn test_shortage_copilot_rejects_tight_clearance_and_handles_fallback_mrp_draft_
             due_date: d(2026, 4, 8),
             qty: dec("4"),
         }],
+        ..Default::default()
     };
 
     // Candidate motor with radius 59.4 mm inside 60.0 mm bore -> ~0.6 mm gap, BELOW min_gap 2.0 mm!
@@ -2548,6 +2554,7 @@ fn rt4_p0_09_rbac_and_ap_sod_buyer_cannot_approve_or_execute_eco_or_ap() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Make,
                 unit_cost: dec("1000"),
+                ..Default::default()
             },
             MrpPart {
                 part_id: PartId::new("MOTOR-OLD"),
@@ -2557,6 +2564,7 @@ fn rt4_p0_09_rbac_and_ap_sod_buyer_cannot_approve_or_execute_eco_or_ap() {
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: dec("500"),
+                ..Default::default()
             },
         ],
         bom_edges: vec![BomEdge::new("ASSY-A", "MOTOR-OLD", Decimal::ONE)],
@@ -2570,6 +2578,7 @@ fn rt4_p0_09_rbac_and_ap_sod_buyer_cannot_approve_or_execute_eco_or_ap() {
             due_date: d(2026, 4, 15),
             qty: dec("2"),
         }],
+        ..Default::default()
     };
     let short_rep = run_shortage_copilot(
         &ShortageCopilotRequest {
@@ -3041,6 +3050,7 @@ fn rt3_p2_010_shortage_copilot_and_approval_queue_enforce_sto_source_company_sco
             lot_sizing: LotSizingRule::LotForLot,
             make_or_buy: MakeOrBuy::Buy,
             unit_cost: dec("800.00"),
+            ..Default::default()
         }],
         bom_edges: vec![],
         initial_stock: BTreeMap::new(),
@@ -3053,6 +3063,7 @@ fn rt3_p2_010_shortage_copilot_and_approval_queue_enforce_sto_source_company_sco
             due_date: d(2026, 4, 10),
             qty: dec("5"),
         }],
+        ..Default::default()
     };
     let foreign_opt = CrossPlantStockOption {
         from_company: CompanyCode::new("DE01"),
@@ -4942,6 +4953,7 @@ fn regression_rt4_p1_01_shortage_copilot_all_pairs_sweep_rejects_unlisted_solid_
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Make,
                 unit_cost: dec("200"),
+                ..Default::default()
             },
             MrpPart {
                 part_id: PartId::new("ORIG-PART"),
@@ -4951,6 +4963,7 @@ fn regression_rt4_p1_01_shortage_copilot_all_pairs_sweep_rejects_unlisted_solid_
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: dec("50"),
+                ..Default::default()
             },
         ],
         bom_edges: vec![BomEdge::new("ASSY-3S", "ORIG-PART", dec("1"))],
@@ -4964,6 +4977,7 @@ fn regression_rt4_p1_01_shortage_copilot_all_pairs_sweep_rejects_unlisted_solid_
         }],
         initial_stock,
         scheduled_receipts: Vec::new(),
+        ..Default::default()
     };
 
     let candidate = SubstituteCandidate {
@@ -6784,6 +6798,7 @@ fn rt4_p1_04_shortage_copilot_po_ids_include_sanitized_vendor_and_never_collide(
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Make,
                 unit_cost: dec("500"),
+                ..Default::default()
             },
             MrpPart {
                 part_id: PartId::new("PART-SHORT"),
@@ -6793,6 +6808,7 @@ fn rt4_p1_04_shortage_copilot_po_ids_include_sanitized_vendor_and_never_collide(
                 lot_sizing: LotSizingRule::LotForLot,
                 make_or_buy: MakeOrBuy::Buy,
                 unit_cost: dec("100"),
+                ..Default::default()
             },
         ],
         bom_edges: vec![BomEdge::new("ASM-TOP", "PART-SHORT", Decimal::ONE)],
@@ -6806,6 +6822,7 @@ fn rt4_p1_04_shortage_copilot_po_ids_include_sanitized_vendor_and_never_collide(
             due_date: planning_date + chrono::Duration::days(5),
             qty: dec("5"),
         }],
+        ..Default::default()
     };
 
     // 1. Two expedite vendors for the SAME shortage part in the SAME run -> distinct vendor-tagged PO-EXP IDs!

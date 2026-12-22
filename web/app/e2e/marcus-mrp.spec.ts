@@ -52,17 +52,19 @@ test("Marcus approves eligible requests, checks source records and finds Invento
 
   await page.getByTestId("sidebar-ops.master").click();
   const records = page.getByRole("combobox", { name: "Showing" });
-  expect(await records.locator("option").allTextContents()).toEqual(expect.arrayContaining([
+  const options = await records.locator("option").allTextContents();
+  expect(options).toEqual(expect.arrayContaining([
     "Companies", "Plants", "Warehouse Bins", "Customers", "Vendors", "Items / Parts",
     "Service Items", "BOMs", "Routings", "Work Centers", "Sales Orders", "Quotes & Estimates",
-    "Work Orders", "Purchase Orders", "Purchase Requisitions", "Planned Orders",
+    "Work Orders", "Purchase Requisitions", "Planned Orders",
   ]));
+  expect(options).not.toContain("Purchase Orders");
   await records.selectOption({ label: "Work Centers" });
   await expect(page.getByRole("row").filter({ hasText: "WC-HAAS-VF4" })).toContainText("92% load");
-  await records.selectOption({ label: "Purchase Orders" });
-  await page.getByRole("row").filter({ hasText: "PO-4418" }).click();
-  await expect(page.getByTestId("inspector-record-id")).toHaveText("PO-4418");
-  await expect(page.getByTestId("properties-inspector")).toContainText("$8,420.00");
+  await records.selectOption({ label: "Purchase Requisitions" });
+  await page.getByRole("row").filter({ hasText: "PR-2026-309" }).click();
+  await expect(page.getByTestId("inspector-record-id")).toHaveText("PR-2026-309");
+  await expect(page.getByTestId("properties-inspector")).toContainText("$648.00");
   await page.getByRole("button", { name: "Close Properties Inspector" }).click();
 
   await page.keyboard.press("ControlOrMeta+k");

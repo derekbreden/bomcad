@@ -19,8 +19,70 @@ function geometry(study: QuoteStudy) {
   return l ? [l.pair && Number((clampCenters + l.move.distance).toFixed(3)) + " mm centers", dimension(l.gap)].filter(Boolean).join(" · ") : "";
 }
 
+export interface PriorTerms {
+  id: string;
+  revision: number;
+  customerName: string;
+  statusLabel: string;
+  accepted: boolean;
+  customerPo?: string;
+  unitPrice: string;
+  totalDisplay: string;
+  shipDate?: string;
+  validUntil?: string;
+  study: QuoteStudy;
+}
+
+export interface QuoteRevisionSummary {
+  revision: number;
+  valid_until?: string | null;
+  grand_total?: string | null;
+  accepted_at?: string | null;
+  customer_po?: string | null;
+  lines?: Array<{ unit_price: string; configuration_json?: Record<string, unknown> | null }>;
+  study?: QuoteStudy | null;
+}
+
+export function priorFromQuote(quote: UnifiedQuoteRow): PriorTerms | undefined {
+  const study = studyOf(quote);
+  if (!study || !quote.lines[0]) return;
+  return {
+    id: quote.id,
+    revision: quote.revision,
+    customerName: quote.customerName,
+    statusLabel: salesQuoteLabel(quote),
+    accepted: quoteStage(quote) === "accepted",
+    customerPo: quote.customerPo,
+    unitPrice: quote.lines[0].unit_price,
+    totalDisplay: quote.totalDisplay,
+    shipDate: requestedShipDate(quote),
+    validUntil: quote.validUntil,
+    study,
+  };
+}
+
+export function priorFromRevision(quote: UnifiedQuoteRow, rev: QuoteRevisionSummary): PriorTerms | undefined {
+  const study = rev.study ?? (rev.lines?.[0]?.configuration_json?.study as QuoteStudy | undefined);
+  if (!study?.partId || !study.toRevision || !rev.lines?.[0]) return;
+  const rawShip = rev.lines[0].configuration_json?.requested_ship_date;
+  const shipDate = typeof rawShip === "string" && /^\d{4}-\d\d-\d\d$/.test(rawShip) ? rawShip : undefined;
+  return {
+    id: quote.id,
+    revision: rev.revision,
+    customerName: quote.customerName,
+    statusLabel: rev.accepted_at ? "Accepted" : "Revised",
+    accepted: Boolean(rev.accepted_at),
+    customerPo: rev.customer_po ?? undefined,
+    unitPrice: rev.lines[0].unit_price,
+    totalDisplay: rev.grand_total != null ? formatMoney(rev.grand_total, quote.currency) : "—",
+    shipDate,
+    validUntil: rev.valid_until ?? undefined,
+    study,
+  };
+}
+
 interface Terms {
-  original: UnifiedQuoteRow;
+  prior: PriorTerms;
   quote?: UnifiedQuoteRow;
   revised: QuoteStudy;
   total: string;
@@ -29,36 +91,36 @@ interface Terms {
   validUntil: string;
 }
 
-export function CorrectionTerms({ original, quote, revised, price, total, shipDate, validUntil }: Terms) {
-  const old = studyOf(original)!;
+export function CorrectionTerms({ prior, quote, revised, price, total, shipDate, validUntil }: Terms) {
+  const old = prior.study;
+  const nextRevision = quote?.revision ?? prior.revision + 1;
   const accepted = quote && ["accepted", "converted"].includes(quoteStage(quote));
   const changes = [
     ["Revision", old.toRevision, revised.toRevision],
     ["Layout", geometry(old), geometry(revised)],
     ["Quantity", old.quantity + " " + old.unit, revised.quantity + " " + revised.unit],
-    ["Unit price", formatMoney(original.lines[0].unit_price), price],
-    ["Total", original.totalDisplay, total],
-    ["Ship date", date(requestedShipDate(original)), date(shipDate)],
-    ["Valid until", date(original.validUntil), date(validUntil)],
+    ["Unit price", formatMoney(prior.unitPrice, quote?.currency), price],
+    ["Total", prior.totalDisplay, total],
+    ["Ship date", date(prior.shipDate), date(shipDate)],
+    ["Valid until", date(prior.validUntil), date(validUntil)],
   ];
   return <section className="sq-correction" aria-label="Compare quote terms">
-    <h2>Customer terms · {original.customerName}</h2>
-    <table><thead><tr><th>Terms</th><th>{original.id} · {salesQuoteLabel(original)}</th><th>{quote?.id || "New offer"} · {revised.ticketId}</th></tr></thead>
+    <h2>Customer terms · {prior.customerName}</h2>
+    <table><thead><tr><th>Terms</th><th>Revision {prior.revision} · {prior.statusLabel}</th><th>Revision {nextRevision} · {revised.ticketId}</th></tr></thead>
       <tbody>{changes.filter(([,a,b]) => a || b).map(([label,a,b]) =>
         <tr key={label}><th>{label}</th><td>{a || "—"}</td><td className={a === b ? "" : "sq-updated"}>{b || "—"}</td></tr>)}</tbody>
     </table>
-    {quoteStage(original) === "accepted" && <small>{original.customerPo || "Customer acceptance"} stays with {original.id}.{" "}
-      {accepted ? "Customer accepted " + quote.id + (quote.customerPo ? " · " + quote.customerPo : "") :
-        "The new offer needs its own acceptance."}</small>}
+    {prior.accepted && <small>{prior.customerPo || "Customer acceptance"} stays with Revision {prior.revision}.{" "}
+      {accepted ? `Customer accepted Revision ${nextRevision}${quote.customerPo ? " · " + quote.customerPo : ""}` :
+        `Revision ${nextRevision} needs its own acceptance.`}</small>}
   </section>;
 }
 
-export function QuoteCorrection({ quote, change, onCorrect, onOpen }: {
-  quote: UnifiedQuoteRow; change: Correction; onCorrect?: (study: QuoteStudy) => void; onOpen: (id: string) => void;
+export function QuoteCorrection({ quote, change, onCorrect }: {
+  quote: UnifiedQuoteRow; change: Correction; onCorrect?: (study: QuoteStudy) => void;
 }) {
   const { navigate } = useAppState();
-  const { latest, original, replacement, draft } = change;
-  const revision = draft ?? studyOf(replacement);
+  const { latest, original, draft } = change;
   const first = studyOf(quote);
   const note = reviewEntries(needsRevision(latest) ? latest : original).at(-1);
   const open = () => {
@@ -67,17 +129,15 @@ export function QuoteCorrection({ quote, change, onCorrect, onOpen }: {
   };
   return <section className="sq-correction" aria-label="Engineering follow-up">
     <div className="sq-document-bar">
-      <h2>{replacement ? "Revised quote" : draft ? "Correction approved" : "Order on hold"}</h2>
+      <h2>{draft ? "Correction approved" : "Order on hold"}</h2>
       <button type="button" className="btn-link" onClick={open}>{latest.key} · {reviewStatus(latest)}</button>
     </div>
-    {revision && <strong>{["Rev " + revision.toRevision, geometry(revision)].filter(Boolean).join(" · ")}</strong>}
+    {draft && <strong>{["Rev " + draft.toRevision, geometry(draft)].filter(Boolean).join(" · ")}</strong>}
     {note && <p><strong>{note.by}</strong> · {note.note}</p>}
     {quoteStage(quote) === "accepted" && <small>Customer accepted {quote.id}{first && " · Rev " + first.toRevision}
       {quote.customerPo && " · " + quote.customerPo} · {quote.totalDisplay}</small>}
-    {replacement ? <button type="button" className="btn" onClick={() => onOpen(replacement.id)}>
-      Open {replacement.id} · {salesQuoteLabel(replacement)} <ArrowRight size={14}/></button> :
-      draft && onCorrect ? <button type="button" className="btn btn-primary" onClick={() => onCorrect(draft)}>
-        Review corrected quote <ArrowRight size={14}/></button> :
+    {draft && onCorrect ? <button type="button" className="btn btn-primary" onClick={() => onCorrect(draft)}>
+      Review corrected quote <ArrowRight size={14}/></button> :
       <button type="button" className="btn" onClick={open}>Open {latest.key} in Tickets <ArrowRight size={14}/></button>}
   </section>;
 }

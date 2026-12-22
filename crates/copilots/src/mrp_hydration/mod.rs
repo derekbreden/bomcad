@@ -25,8 +25,8 @@ use bomcad_mrp::sap_extensions::{
     BatchExpiryRecord, DateEffectiveBomEdge, QuotaArrangement, SourceListEntry,
 };
 use bomcad_mrp::{
-    ApsConfig, DemandSource, DependentReservation, IndependentDemand, MakeOrBuyV2, MrpPartV2,
-    MrpV2Input, PlannedOrder, PlannedOrderKind, PlanningSegment, PlanningStrategy, PlantBomEdge,
+    ApsConfig, DemandSource, DependentReservation, IndependentDemand, MakeOrBuy, MrpPart,
+    MrpInput, PlannedOrder, PlannedOrderKind, PlanningSegment, PlanningStrategy, PlantBomEdge,
     PlantPartKey, PmBreakdownOutage, ScheduledReceipt, SupplySource,
 };
 use bomcad_ops::{
@@ -56,7 +56,7 @@ pub struct HydratedTenantMrp {
     pub company: CompanyCode,
     pub default_plant: PlantId,
     pub currency: Currency,
-    pub mrp_input: MrpV2Input,
+    pub mrp_input: MrpInput,
     pub aps_config: Option<ApsConfig>,
     pub pm_outages: Vec<PmBreakdownOutage>,
     pub excluded_q_stock_count: usize,
@@ -127,7 +127,7 @@ pub fn hydrate_live_tenant_mrp(
         .map(|s| s.data.clone())
         .collect();
 
-    let mut mrp_input = MrpV2Input::new(planning_date, default_calendar.clone());
+    let mut mrp_input = MrpInput::new(planning_date, default_calendar.clone());
     mrp_input.isolate_wbs_segments = true;
     mrp_input.plant_calendars = plant_calendars.clone();
 
@@ -211,7 +211,7 @@ pub fn hydrate_live_tenant_mrp(
         if item.plant_mrp.is_empty() {
             let plant = default_plant.clone();
             let has_bom = bom_parents_by_plant.contains(&(item.id.clone(), plant.clone()));
-            let mut part = MrpPartV2::from_master(&item, &plant, &PlantMrpSettings::default(), has_bom);
+            let mut part = MrpPart::from_master(&item, &plant, &PlantMrpSettings::default(), has_bom);
             if phantom_children_from_bom.contains(&(item.id.clone(), plant.clone())) {
                 part.is_phantom = true;
             }
@@ -232,7 +232,7 @@ pub fn hydrate_live_tenant_mrp(
                         .or_insert_with(|| BusinessCalendar::from_code(cal_code, "", plan_year));
                 }
                 let has_bom = bom_parents_by_plant.contains(&(item.id.clone(), plant.clone()));
-                let mut part = MrpPartV2::from_master(&item, &plant, settings, has_bom);
+                let mut part = MrpPart::from_master(&item, &plant, settings, has_bom);
                 if phantom_children_from_bom.contains(&(item.id.clone(), plant.clone())) {
                     part.is_phantom = true;
                 }
@@ -251,19 +251,19 @@ pub fn hydrate_live_tenant_mrp(
                     .get(plant.as_str())
                     .cloned()
                     .unwrap_or_default();
-                let mut part = MrpPartV2::from_master(item, plant, &settings, is_parent);
+                let mut part = MrpPart::from_master(item, plant, &settings, is_parent);
                 if phantom_children_from_bom.contains(&(pid.clone(), plant.clone())) {
                     part.is_phantom = true;
                 }
                 mrp_input.parts.push(part);
             } else {
-                let mut part = MrpPartV2::new(
+                let mut part = MrpPart::new(
                     pid.clone(),
                     plant.clone(),
                     if is_parent {
-                        MakeOrBuyV2::Make
+                        MakeOrBuy::Make
                     } else {
-                        MakeOrBuyV2::Buy
+                        MakeOrBuy::Buy
                     },
                     5,
                     Decimal::ZERO,
@@ -958,7 +958,7 @@ pub fn hydrate_live_tenant_mrp(
     let register_demand_part = |part_id: &PartId,
                                 plant: &PlantId,
                                 registered: &mut BTreeSet<(PartId, PlantId)>,
-                                input: &mut MrpV2Input| {
+                                input: &mut MrpInput| {
         if registered.insert((part_id.clone(), plant.clone())) {
             if let Some(it) = items_by_id.get(part_id) {
                 let settings = it
@@ -969,12 +969,12 @@ pub fn hydrate_live_tenant_mrp(
                 let has_bom = bom_parents_by_plant.contains(&(part_id.clone(), plant.clone()));
                 input
                     .parts
-                    .push(MrpPartV2::from_master(it, plant, &settings, has_bom));
+                    .push(MrpPart::from_master(it, plant, &settings, has_bom));
             } else {
-                input.parts.push(MrpPartV2::new(
+                input.parts.push(MrpPart::new(
                     part_id.clone(),
                     plant.clone(),
-                    MakeOrBuyV2::Make,
+                    MakeOrBuy::Make,
                     5,
                     Decimal::ZERO,
                 ));

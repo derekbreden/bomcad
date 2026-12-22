@@ -131,12 +131,13 @@ proptest! {
                             date: day(),
                             due_date: None,
                             printed_reference: id,
-                            amount: Decimal::new(cents as i64, 2),
+                            amount: Some(Decimal::new(cents as i64, 2)),
                             offset_account: Some("6400".into()),
                             description: "Supply".into(),
                             receipt_id: None,
                             attachment_id: None,
                             sign_off: owner(),
+                            ..Default::default()
                         },
                     );
                     if bill_face[slot] == 0 {
@@ -190,6 +191,7 @@ proptest! {
                             pay_from_account: "1100".into(),
                             reference: pay_id,
                             sign_off: owner(),
+                            ..Default::default()
                         },
                     );
                     let amt = cents as u128;

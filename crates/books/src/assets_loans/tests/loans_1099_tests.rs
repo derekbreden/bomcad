@@ -8,7 +8,7 @@ fn section_179_business_income_carryforward_prevents_double_deduction_and_recove
     // Asset 1: $100,000 7-yr tractor with full $100,000 § 179 election and 100% OBBBA bonus enabled.
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "CF-FULL-179".into(),
             name: "Row Crop Tractor".into(),
             category: "machinery".into(),
@@ -41,7 +41,7 @@ fn section_179_business_income_carryforward_prevents_double_deduction_and_recove
 
     let yr1 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "CF-2025".into(),
             tax_year: 2025,
             posting_date: d(2025, 12, 31),
@@ -70,7 +70,7 @@ fn section_179_business_income_carryforward_prevents_double_deduction_and_recove
 
     let yr2 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "CF-2026".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -89,7 +89,7 @@ fn section_179_business_income_carryforward_prevents_double_deduction_and_recove
 
     let yr3 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "CF-2027".into(),
             tax_year: 2027,
             posting_date: d(2027, 12, 31),
@@ -108,7 +108,7 @@ fn section_179_business_income_carryforward_prevents_double_deduction_and_recove
 
     let yr4 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "CF-2028".into(),
             tax_year: 2028,
             posting_date: d(2028, 12, 31),
@@ -124,7 +124,7 @@ fn section_179_business_income_carryforward_prevents_double_deduction_and_recove
     // A second 2025 run in the same workspace cannot reuse the $30,000 business income limit already consumed by CF-FULL-179.
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "CF-SECOND-179".into(),
             name: "Grain Cart".into(),
             category: "machinery".into(),
@@ -156,7 +156,7 @@ fn section_179_business_income_carryforward_prevents_double_deduction_and_recove
     .unwrap();
     let capped_same_year = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "CF-2025-SECOND".into(),
             tax_year: 2025,
             posting_date: d(2025, 12, 31),
@@ -174,7 +174,7 @@ fn section_179_business_income_carryforward_prevents_double_deduction_and_recove
     let (_tmp2, ws) = farm_books();
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "CF-PARTIAL-179".into(),
             name: "16-Row Planter".into(),
             category: "machinery".into(),
@@ -207,7 +207,7 @@ fn section_179_business_income_carryforward_prevents_double_deduction_and_recove
 
     let p1 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "CF-P-2025".into(),
             tax_year: 2025,
             posting_date: d(2025, 12, 31),
@@ -225,7 +225,7 @@ fn section_179_business_income_carryforward_prevents_double_deduction_and_recove
 
     let p2 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "CF-P-2026".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -243,7 +243,7 @@ fn section_179_business_income_carryforward_prevents_double_deduction_and_recove
     for yr in 2027..=2032 {
         post_depreciation_run(
             &ws,
-            PostDepreciationRunV2Request {
+            PostDepreciationRunRequest {
                 run_id: format!("CF-P-{yr}"),
                 tax_year: yr,
                 posting_date: d(yr, 12, 31),
@@ -334,7 +334,7 @@ fn obbba_2025_defaults_for_2025_plus_and_enforces_jan_19_bonus_cutoff() {
     ] {
         register_fixed_asset(
             &ws,
-            RegisterFixedAssetV2Request {
+            RegisterFixedAssetRequest {
                 asset_id: id.into(),
                 name: id.into(),
                 category: "machinery".into(),
@@ -368,7 +368,7 @@ fn obbba_2025_defaults_for_2025_plus_and_enforces_jan_19_bonus_cutoff() {
 
     let run = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "OBBBA-CUTOFF-2025".into(),
             tax_year: 2025,
             posting_date: d(2025, 12, 31),
@@ -528,7 +528,7 @@ fn multi_bill_check_counts_all_bills_and_classifies_ap_vet_and_unprofiled_vendor
     use std::sync::Arc;
     use bomcad_erp_core::CompanyCode;
     use bomcad_platform_db::TenantDb;
-    use crate::checks::{WriteCheckV2Request, write_check};
+    use crate::checks::{WriteCheckRequest, write_check};
 
     let dir = tempfile::tempdir().unwrap();
     let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
@@ -600,9 +600,10 @@ fn multi_bill_check_counts_all_bills_and_classifies_ap_vet_and_unprofiled_vendor
             receipt_id: None,
             offset_account: Some("6130".into()),
             description: "North 80 combining".into(),
-            amount: dec("1100.00"),
+            amount: Some(dec("1100.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -618,15 +619,16 @@ fn multi_bill_check_counts_all_bills_and_classifies_ap_vet_and_unprofiled_vendor
             receipt_id: None,
             offset_account: Some("6130".into()),
             description: "South 80 combining".into(),
-            amount: dec("1300.00"),
+            amount: Some(dec("1300.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
     write_check(
         &ws,
-        WriteCheckV2Request {
+        WriteCheckRequest {
             issue_method: None,
             check_id: Some("CHK-MB-COMB".into()),
             check_number: Some("4001".into()),
@@ -675,9 +677,10 @@ fn multi_bill_check_counts_all_bills_and_classifies_ap_vet_and_unprofiled_vendor
             receipt_id: None,
             offset_account: Some("6310".into()),
             description: "Spring herd vaccinations".into(),
-            amount: dec("1400.00"),
+            amount: Some(dec("1400.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -693,15 +696,16 @@ fn multi_bill_check_counts_all_bills_and_classifies_ap_vet_and_unprofiled_vendor
             receipt_id: None,
             offset_account: Some("6310".into()),
             description: "Pregnancy testing".into(),
-            amount: dec("1200.00"),
+            amount: Some(dec("1200.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
     write_check(
         &ws,
-        WriteCheckV2Request {
+        WriteCheckRequest {
             issue_method: None,
             check_id: Some("CHK-MB-VETPC".into()),
             check_number: Some("4002".into()),
@@ -734,9 +738,10 @@ fn multi_bill_check_counts_all_bills_and_classifies_ap_vet_and_unprofiled_vendor
             receipt_id: None,
             offset_account: Some("6310".into()),
             description: "Calf scours treatment".into(),
-            amount: dec("1150.00"),
+            amount: Some(dec("1150.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -752,15 +757,16 @@ fn multi_bill_check_counts_all_bills_and_classifies_ap_vet_and_unprofiled_vendor
             receipt_id: None,
             offset_account: Some("6310".into()),
             description: "Bull breeding soundness".into(),
-            amount: dec("1250.00"),
+            amount: Some(dec("1250.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
     write_check(
         &ws,
-        WriteCheckV2Request {
+        WriteCheckRequest {
             issue_method: None,
             check_id: Some("CHK-MB-UVET".into()),
             check_number: Some("4003".into()),
@@ -793,9 +799,10 @@ fn multi_bill_check_counts_all_bills_and_classifies_ap_vet_and_unprofiled_vendor
             receipt_id: None,
             offset_account: Some("6250".into()),
             description: "Combine hydraulic pump overhaul".into(),
-            amount: dec("2200.00"),
+            amount: Some(dec("2200.00")),
             attachment_id: None,
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -810,6 +817,7 @@ fn multi_bill_check_counts_all_bills_and_classifies_ap_vet_and_unprofiled_vendor
             pay_from_account: "1100".into(),
             reference: "ACH-REP-701".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -947,6 +955,7 @@ fn feeder_resale_livestock_disposals_report_gross_line_1a_and_basis_line_1b_on_s
                 serial_or_vin: None,
                 notes: name.into(),
                 sign_off: owner(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -966,6 +975,7 @@ fn feeder_resale_livestock_disposals_report_gross_line_1a_and_basis_line_1b_on_s
             is_cattle_or_horse: true,
             notes: "Sold at market decline".into(),
             sign_off: owner(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1019,6 +1029,7 @@ fn feeder_resale_livestock_disposals_report_gross_line_1a_and_basis_line_1b_on_s
                 is_cattle_or_horse: true,
                 notes: did.into(),
                 sign_off: owner(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1237,7 +1248,7 @@ fn partial_herd_cull_preserves_prior_year_schedule_ties_1590_and_scales_sec179()
     // Register a 10-head breeding herd in 2025 with $25,000 basis and $10,000 § 179 election.
     register_fixed_asset(
         &ws,
-        RegisterFixedAssetV2Request {
+        RegisterFixedAssetRequest {
             asset_id: "HERD-SEC179-10".into(),
             name: "Purchased Angus Breeding Herd (10 Head)".into(),
             category: "livestock".into(),
@@ -1271,7 +1282,7 @@ fn partial_herd_cull_preserves_prior_year_schedule_ties_1590_and_scales_sec179()
     // 2025 depreciation: $10,000 § 179 + 20% MACRS Yr 1 on remaining $15,000 = $13,000.
     let run25 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "DEP-HERD-2025".into(),
             tax_year: 2025,
             posting_date: d(2025, 12, 31),
@@ -1299,7 +1310,7 @@ fn partial_herd_cull_preserves_prior_year_schedule_ties_1590_and_scales_sec179()
     // Cull 3 of 10 head in 2026: clears $7,500 cost basis and $3,900 accumulated depreciation.
     let cull = dispose_fixed_asset(
         &ws,
-        DisposeFixedAssetV2Request {
+        DisposeFixedAssetRequest {
             disposal_id: "CULL-HERD-2026-3HD".into(),
             asset_id: "HERD-SEC179-10".into(),
             disposal_date: d(2026, 4, 15),
@@ -1336,7 +1347,7 @@ fn partial_herd_cull_preserves_prior_year_schedule_ties_1590_and_scales_sec179()
     // MACRS 5-year Yr 2 (32%) * $10,500 = $3,360.00.
     let run26 = post_depreciation_run(
         &ws,
-        PostDepreciationRunV2Request {
+        PostDepreciationRunRequest {
             run_id: "DEP-HERD-2026".into(),
             tax_year: 2026,
             posting_date: d(2026, 12, 31),
@@ -1483,6 +1494,7 @@ fn farm_mortgage_flag_and_2530_routing_separates_line_21a_and_21b() {
             name: "East Pasture Mortgage Payable".into(),
             account_type: AccountType::Liability,
             role: AccountRole::LoanPayable,
+            parent_code: None,
             tax_line_hint: None,
             sign_off: owner(),
         },

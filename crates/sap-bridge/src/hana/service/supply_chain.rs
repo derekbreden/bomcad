@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use bomcad_erp_core::{BusinessCalendar, Currency, Money, PartId, PlantId, VendorId};
 use bomcad_ledger::StockLedger;
 use bomcad_mrp::{
-    DemandSource, DependentReservation, IndependentDemand, LotSizingPolicy, MakeOrBuyV2, MrpPartV2,
-    MrpType, MrpV2Input, PlannedOrder, PlannedOrderKind, PlanningSegment, ScheduledReceipt,
+    DemandSource, DependentReservation, IndependentDemand, LotSizingPolicy, MakeOrBuy, MrpPart,
+    MrpType, MrpInput, PlannedOrder, PlannedOrderKind, PlanningSegment, ScheduledReceipt,
     SupplySource,
     sap_extensions::{
         BatchExpiryRecord, DateEffectiveBomEdge, QuotaArrangement, QuotaArrangementItem,
@@ -17,8 +17,8 @@ use bomcad_mrp::{
 };
 use bomcad_platform_db::TenantDb;
 use bomcad_procure::sap_extensions::{
-    EkbeHistoryRowV2, PoExecutionState, QmInspectionHold, SourceListRule, SubcontractMovement,
-    UsageDecisionCode, check_source_list_vendor, reconcile_ekbe_history_v2,
+    EkbeHistoryRow, PoExecutionState, QmInspectionHold, SourceListRule, SubcontractMovement,
+    UsageDecisionCode, check_source_list_vendor, reconcile_ekbe_history,
     reconcile_qm_holds_against_insme, reconcile_subcon_541_543, select_eord_source,
 };
 use chrono::Datelike;
@@ -636,8 +636,8 @@ pub fn get_mrp_plan(db: &TenantDb, query: &MrpPlanQuery) -> HanaServiceResult<Va
 
     // Build MRP part definitions from MBEW standard costs and MARC planning parameters.
     let mut unit_cost_by_part_plant: BTreeMap<(PartId, PlantId), Decimal> = BTreeMap::new();
-    let mut make_or_buy_by_part_plant: BTreeMap<(PartId, PlantId), MakeOrBuyV2> = BTreeMap::new();
-    let mut mrp_parts: Vec<MrpPartV2> = mrp_proj
+    let mut make_or_buy_by_part_plant: BTreeMap<(PartId, PlantId), MakeOrBuy> = BTreeMap::new();
+    let mut mrp_parts: Vec<MrpPart> = mrp_proj
         .plant_materials
         .iter()
         .map(|m| {
@@ -646,11 +646,11 @@ pub fn get_mrp_plan(db: &TenantDb, query: &MrpPlanQuery) -> HanaServiceResult<Va
             let make_or_buy = if m.beskz.trim().eq_ignore_ascii_case("E")
                 || bom_parents.contains(&(part_id.clone(), plant_id.clone()))
             {
-                MakeOrBuyV2::Make
+                MakeOrBuy::Make
             } else {
-                MakeOrBuyV2::Buy
+                MakeOrBuy::Buy
             };
-            let lead_days = if matches!(make_or_buy, MakeOrBuyV2::Make) && m.dzeit_inhouse_days > 0
+            let lead_days = if matches!(make_or_buy, MakeOrBuy::Make) && m.dzeit_inhouse_days > 0
             {
                 m.dzeit_inhouse_days
             } else {
@@ -663,7 +663,7 @@ pub fn get_mrp_plan(db: &TenantDb, query: &MrpPlanQuery) -> HanaServiceResult<Va
 
             let safe_unit_cost = m.standard_unit_cost.max(Decimal::ZERO);
             let safe_safety_stock = m.eisbe.max(Decimal::ZERO);
-            let mut p = MrpPartV2::new(
+            let mut p = MrpPart::new(
                 part_id,
                 plant_id,
                 make_or_buy,
@@ -884,8 +884,8 @@ pub fn get_mrp_plan(db: &TenantDb, query: &MrpPlanQuery) -> HanaServiceResult<Va
                 "NB" | "PR" => PlannedOrderKind::Buy,
                 "LA" | "PE" | "KD" => PlannedOrderKind::Make,
                 _ => match make_or_buy_by_part_plant.get(&(part_id.clone(), plant_id.clone())) {
-                    Some(MakeOrBuyV2::Make) => PlannedOrderKind::Make,
-                    Some(MakeOrBuyV2::Transfer { source_plant, .. }) => {
+                    Some(MakeOrBuy::Make) => PlannedOrderKind::Make,
+                    Some(MakeOrBuy::Transfer { source_plant, .. }) => {
                         PlannedOrderKind::Transfer {
                             source_plant: source_plant.clone(),
                         }
@@ -938,11 +938,11 @@ pub fn get_mrp_plan(db: &TenantDb, query: &MrpPlanQuery) -> HanaServiceResult<Va
     {
         if seen_part_plant.insert((pid.clone(), pl.clone())) {
             let mob = if bom_parents.contains(&(pid.clone(), pl.clone())) {
-                MakeOrBuyV2::Make
+                MakeOrBuy::Make
             } else {
-                MakeOrBuyV2::Buy
+                MakeOrBuy::Buy
             };
-            mrp_parts.push(MrpPartV2::new(pid, pl, mob, 5, Decimal::ZERO));
+            mrp_parts.push(MrpPart::new(pid, pl, mob, 5, Decimal::ZERO));
         }
     }
 
@@ -995,7 +995,7 @@ pub fn get_mrp_plan(db: &TenantDb, query: &MrpPlanQuery) -> HanaServiceResult<Va
         }
     }
 
-    let mut base_input = MrpV2Input::new(as_of, BusinessCalendar::standard_mon_fri("HANA-MRP"));
+    let mut base_input = MrpInput::new(as_of, BusinessCalendar::standard_mon_fri("HANA-MRP"));
     base_input.parts = mrp_parts;
     base_input.plant_initial_stock = plant_initial_stock;
     base_input.scheduled_receipts = scheduled_receipts;
@@ -1311,11 +1311,11 @@ pub fn get_procure_orders(db: &TenantDb) -> HanaServiceResult<Value> {
         let mut eord_outcomes = Vec::new();
 
         for line in &po.lines {
-            let ekbe_rows: Vec<EkbeHistoryRowV2> = line
+            let ekbe_rows: Vec<EkbeHistoryRow> = line
                 .ekbe_history
                 .iter()
                 .enumerate()
-                .map(|(i, ev)| EkbeHistoryRowV2 {
+                .map(|(i, ev)| EkbeHistoryRow {
                     po_number: po.ebeln.clone(),
                     po_line: line.ebelp.clone(),
                     doc_number: ev.belnr.clone(),
@@ -1343,7 +1343,7 @@ pub fn get_procure_orders(db: &TenantDb) -> HanaServiceResult<Value> {
                 })
                 .collect();
 
-            let exec = reconcile_ekbe_history_v2(
+            let exec = reconcile_ekbe_history(
                 &po.ebeln,
                 &line.ebelp,
                 line.ordered_qty,

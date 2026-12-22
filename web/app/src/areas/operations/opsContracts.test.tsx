@@ -1427,27 +1427,6 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
           },
         });
       }
-      if (url.pathname.endsWith("/master/purchase-orders")) {
-        return jsonResp({
-          ok: true,
-          data: {
-            items: [
-              {
-                id: "PO-DRAFT-10",
-                version: 1,
-                archived: false,
-                data: { id: "PO-DRAFT-10", vendor_id: "VEND-1", status: "draft" },
-              },
-              {
-                id: "PO-ISSUED-11",
-                version: 2,
-                archived: false,
-                data: { id: "PO-ISSUED-11", vendor_id: "VEND-1", status: "issued" },
-              },
-            ],
-          },
-        });
-      }
       return jsonResp({ ok: true, data: { items: [] } });
     });
 
@@ -1490,13 +1469,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     fireEvent.change(picker, { target: { value: "requisitions" } });
     expect(screen.getByTestId("md-new-record-btn")).toBeInTheDocument();
 
-    fireEvent.change(picker, { target: { value: "purchase-orders" } });
-    expect(await screen.findByTestId("md-open-po-btn-PO-DRAFT-10")).toHaveTextContent("Open in Purchasing");
-    expect(screen.getByTestId("md-open-po-btn-PO-ISSUED-11")).toBeInTheDocument();
-    expect(screen.queryByTestId("md-archive-btn-PO-DRAFT-10")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("md-new-record-btn"));
-    expect(screen.getByTestId("md-new-record-btn")).toHaveTextContent(/New Draft PO/i);
-    expect(within(await screen.findByTestId("new-po-modal")).getByTestId("new-po-status-readonly")).toBeInTheDocument();
+    expect(Array.from(picker.options).map((o) => o.value)).not.toContain("purchase-orders");
   });
 
   it("PlanningApsView hides PO cancel actions for Planner while preserving WO cancel actions", async () => {

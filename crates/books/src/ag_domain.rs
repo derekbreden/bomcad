@@ -26,7 +26,7 @@ use crate::accounts::{
     AccountRole, build_finance_engine, load_accounts_catalog, require_active_account,
     resolve_account_by_role, small_biz_accounts,
 };
-use crate::builds_sales::{CreateInvoiceV2Request, InvoiceLineV2, create_customer_invoice};
+use crate::builds_sales::{CreateInvoiceRequest, InvoiceLineInput, create_customer_invoice};
 use crate::tax_payroll::ensure_system_books_account;
 use crate::types::{
     ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, de_opt_decimal_flex, round_ccy,
@@ -848,7 +848,7 @@ pub fn record_grain_scale_ticket(
     }
 
     let (invoice_id, journal_entry_id) = if let Some(defer_date) = req.deferred_payment_date {
-        let mut inv_lines = vec![InvoiceLineV2 {
+        let mut inv_lines = vec![InvoiceLineInput {
             part_id: format!("GRAIN-{}", commodity_norm.to_ascii_uppercase()),
             description: format!(
                 "{net_bushels} bu {commodity_norm} @ {} (Scale Ticket {tid})",
@@ -866,7 +866,7 @@ pub fn record_grain_scale_ticket(
             d_dims
                 .custom
                 .insert("dockage_kind".to_string(), (*label).to_string());
-            inv_lines.push(InvoiceLineV2 {
+            inv_lines.push(InvoiceLineInput {
                 part_id: String::new(),
                 description: format!("{label} ({tid})"),
                 quantity: Decimal::ONE,
@@ -879,7 +879,7 @@ pub fn record_grain_scale_ticket(
         }
         let inv = create_customer_invoice(
             ws,
-            CreateInvoiceV2Request {
+            CreateInvoiceRequest {
                 invoice_id: format!("GRAIN-DEF-{tid}"),
                 date: req.date,
                 due_date: Some(defer_date),
@@ -3944,6 +3944,7 @@ mod tests {
                 deposit_account: "1100".into(),
                 reference: "ACH-ADM-1".into(),
                 sign_off: owner(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3969,6 +3970,7 @@ mod tests {
                 deposit_account: "1100".into(),
                 reference: "ACH-ADM-2".into(),
                 sign_off: owner(),
+                ..Default::default()
             },
         )
         .unwrap();

@@ -517,7 +517,7 @@ mod tests {
     use rust_decimal::Decimal;
 
     use crate::accounts::{
-        AccountRole, CreateAccountV2Request, OpeningBalanceLine, OpeningBalanceRequest,
+        AccountRole, CreateAccountRequest, OpeningBalanceLine, OpeningBalanceRequest,
         build_finance_engine, create_account, load_accounts_catalog, record_opening_balances,
         resolve_account_by_role,
     };
@@ -561,7 +561,7 @@ mod tests {
 
         create_account(
             &ws,
-            CreateAccountV2Request {
+            CreateAccountRequest {
                 code: "6199".into(),
                 name: "Crop Scouting & Agronomy".into(),
                 account_type: AccountType::Expense,

@@ -1427,8 +1427,8 @@ export interface LandedCostRequest {
   charges: LandedCostCharge[];
 }
 
-/** C2: Exact Rust `PayrollRegisterImportV2Request` (`crates/books/src/tax_payroll.rs:587-656`). */
-export interface PayrollLineV2Input {
+/** Exact Rust `PayrollRegisterImportRequest` (`crates/books/src/tax_payroll.rs`). */
+export interface PayrollLineInput {
   cost_center: string;
   gross_wages: string;
   employer_taxes: string;
@@ -1439,14 +1439,14 @@ export interface PayrollLineV2Input {
   enterprise_tag?: string;
 }
 
-export interface PayrollRegisterImportV2Request {
+export interface PayrollRegisterImportRequest {
   batch_id: string;
   provider_name?: string;
   pay_period_start: string;
   pay_period_end: string;
   posting_date: string;
   bank_account?: string;
-  lines: PayrollLineV2Input[];
+  lines: PayrollLineInput[];
   tax_remittance_date?: string;
   payroll_form?: "941" | "943";
   is_agricultural_form_943?: boolean;
@@ -1470,7 +1470,7 @@ export interface CompanyBrandingDto {
   show_barcode?: boolean;
 }
 
-/** C6: Exact Rust `WriteCheckV2Request` (`crates/books/src/checks.rs`). */
+/** Exact Rust `WriteCheckRequest` (`crates/books/src/checks.rs`). */
 export interface CheckSplitLineDto {
   account_code: string;
   amount: string;
@@ -1483,7 +1483,7 @@ export interface CheckBillApplicationDto {
   amount?: string;
 }
 
-export interface WriteCheckV2Request {
+export interface WriteCheckRequest {
   issue_method: "handwritten" | "queued";
   check_id?: string;
   check_number?: string;
@@ -1505,19 +1505,6 @@ export interface VisitAddOnLine {
   quantity: string;
   unit_price: string;
   taxable?: boolean;
-}
-
-export interface RecordRouteVisitV2Request {
-  visit_id: string;
-  route_id: string;
-  visit_date: string;
-  status: VisitStatus;
-  add_on_lines?: VisitAddOnLine[];
-  crew_id?: string;
-  duration_minutes?: number;
-  mileage?: string;
-  notes?: string;
-  idempotency_key?: string;
 }
 
 export interface AttachVisitPhotoRequest {

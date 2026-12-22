@@ -111,7 +111,7 @@ pub(super) fn warranty_account(
     let (account, event) = prepare_account_by(
         ws,
         actor,
-        CreateAccountV2Request {
+        CreateAccountRequest {
             code: warranty.as_str().into(),
             name: "Warranty & RMA Expense".into(),
             account_type: AccountType::Expense,

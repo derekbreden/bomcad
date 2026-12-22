@@ -10,7 +10,7 @@ struct ReceiptCaptureSheet: View {
     @Environment(AppSession.self) private var session
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selectedVaultSlug: String = ""
+    @State private var selectedCompanySlug: String = ""
     @State private var statementAccount: String = "2050"
     @State private var filename: String = ""
     @State private var mimeType: String = "image/jpeg"
@@ -58,13 +58,13 @@ struct ReceiptCaptureSheet: View {
                 }
             }
             .onAppear {
-                if selectedVaultSlug.isEmpty {
-                    selectedVaultSlug = session.selectedBooksVaultSlug
-                        ?? session.booksVaults.first?.slug
+                if selectedCompanySlug.isEmpty {
+                    selectedCompanySlug = session.selectedBooksCompanySlug
+                        ?? session.booksCompanies.first?.slug
                         ?? ""
                 }
             }
-            .onChange(of: selectedVaultSlug) { _, _ in
+            .onChange(of: selectedCompanySlug) { _, _ in
                 // Never carry a prior company's confirmation across company switches.
                 confirmed = false
                 submitError = nil
@@ -95,22 +95,22 @@ struct ReceiptCaptureSheet: View {
     @ViewBuilder
     private var companySection: some View {
         Section("Company Books") {
-            if session.booksVaults.isEmpty {
+            if session.booksCompanies.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("No Books companies loaded.")
                         .font(.callout.weight(.medium))
-                    Text("Open Books on your connected server first or create a company vault, then tap Refresh.")
+                    Text("Open Books on your connected server first or create a company, then tap Refresh.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button("Refresh Companies") {
-                        Task { await session.refreshBooksVaults() }
+                        Task { await session.refreshBooksCompanies() }
                     }
                     .controlSize(.small)
                 }
             } else {
-                Picker("Company", selection: $selectedVaultSlug) {
-                    ForEach(session.booksVaults) { vault in
-                        Text(vault.displayName).tag(vault.slug)
+                Picker("Company", selection: $selectedCompanySlug) {
+                    ForEach(session.booksCompanies) { company in
+                        Text(company.displayName).tag(company.slug)
                     }
                 }
 
@@ -206,7 +206,7 @@ struct ReceiptCaptureSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Confirm receipt upload")
                         .font(.callout.weight(.medium))
-                    if let target = session.booksVaults.first(where: { $0.slug == selectedVaultSlug }) {
+                    if let target = session.booksCompanies.first(where: { $0.slug == selectedCompanySlug }) {
                         Text("Attach into \(target.displayName) for owner review.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -263,7 +263,7 @@ struct ReceiptCaptureSheet: View {
         !isSubmitting
             && !isRunningOCR
             && confirmed
-            && !selectedVaultSlug.isEmpty
+            && !selectedCompanySlug.isEmpty
             && !filename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (attachmentData != nil || !extractedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
@@ -376,7 +376,7 @@ struct ReceiptCaptureSheet: View {
         defer { isSubmitting = false }
 
         let payload = BooksReceiptIngestRequest(
-            vault: selectedVaultSlug,
+            tenantSlug: selectedCompanySlug,
             filename: filename,
             mimeType: mimeType,
             contentData: attachmentData,

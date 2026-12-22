@@ -100,7 +100,7 @@ fn trust_boundary_manifest() -> TrustBoundaryManifest {
         storage_guarantees: &[
             "SQLite WAL mode with PRAGMA synchronous = FULL",
             "Migration v5 SHA-256 hash-chained event_chain_hash plus closed-period chart/tax-line binding and job-level WIP-to-GL reconciliation",
-            "Mandatory manifest.json + SHA-256 + atomic directory-swap restore with rollback error propagation (standard & stored gzip)",
+            "Mandatory manifest.json + SHA-256 + snapshot-consistent stats + staged verification and rollback-guarded directory replacement (standard & stored gzip)",
             "Migration v6 commit-bound SQLite http_idempotency_keys: ledger commits atomically transition keys to durable committed recovery; read-only verify/export never clears active claims",
             "CPA ZIP and QuickBooks IIF exports fail closed if live ledger verification fails, and flag GL balances lacking supporting subledger registers in manifest.json",
             "Least-privilege Role::Cashier separated from stock write-offs/reversals (AdjustStock), below-catalog/below-cost price overrides (OverridePrice), GL posting, period close, and COA mutation",

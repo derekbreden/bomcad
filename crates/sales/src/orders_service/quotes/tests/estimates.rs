@@ -164,7 +164,7 @@ fn rays_service_estimate_becomes_an_invoice_and_is_paid() {
     assert!(matches!(refused, SalesOrdersError::Conflict(ref m) if m.contains("INV-RAY-1")), "{refused:?}");
 
     let ws = open_books_workspace(&db, directory.path(), &CompanyCode::new("US01")).unwrap();
-    record_customer_payment(&ws, serde_json::from_value::<bomcad_books::RecordCustomerPaymentV2Request>(json!({
+    record_customer_payment(&ws, serde_json::from_value::<bomcad_books::RecordCustomerPaymentRequest>(json!({
         "payment_id": "PAY-RAY-1", "invoice_id": "INV-RAY-1", "date": day().to_string(),
         "amount": "308.50", "sign_off": {"confirmed": true, "actor_id": "ray"}
     })).unwrap())

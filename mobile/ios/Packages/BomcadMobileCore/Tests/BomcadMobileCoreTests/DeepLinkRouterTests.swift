@@ -35,14 +35,14 @@ struct DeepLinkRouterTests {
         #expect(DeepLinkRouter.parseHash("#engineering") == .engineering(EngineeringLocation(section: .parts)))
     }
 
-    @Test("Parses Books and Operations routes without ever carrying private vault selection")
+    @Test("Parses Books and Operations routes without ever carrying private company selection")
     func booksAndOperations() {
         #expect(DeepLinkRouter.parseHash("#books/review") == .books(.review))
         #expect(DeepLinkRouter.parseHash("#books/money_out") == .books(.moneyOut))
         #expect(DeepLinkRouter.parseHash("#books/money_in") == .books(.moneyIn))
         #expect(DeepLinkRouter.parseHash("#books/banking") == .books(.banking))
         #expect(DeepLinkRouter.parseHash("#books/assets_tax") == .books(.assetsTax))
-        #expect(DeepLinkRouter.parseHash("#books/unknown?vault=secret") == .books(.review))
+        #expect(DeepLinkRouter.parseHash("#books/unknown?company=secret") == .books(.review))
 
         #expect(DeepLinkRouter.parseHash("#overview") == .operations(.overview))
         #expect(DeepLinkRouter.parseHash("#proposals") == .operations(.copilots))

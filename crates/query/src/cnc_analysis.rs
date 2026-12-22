@@ -1142,13 +1142,13 @@ fn fit_circle_2d(pts: &[[f64; 2]]) -> Option<(f64, f64, f64, f64)> {
         let u = x - mx;
         let v = y - my;
         let u2 = u * u;
-        let v2 = v * v;
+        let v_sq = v * v;
         suu += u2;
         suv += u * v;
-        svv += v2;
+        svv += v_sq;
         suuu += u2 * u;
-        svvv += v2 * v;
-        suvv += u * v2;
+        svvv += v_sq * v;
+        suvv += u * v_sq;
         svuu += v * u2;
     }
     let det = suu * svv - suv * suv;

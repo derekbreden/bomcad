@@ -66,7 +66,7 @@ struct ErpTests {
 
         let model = ErpWorkbenchModel(workspacePath: "/Workspace/PumpShop", requests: requests)
         await model.refreshStatus()
-        #expect(model.v2Healthy)
+        #expect(model.apiHealthy)
         #expect(model.tenants.count == 1)
         #expect(model.tenants[0].slug == "pump-shop")
         #expect(model.selectedTenantSlug == "pump-shop")

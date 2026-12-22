@@ -861,9 +861,9 @@ async fn end_to_end_work_orders_procurement_and_sales_orders() {
                 "cam_nre_flat": "150.00",
                 "cycle_minutes_per_pc": "15",
                 "machine_rate_per_hr": "120.00",
-                "outside_process_min_lot": "50.00",
+                "outside_process_min_lot_charge": "50.00",
                 "outside_process_per_pc": "5.00",
-                "scrap_allowance_pct": "3.0",
+                "material_scrap_factor": "0.03",
                 "target_margin_pct": "35.0",
                 "lead_days_base": 10,
                 "quantities": [1, 5, 10]

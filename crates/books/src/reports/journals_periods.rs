@@ -8,9 +8,8 @@ use super::*;
 /// locks. Idempotent by `entry_id`.
 pub fn post_manual_journal(
     ws: &BooksWorkspace,
-    req: impl Into<PostManualJournalV2Request>,
+    req: PostManualJournalRequest,
 ) -> ErpResult<PostedJournal> {
-    let req: PostManualJournalV2Request = req.into();
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.journal.post")?;
